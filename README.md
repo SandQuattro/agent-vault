@@ -105,6 +105,10 @@ cargo fmt --all -- --check
 CC=/bin/false cargo build -p pentimento-agent-vault
 ```
 
+## Inspiration
+
+Highly inspired by [1905/go-pentimento](https://github.com/1905/go-pentimento) — an image steganography demo combining undetectable embedding, encryption, and error correction.
+
 ## License
 
 Dual-licensed under **MIT OR Apache-2.0**.
