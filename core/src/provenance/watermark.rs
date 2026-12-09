@@ -894,8 +894,7 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn load_kungfutze() -> CoverImage {
-        let path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/kungfutze.png");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/kungfutze.png");
         let bytes = std::fs::read(&path).expect("read assets/kungfutze.png");
         crate::stego::image_io::decode_cover(
             &bytes,

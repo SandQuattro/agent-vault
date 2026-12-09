@@ -25,7 +25,7 @@ base64 = "0.22"
 blake3 = { version = "1.8", default-features = false, features = ["pure", "zeroize"] }
 clap = { version = "4.6", features = ["derive"] }
 getrandom = { version = "0.4", features = ["sys_rng"] }
-pentimento-core = { path = "../../crates/pentimento-core", default-features = false, features = ["pq-kem", "pq-dsa"] }
+pentimento-core = { path = "../core", default-features = false, features = ["pq-kem", "pq-dsa"] }
 rand_core = "0.10"
 rpassword = "7.5"
 serde = { version = "1.0", features = ["derive"] }
@@ -44,7 +44,7 @@ libc = "0.2"
 
 [dev-dependencies]
 assert_cmd = "2.2"
-pentimento-core = { path = "../../crates/pentimento-core", default-features = false, features = ["pq-kem", "pq-dsa", "test-utils"] }
+pentimento-core = { path = "../core", default-features = false, features = ["pq-kem", "pq-dsa", "test-utils"] }
 png = "0.18"
 tempfile = "3.27"
 

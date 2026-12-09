@@ -5,7 +5,7 @@
 
 A local, pure-Rust, post-quantum encrypted secret broker that lets AI coding agents (Claude Code, Codex, etc.) run real CLIs (`gh`, `wrangler`, `aws`, `psql`, `stripe`, `glab`, or pinned custom tools) **without ever exposing secret values** to the agent, its environment, or its transcripts.
 
-> **Interactive diagram:** open [apps/05-agent-vault/docs/pvault-how-it-works.html](apps/05-agent-vault/docs/pvault-how-it-works.html) in any browser (zero build, no server needed).
+> **Interactive diagram:** open [docs/pvault-how-it-works.html](docs/pvault-how-it-works.html) in any browser (zero build, no server needed).
 
 ---
 

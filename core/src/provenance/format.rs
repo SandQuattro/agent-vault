@@ -2746,8 +2746,7 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn load_kungfutze_bytes() -> Vec<u8> {
-        let path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/kungfutze.png");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/kungfutze.png");
         std::fs::read(&path).expect("read assets/kungfutze.png")
     }
 

@@ -1,11 +1,11 @@
 [workspace]
 members = [
-    "crates/pentimento-core",
-    "apps/05-agent-vault",
+    "core",
+    "vault",
 ]
 default-members = [
-    "crates/pentimento-core",
-    "apps/05-agent-vault",
+    "core",
+    "vault",
 ]
 resolver = "2"
 
