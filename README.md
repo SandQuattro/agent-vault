@@ -1,4 +1,7 @@
-# Pentimento Agent Vault (`pvault`)
+# Highly Secure Post-Quantum Steganography-based Agent Vault (`pvault`)
+
+<img width="800" height="373" alt="635378240390220512_9b2638fb3e" src="https://github.com/user-attachments/assets/256ed0e1-c4cc-4b93-b342-756554a873ae" />
+
 
 A local, pure-Rust, post-quantum encrypted secret broker that lets AI coding agents (Claude Code, Codex, etc.) run real CLIs (`gh`, `wrangler`, `aws`, `psql`, `stripe`, `glab`, or pinned custom tools) **without ever exposing secret values** to the agent, its environment, or its transcripts.
 
