@@ -1,0 +1,36 @@
+[package]
+name = "pentimento-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+pq-kem = ["dep:ml-kem", "dep:base64"]
+pq-dsa = ["dep:ml-dsa", "dep:base64"]
+test-utils = []
+
+[dependencies]
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+bip39 = { version = "3.0", features = ["zeroize"] }
+blake3 = { version = "1.8", default-features = false, features = ["pure", "zeroize"] }
+chacha20 = { version = "0.10", default-features = false, features = ["cipher", "zeroize"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+image-webp = "0.2"
+png = "0.18"
+rand_core = "0.10"
+sha2 = "0.11"
+thiserror = "2.0"
+unicode-normalization = "0.1"
+zeroize = { version = "1.9", features = ["derive"] }
+
+# Opt-in pure-Rust FIPS 203 (ML-KEM) and FIPS 204 (ML-DSA)
+base64 = { version = "0.22", default-features = false, features = ["alloc"], optional = true }
+ml-kem = { version = "0.3", default-features = false, features = ["alloc", "zeroize"], optional = true }
+ml-dsa = { version = "0.1", default-features = false, features = ["alloc", "rand_core", "zeroize"], optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"

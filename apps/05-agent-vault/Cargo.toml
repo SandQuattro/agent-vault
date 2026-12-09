@@ -1,0 +1,87 @@
+[package]
+name = "pentimento-agent-vault"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+autobins = false
+autotests = false
+
+[[bin]]
+name = "pentimento-agent-vault"
+path = "src/main.rs"
+
+[[bin]]
+name = "pvault-fake-tool"
+path = "src/bin/pvault_fake_tool.rs"
+required-features = ["insecure-test-kdf"]
+
+[features]
+default = []
+insecure-test-kdf = ["pentimento-core/test-utils"]
+
+[dependencies]
+base64 = "0.22"
+blake3 = { version = "1.8", default-features = false, features = ["pure", "zeroize"] }
+clap = { version = "4.6", features = ["derive"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
+pentimento-core = { path = "../../crates/pentimento-core", default-features = false, features = ["pq-kem", "pq-dsa"] }
+rand_core = "0.10"
+rpassword = "7.5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+toml = "0.9"
+unicode-normalization = "0.1"
+zeroize = { version = "1.9", features = ["derive"] }
+zxcvbn = "3.1"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["process", "mm", "net", "fs", "param"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+assert_cmd = "2.2"
+pentimento-core = { path = "../../crates/pentimento-core", default-features = false, features = ["pq-kem", "pq-dsa", "test-utils"] }
+png = "0.18"
+tempfile = "3.27"
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1.1", features = ["pty"] }
+
+[[test]]
+name = "daemon_admin"
+path = "tests/daemon_admin.rs"
+required-features = ["insecure-test-kdf"]
+
+[[test]]
+name = "policy_signing"
+path = "tests/policy_signing.rs"
+required-features = ["insecure-test-kdf"]
+
+[[test]]
+name = "brokered_exec"
+path = "tests/brokered_exec.rs"
+required-features = ["insecure-test-kdf"]
+
+[[test]]
+name = "named_socket"
+path = "tests/named_socket.rs"
+required-features = ["insecure-test-kdf"]
+
+[[test]]
+name = "approval"
+path = "tests/approval.rs"
+required-features = ["insecure-test-kdf"]
+
+[[test]]
+name = "backup_cli"
+path = "tests/backup_cli.rs"
+required-features = ["insecure-test-kdf"]
+
+[[test]]
+name = "inbox_cli"
+path = "tests/inbox_cli.rs"
+required-features = ["insecure-test-kdf"]

@@ -1,0 +1,1414 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Pentimento Agent Vault (pvault) — как это работает</title>
+<style>
+  :root {
+    --fg: var(--foreground, #141923);
+    --fg-muted: var(--muted-foreground, #5a6578);
+    --surface: var(--card, #ffffff);
+    --surface-2: var(--secondary, #f3f5f8);
+    --code-bg: var(--code-background, #eef1f6);
+    --line: var(--border, #d8dfe8);
+    --accent-main: var(--primary, #2563eb);
+    --accent-fg: var(--primary-foreground, #ffffff);
+    --ok: var(--success, #16a34a);
+    --ok-bg: color-mix(in srgb, var(--ok) 12%, transparent);
+    --warn: var(--warning, #d97706);
+    --warn-bg: var(--warning-surface, color-mix(in srgb, var(--warn) 13%, transparent));
+    --bad: var(--destructive, #dc2626);
+    --bad-bg: var(--destructive-surface, color-mix(in srgb, var(--bad) 13%, transparent));
+    --info-c: var(--info, #0284c7);
+    --info-bg: color-mix(in srgb, var(--info-c) 12%, transparent);
+    --rad: var(--radius, 10px);
+    --sans: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+    --mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    font-family: var(--sans);
+    color: var(--fg);
+    line-height: 1.48;
+    font-size: 14px;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .deck {
+    width: 100%;
+    max-width: 728px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  /* Header strip — quiet, functional */
+  .topbar {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .topbar h1 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 650;
+    letter-spacing: -0.015em;
+    color: var(--fg);
+  }
+
+  .topbar p {
+    margin: 2px 0 0;
+    font-size: 13px;
+    color: var(--fg-muted);
+  }
+
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  button {
+    font-family: var(--sans);
+    font-size: 12.5px;
+    font-weight: 550;
+    color: var(--fg);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: calc(var(--rad) - 2px);
+    padding: 5px 10px;
+    cursor: pointer;
+    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  }
+
+  button:hover {
+    background: var(--surface-2);
+    border-color: color-mix(in srgb, var(--fg) 28%, var(--line));
+  }
+
+  button:focus-visible {
+    outline: 2px solid var(--ring, var(--accent-main));
+    outline-offset: 1px;
+  }
+
+  button.primary {
+    background: var(--accent-main);
+    border-color: var(--accent-main);
+    color: var(--accent-fg);
+  }
+
+  button.primary:hover {
+    filter: brightness(1.06);
+  }
+
+  /* Scenario selector bar */
+  .scenarios {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .sc-btn {
+    text-align: left;
+    padding: 9px 11px;
+    border-radius: var(--rad);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .sc-btn[aria-pressed="true"] {
+    border-color: var(--accent-main);
+    background: color-mix(in srgb, var(--accent-main) 8%, var(--surface));
+  }
+
+  .sc-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .sc-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--fg);
+  }
+
+  .badge {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 99px;
+    white-space: nowrap;
+  }
+
+  .badge.ok { color: var(--ok); background: var(--ok-bg); }
+  .badge.bad { color: var(--bad); background: var(--bad-bg); }
+  .badge.warn { color: var(--warn); background: var(--warn-bg); }
+  .badge.info { color: var(--info-c); background: var(--info-bg); }
+
+  .sc-cmd {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--fg-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* Animated Architecture Stage */
+  .stage-box {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--rad);
+    padding: 14px 16px 12px;
+    position: relative;
+  }
+
+  .stage-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 10px;
+    flex-wrap: wrap;
+  }
+
+  .step-progress {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .step-dot {
+    width: 22px;
+    height: 4px;
+    border-radius: 2px;
+    background: var(--line);
+    transition: background-color 0.25s ease;
+    cursor: pointer;
+    border: none;
+    padding: 0;
+  }
+
+  .step-dot.done { background: color-mix(in srgb, var(--accent-main) 45%, var(--line)); }
+  .step-dot.active { background: var(--accent-main); }
+  .step-dot.active.bad { background: var(--bad); }
+  .step-dot.active.warn { background: var(--warn); }
+  .step-dot.active.ok { background: var(--ok); }
+
+  .stage-status {
+    font-size: 12px;
+    font-family: var(--mono);
+    color: var(--fg-muted);
+  }
+
+  .svg-wrap {
+    width: 100%;
+    overflow: hidden;
+  }
+
+  svg.diagram {
+    width: 100%;
+    height: auto;
+    display: block;
+    user-select: none;
+  }
+
+  .node-rect {
+    fill: var(--surface-2);
+    stroke: color-mix(in srgb, var(--fg-muted) 38%, var(--line));
+    stroke-width: 1.5;
+    transition: stroke 0.25s ease, fill 0.25s ease, stroke-width 0.25s ease;
+  }
+
+  .node-group.active .node-rect {
+    stroke: var(--accent-main);
+    stroke-width: 2.2;
+    fill: color-mix(in srgb, var(--accent-main) 12%, var(--surface));
+  }
+
+  .node-group.ok .node-rect {
+    stroke: var(--ok);
+    stroke-width: 2.2;
+    fill: color-mix(in srgb, var(--ok) 12%, var(--surface));
+  }
+
+  .node-group.bad .node-rect {
+    stroke: var(--bad);
+    stroke-width: 2.2;
+    fill: color-mix(in srgb, var(--bad) 12%, var(--surface));
+  }
+
+  .node-group.warn .node-rect {
+    stroke: var(--warn);
+    stroke-width: 2.2;
+    fill: color-mix(in srgb, var(--warn) 13%, var(--surface));
+  }
+
+  .node-title {
+    fill: var(--fg);
+    font-family: var(--sans);
+    font-size: 12px;
+    font-weight: 650;
+  }
+
+  .node-sub {
+    fill: var(--fg-muted);
+    font-family: var(--mono);
+    font-size: 9.5px;
+  }
+
+  .zone-box {
+    fill: none;
+    stroke: color-mix(in srgb, var(--fg-muted) 30%, transparent);
+    stroke-width: 1;
+    stroke-dasharray: 4 3;
+  }
+
+  .zone-label {
+    fill: var(--fg-muted);
+    font-family: var(--sans);
+    font-size: 10.5px;
+    font-weight: 550;
+  }
+
+  .edge {
+    fill: none;
+    stroke: color-mix(in srgb, var(--fg-muted) 42%, transparent);
+    stroke-width: 1.7;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    transition: stroke 0.25s ease, stroke-width 0.25s ease, opacity 0.25s ease;
+  }
+
+  .edge.lit { stroke: var(--accent-main); stroke-width: 2.5; }
+  .edge.lit-ok { stroke: var(--ok); stroke-width: 2.5; }
+  .edge.lit-bad { stroke: var(--bad); stroke-width: 2.5; }
+  .edge.lit-warn { stroke: var(--warn); stroke-width: 2.5; }
+
+  .edge-label {
+    fill: var(--fg-muted);
+    font-family: var(--mono);
+    font-size: 8.5px;
+  }
+
+  .packet {
+    transition: opacity 0.2s ease;
+  }
+
+  /* Interactive human approval prompt overlay strip */
+  .approval-bar {
+    display: none;
+    margin-top: 10px;
+    padding: 10px 12px;
+    border-radius: calc(var(--rad) - 2px);
+    background: var(--warn-bg);
+    border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--line));
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .approval-bar.visible { display: flex; }
+
+  .approval-info {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .approval-title {
+    font-size: 12.5px;
+    font-weight: 650;
+    color: var(--fg);
+  }
+
+  .approval-cmd {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--fg-muted);
+  }
+
+  .approval-actions {
+    display: flex;
+    gap: 6px;
+  }
+
+  button.btn-ok {
+    background: var(--ok);
+    border-color: var(--ok);
+    color: #fff;
+  }
+
+  button.btn-bad {
+    background: var(--bad);
+    border-color: var(--bad);
+    color: #fff;
+  }
+
+  /* Step narration + live terminal split */
+  .detail-grid {
+    display: grid;
+    grid-template-columns: 1.05fr 1fr;
+    gap: 10px;
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+  }
+
+  .narration {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .narration-title {
+    font-size: 13.5px;
+    font-weight: 650;
+    color: var(--fg);
+    margin: 0;
+  }
+
+  .narration-body {
+    font-size: 13px;
+    color: var(--fg-muted);
+    margin: 0;
+  }
+
+  .kv-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 2px;
+  }
+
+  .kv-pill {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    background: var(--code-bg);
+    color: var(--fg);
+    border: 1px solid var(--line);
+  }
+
+  .terminal {
+    background: var(--code-bg);
+    border: 1px solid var(--line);
+    border-radius: calc(var(--rad) - 2px);
+    padding: 9px 11px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    line-height: 1.5;
+    overflow-x: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .term-line { white-space: pre-wrap; word-break: break-word; }
+  .t-prompt { color: var(--accent-main); font-weight: 600; }
+  .t-muted { color: var(--fg-muted); }
+  .t-ok { color: var(--ok); }
+  .t-warn { color: var(--warn); }
+  .t-bad { color: var(--bad); }
+  .t-redact {
+    background: var(--bad-bg);
+    color: var(--bad);
+    padding: 0 4px;
+    border-radius: 3px;
+    font-weight: 600;
+  }
+
+  /* Deep-dive interactive tabs below */
+  .deep-box {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--rad);
+    padding: 14px 16px;
+  }
+
+  .tabs {
+    display: flex;
+    gap: 6px;
+    border-bottom: 1px solid var(--line);
+    padding-bottom: 10px;
+    margin-bottom: 12px;
+    flex-wrap: wrap;
+  }
+
+  .tab-btn {
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--fg-muted);
+    padding: 5px 10px;
+    font-size: 13px;
+  }
+
+  .tab-btn[aria-selected="true"] {
+    background: var(--surface-2);
+    border-color: var(--line);
+    color: var(--fg);
+    font-weight: 600;
+  }
+
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; }
+
+  /* Shim interactive PATH lookup */
+  .shim-layout {
+    display: grid;
+    grid-template-columns: 1fr 1.15fr;
+    gap: 14px;
+    align-items: start;
+  }
+
+  .shim-text p {
+    margin: 0 0 8px;
+    font-size: 13px;
+    color: var(--fg-muted);
+  }
+
+  .shim-text p strong { color: var(--fg); }
+
+  .shim-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 8px;
+  }
+
+  .shim-chip {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    padding: 4px 8px;
+  }
+
+  .shim-chip[aria-pressed="true"] {
+    border-color: var(--accent-main);
+    background: color-mix(in srgb, var(--accent-main) 10%, var(--surface));
+    color: var(--accent-main);
+  }
+
+  .path-trace {
+    background: var(--code-bg);
+    border: 1px solid var(--line);
+    border-radius: calc(var(--rad) - 2px);
+    padding: 10px 12px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .path-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: var(--surface);
+  }
+
+  .path-row.hit {
+    border-color: var(--ok);
+    background: var(--ok-bg);
+  }
+
+  .path-row.skipped {
+    opacity: 0.65;
+  }
+
+  .path-arrow {
+    font-size: 11px;
+    color: var(--fg-muted);
+    padding-left: 8px;
+    border-left: 2px solid var(--accent-main);
+  }
+
+  /* PQC & Security layers */
+  .pqc-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .pqc-col {
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: calc(var(--rad) - 2px);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .pqc-col h3 {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 650;
+    color: var(--fg);
+  }
+
+  .pqc-alg {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--accent-main);
+  }
+
+  .pqc-col p {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--fg-muted);
+  }
+
+  /* Shamir PNG interactive simulator */
+  .shamir-desc {
+    margin: 0 0 10px;
+    font-size: 13px;
+    color: var(--fg-muted);
+  }
+
+  .shamir-cards {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .png-card {
+    background: var(--surface-2);
+    border: 1.5px solid var(--line);
+    border-radius: calc(var(--rad) - 2px);
+    padding: 10px;
+    text-align: left;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .png-card[aria-pressed="true"] {
+    border-color: var(--ok);
+    background: var(--ok-bg);
+  }
+
+  .png-thumb {
+    width: 100%;
+    height: 44px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    overflow: hidden;
+  }
+
+  .png-name {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--fg);
+  }
+
+  .png-place {
+    font-size: 11.5px;
+    color: var(--fg-muted);
+  }
+
+  .shamir-meter {
+    margin-top: 10px;
+    padding: 9px 12px;
+    border-radius: calc(var(--rad) - 2px);
+    border: 1px solid var(--line);
+    background: var(--code-bg);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12.5px;
+    flex-wrap: wrap;
+  }
+
+  .shamir-meter.unlocked {
+    border-color: var(--ok);
+    background: var(--ok-bg);
+  }
+
+  /* Responsive */
+  @media (max-width: 600px) {
+    .scenarios, .detail-grid, .shim-layout, .pqc-grid, .shamir-cards {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; animation: none !important; }
+  }
+</style>
+</head>
+<body>
+<div class="deck">
+
+  <div class="topbar">
+    <div>
+      <h1>Pentimento Agent Vault (pvault)</h1>
+      <p>Интерактивная схема: как AI-агент работает с CLI, не видя токенов</p>
+    </div>
+    <div class="controls">
+      <button id="btn-play" class="primary" type="button">Пауза</button>
+      <button id="btn-step" type="button">Шаг</button>
+      <button id="btn-replay" type="button">Сначала</button>
+    </div>
+  </div>
+
+  <!-- Scenario Picker -->
+  <div class="scenarios" role="group" aria-label="Сценарии выполнения">
+    <button class="sc-btn" data-scenario="allow" aria-pressed="true" type="button">
+      <div class="sc-head">
+        <span class="sc-title">Обычное чтение</span>
+        <span class="badge ok">exit 0</span>
+      </div>
+      <span class="sc-cmd">glab mr list</span>
+    </button>
+
+    <button class="sc-btn" data-scenario="deny" aria-pressed="false" type="button">
+      <div class="sc-head">
+        <span class="sc-title">Кража / подмена</span>
+        <span class="badge bad">exit 126</span>
+      </div>
+      <span class="sc-cmd">gh auth token / --hostname</span>
+    </button>
+
+    <button class="sc-btn" data-scenario="approve" aria-pressed="false" type="button">
+      <div class="sc-head">
+        <span class="sc-title">Опасное действие</span>
+        <span class="badge warn">y / n</span>
+      </div>
+      <span class="sc-cmd">psql -c "DROP TABLE ..."</span>
+    </button>
+  </div>
+
+  <!-- Main Animated Pipeline -->
+  <section class="stage-box" aria-label="Анимация прохождения команды">
+    <div class="stage-header">
+      <div class="step-progress" id="step-dots"></div>
+      <span class="stage-status" id="stage-status">Шаг 1 из 6</span>
+    </div>
+
+    <div class="svg-wrap">
+      <svg class="diagram" viewBox="0 0 696 266" role="img" aria-label="Схема потока выполнения через shim, pvaultd, реальный CLI и scrubber">
+        <!-- Trust boundary zones -->
+        <rect class="zone-box" x="6" y="8" width="298" height="250" rx="10" />
+        <text class="zone-label" x="16" y="25">Среда агента (токенов нет в env)</text>
+
+        <rect class="zone-box" x="342" y="8" width="348" height="250" rx="10" />
+        <text class="zone-label" x="354" y="25">Контур pvaultd (mlock RAM · ML-DSA-87 · SHA-256)</text>
+
+        <!-- Edges -->
+        <path id="e-agent-shim" class="edge" d="M 142 78 L 172 78" />
+        <path id="e-shim-daemon" class="edge" d="M 294 78 L 354 78" />
+        <text class="edge-label" x="324" y="68" text-anchor="middle">agent.sock</text>
+
+        <path id="e-daemon-human" class="edge" d="M 426 112 L 426 158" />
+        <text class="edge-label" x="434" y="139">pvault watch</text>
+
+        <path id="e-daemon-cli" class="edge" d="M 498 78 L 548 78" />
+        <text class="edge-label" x="523" y="68" text-anchor="middle">+ секрет</text>
+
+        <path id="e-cli-scrub" class="edge" d="M 615 112 L 615 158" />
+        <text class="edge-label" x="623" y="139">stdout</text>
+
+        <!-- Clean return path: bottom of Scrubber -> under Human -> up to Agent -->
+        <path id="e-scrub-agent" class="edge" d="M 615 224 L 615 244 L 64 244 L 64 112" />
+        <text class="edge-label" x="196" y="237" text-anchor="middle">чистый вывод · exit 0</text>
+
+        <!-- Deny return path (daemon -> agent) -->
+        <path id="e-daemon-deny" class="edge" d="M 382 112 L 382 138 L 106 138 L 106 112" stroke-dasharray="4 3" />
+        <text class="edge-label" x="234" y="131" text-anchor="middle">отказ · exit 126</text>
+
+        <!-- Node 1: Agent -->
+        <g id="n-agent" class="node-group">
+          <rect class="node-rect" x="14" y="42" width="128" height="70" rx="8" />
+          <text class="node-title" x="24" y="65">AI-агент</text>
+          <text class="node-sub" x="24" y="83">TOKEN = (нет)</text>
+          <text class="node-sub" x="24" y="98">PATH=shims/...</text>
+        </g>
+
+        <!-- Node 2: Shim -->
+        <g id="n-shim" class="node-group">
+          <rect class="node-rect" x="172" y="42" width="122" height="70" rx="8" />
+          <text class="node-title" x="182" y="65">Shim (pvault)</text>
+          <text class="node-sub" id="svg-shim-name" x="182" y="83">argv[0] = "glab"</text>
+          <text class="node-sub" x="182" y="98">→ bin/pvault</text>
+        </g>
+
+        <!-- Node 3: Daemon -->
+        <g id="n-daemon" class="node-group">
+          <rect class="node-rect" x="354" y="42" width="144" height="70" rx="8" />
+          <text class="node-title" x="364" y="65">Демон pvaultd</text>
+          <text class="node-sub" x="364" y="83">Политика ML-DSA-87</text>
+          <text class="node-sub" x="364" y="98">Ключи в mlock RAM</text>
+        </g>
+
+        <!-- Node 4: Human Watch -->
+        <g id="n-human" class="node-group">
+          <rect class="node-rect" x="354" y="158" width="144" height="66" rx="8" />
+          <text class="node-title" x="364" y="180">Человек (watch)</text>
+          <text class="node-sub" x="364" y="197">admin.sock + notify</text>
+          <text class="node-sub" id="svg-human-sub" x="364" y="211">ждёт только опасные</text>
+        </g>
+
+        <!-- Node 5: Real CLI -->
+        <g id="n-cli" class="node-group">
+          <rect class="node-rect" x="548" y="42" width="134" height="70" rx="8" />
+          <text class="node-title" x="558" y="65">Реальный CLI</text>
+          <text class="node-sub" id="svg-cli-bin" x="558" y="83">SHA-256 проверен</text>
+          <text class="node-sub" x="558" y="98">токен на 1 запуск</text>
+        </g>
+
+        <!-- Node 6: Scrubber + Audit -->
+        <g id="n-scrub" class="node-group">
+          <rect class="node-rect" x="548" y="158" width="134" height="66" rx="8" />
+          <text class="node-title" x="558" y="180">Scrubber + Аудит</text>
+          <text class="node-sub" x="558" y="197">[REDACTED:secret]</text>
+          <text class="node-sub" x="558" y="211">BLAKE3 + MAC лог</text>
+        </g>
+
+        <!-- Animated travelling packet (lands on top border port — never covers text) -->
+        <g id="packet" class="packet" transform="translate(78, 42)">
+          <circle id="packet-glow" r="9.5" fill="var(--accent-main)" opacity="0.26" />
+          <circle id="packet-dot" r="5" fill="var(--accent-main)" stroke="var(--surface)" stroke-width="1.8" />
+        </g>
+      </svg>
+    </div>
+
+    <!-- Interactive approval bar (visible on Scenario 3 pause) -->
+    <div class="approval-bar" id="approval-bar">
+      <div class="approval-info">
+        <span class="approval-title">pvault watch: требуется подтверждение человека (60 с)</span>
+        <span class="approval-cmd">ID A7K9M2P4 · psql -c "DROP TABLE tmp_import;"</span>
+      </div>
+      <div class="approval-actions">
+        <button id="btn-approve" class="btn-ok" type="button">Одобрить (y)</button>
+        <button id="btn-deny" class="btn-bad" type="button">Отклонить (n)</button>
+      </div>
+    </div>
+
+    <!-- Step Explanation + Live Terminal -->
+    <div class="detail-grid">
+      <div class="narration">
+        <h2 class="narration-title" id="nar-title"></h2>
+        <p class="narration-body" id="nar-body"></p>
+        <div class="kv-row" id="nar-pills"></div>
+      </div>
+      <div class="terminal" id="terminal-out" aria-live="polite"></div>
+    </div>
+  </section>
+
+  <!-- Deep-Dive Interactive Tabs -->
+  <section class="deep-box" aria-label="Подробности устройства">
+    <div class="tabs" role="tablist">
+      <button class="tab-btn" role="tab" aria-selected="true" data-tab="shim" type="button">Как устроен Shim</button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="pqc" type="button">Постквантовая криптография и память</button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="backup" type="button">Стеганография PNG (2 из 3)</button>
+    </div>
+
+    <!-- Tab 1: Shim -->
+    <div class="tab-panel active" id="panel-shim" role="tabpanel">
+      <div class="shim-layout">
+        <div class="shim-text">
+          <p><strong>Shim</strong> («прокладка» / «перехватчик») — это симлинк с тем же именем, что у обычного CLI, который указывает на один и тот же бинарник <code>pvault</code>.</p>
+          <p>При запуске через <code>pvault agent-launch</code> каталог <code>~/.pvault/shims</code> ставится <strong>первым в PATH</strong>. Агент вызывает привычную команду, система запускает <code>pvault</code>, а он смотрит на <code>argv[0]</code> и пересылает вызов в демон <code>pvaultd</code>.</p>
+          <p>По тому же принципу устроены <code>pyenv</code>, <code>rbenv</code>, <code>asdf</code> и <code>busybox</code>.</p>
+          <div class="shim-chips" role="group" aria-label="Выбрать shim">
+            <button class="shim-chip" data-tool="glab" aria-pressed="true" type="button">glab</button>
+            <button class="shim-chip" data-tool="gh" aria-pressed="false" type="button">gh</button>
+            <button class="shim-chip" data-tool="psql" aria-pressed="false" type="button">psql</button>
+            <button class="shim-chip" data-tool="wrangler" aria-pressed="false" type="button">wrangler</button>
+          </div>
+        </div>
+        <div class="path-trace" id="shim-trace"></div>
+      </div>
+    </div>
+
+    <!-- Tab 2: PQC & Memory -->
+    <div class="tab-panel" id="panel-pqc" role="tabpanel">
+      <div class="pqc-grid">
+        <div class="pqc-col">
+          <h3>Сейф и Sealed Inbox</h3>
+          <span class="pqc-alg">Argon2id + ML-KEM-1024 + XChaCha20</span>
+          <p>Защита от «укради сейчас — расшифруй потом». Через публичный <code>vault.pub</code> можно закинуть секрет даже в закрытый сейф без пароля.</p>
+        </div>
+        <div class="pqc-col">
+          <h3>Политики и аудит</h3>
+          <span class="pqc-alg">ML-DSA-87 + BLAKE3 MAC</span>
+          <p>Демон проверяет подпись <code>policy.toml</code> ключом из расшифрованного сейфа. Агент не может подменить правила, откатить версию или стереть лог.</p>
+        </div>
+        <div class="pqc-col">
+          <h3>Память и границы</h3>
+          <span class="pqc-alg">mlock RAM · Mode H / Mode C</span>
+          <p>Ключи не уходят в swap и зануляются при <code>lock</code>. В Mode C контейнер видит только один <code>agent.sock</code> — жёсткая граница против prompt-injection.</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab 3: Stego PNG Backup -->
+    <div class="tab-panel" id="panel-backup" role="tabpanel">
+      <p class="shamir-desc">Вместо заметного файла <code>vault-backup.enc</code> весь снимок сейфа (ключи + политика) прячется в обычные PNG без EXIF по схеме Шамира <strong>2 из 3</strong>. Кликни на картинки ниже, чтобы проверить восстановление:</p>
+      <div class="shamir-cards" role="group" aria-label="Доли бэкапа">
+        <button class="png-card" data-share="0" aria-pressed="true" type="button">
+          <svg class="png-thumb" viewBox="0 0 180 44" aria-hidden="true">
+            <rect width="180" height="44" fill="#3b82f6" opacity="0.22" />
+            <path d="M0 36 L48 14 L92 30 L134 10 L180 34 L180 44 L0 44 Z" fill="#2563eb" opacity="0.45" />
+            <circle cx="148" cy="13" r="5" fill="#f59e0b" opacity="0.7" />
+          </svg>
+          <span class="png-name">pv-a7f1-1.png</span>
+          <span class="png-place">Облачный диск (доля #1)</span>
+        </button>
+
+        <button class="png-card" data-share="1" aria-pressed="false" type="button">
+          <svg class="png-thumb" viewBox="0 0 180 44" aria-hidden="true">
+            <rect width="180" height="44" fill="#10b981" opacity="0.18" />
+            <path d="M0 34 Q45 12 90 26 T180 20 L180 44 L0 44 Z" fill="#059669" opacity="0.45" />
+            <circle cx="34" cy="14" r="5" fill="#fbbf24" opacity="0.75" />
+          </svg>
+          <span class="png-name">pv-a7f1-2.png</span>
+          <span class="png-place">Флешка в столе (доля #2)</span>
+        </button>
+
+        <button class="png-card" data-share="2" aria-pressed="false" type="button">
+          <svg class="png-thumb" viewBox="0 0 180 44" aria-hidden="true">
+            <rect width="180" height="44" fill="#6366f1" opacity="0.18" />
+            <path d="M0 38 L36 22 L72 32 L116 14 L152 28 L180 18 L180 44 L0 44 Z" fill="#4f46e5" opacity="0.45" />
+            <circle cx="96" cy="11" r="4" fill="#e2e8f0" opacity="0.8" />
+          </svg>
+          <span class="png-name">pv-a7f1-3.png</span>
+          <span class="png-place">Домашний NAS (доля #3)</span>
+        </button>
+      </div>
+
+      <div class="shamir-meter" id="shamir-meter">
+        <span id="shamir-text">Выбрано 1 из 3 — математически 0 бит информации о сейфе.</span>
+        <span class="badge warn" id="shamir-badge">Нужно ещё 1</span>
+      </div>
+    </div>
+  </section>
+
+</div>
+
+<script>
+(function () {
+  const NODES = {
+    agent:  { x: 78,  y: 42 },
+    shim:   { x: 233, y: 42 },
+    daemon: { x: 426, y: 42 },
+    human:  { x: 426, y: 158 },
+    cli:    { x: 615, y: 42 },
+    scrub:  { x: 615, y: 158 },
+  };
+
+  const SCENARIOS = {
+    allow: {
+      shimLabel: 'argv[0] = "glab"',
+      cliLabel: '/local/bin/glab',
+      humanSub: 'не требуется',
+      steps: [
+        {
+          node: 'agent', tone: 'active', edge: null,
+          title: '1. Агент вызывает привычную команду',
+          body: 'Агент запущен через pvault agent-launch: его env вычищен от токенов, а ~/.pvault/shims стоит первым в PATH.',
+          pills: ['GITLAB_TOKEN=(пусто)', 'PATH=~/.pvault/shims:...'],
+          term: [
+            { cls: 't-prompt', text: '$ glab mr list' },
+            { cls: 't-muted',  text: '# агент не знает, что вызывает shim' },
+          ]
+        },
+        {
+          node: 'shim', tone: 'active', edge: 'e-agent-shim', edgeCls: 'lit',
+          title: '2. Срабатывает shim-перехватчик',
+          body: 'Система запускает симлинк ~/.pvault/shims/glab → bin/pvault. Бинарник видит argv[0]="glab" и передаёт аргументы в демон по exec-сокету.',
+          pills: ['argv[0]="glab"', 'socket=agent.sock'],
+          term: [
+            { cls: 't-prompt', text: '$ glab mr list' },
+            { cls: 't-muted',  text: '→ shim(glab) → agent.sock: exec ["mr","list"]' },
+          ]
+        },
+        {
+          node: 'daemon', tone: 'active', edge: 'e-shim-daemon', edgeCls: 'lit',
+          title: '3. Демон проверяет подписанную политику',
+          body: 'pvaultd проверяет ML-DSA-87 подпись policy.toml ключом из mlock-памяти, сверяет allow_prefixes ("mr") и проверяет SHA-256 бинарника glab.',
+          pills: ['ML-DSA-87: ok', 'allow: "mr"', 'SHA-256: ok'],
+          term: [
+            { cls: 't-prompt', text: '$ glab mr list' },
+            { cls: 't-ok',     text: '✓ policy verified · rule=allow · binary pin ok' },
+          ]
+        },
+        {
+          node: 'cli', tone: 'active', edge: 'e-daemon-cli', edgeCls: 'lit',
+          title: '4. Запуск реального CLI с токеном на 1 вызов',
+          body: 'Демон поднимает настоящий /usr/local/bin/glab в изолированном HOME и передаёт GITLAB_TOKEN только в env этого дочернего процесса.',
+          pills: ['HOME=/tmp/ephemeral', 'GITLAB_TOKEN=secret'],
+          term: [
+            { cls: 't-prompt', text: '$ glab mr list' },
+            { cls: 't-muted',  text: 'spawn /usr/local/bin/glab (isolated HOME)' },
+            { cls: 't-muted',  text: '→ https://gitlab.example.com/api/v4/...' },
+          ]
+        },
+        {
+          node: 'scrub', tone: 'ok', edge: 'e-cli-scrub', edgeCls: 'lit-ok',
+          title: '5. Потоковый scrubber и запись в аудит',
+          body: 'Вывод проходит через потоковый фильтр (ловит raw, base64, hex, JSON, URL-кодировки). Событие записывается в MAC-цепочку audit.log.',
+          pills: ['scrubber: 1 match', 'audit: BLAKE3+MAC'],
+          term: [
+            { cls: 't-prompt', text: '$ glab mr list' },
+            { cls: 't-ok',     text: '!99  feat: payment retry   (develop)' },
+            { cls: 't-muted',  text: 'debug header: ', badge: '[REDACTED:gitlab-token]' },
+          ]
+        },
+        {
+          node: 'agent', tone: 'ok', edge: 'e-scrub-agent', edgeCls: 'lit-ok',
+          title: '6. Агент получает чистый ответ',
+          body: 'Агент получил список MR и код выхода 0. Дочерний процесс завершён, временный HOME удалён, а секрет так и не попал в контекст LLM.',
+          pills: ['exit=0', 'утечка=0 байт'],
+          term: [
+            { cls: 't-prompt', text: '$ glab mr list' },
+            { cls: 't-ok',     text: '!99  feat: payment retry   (develop)' },
+            { cls: 't-muted',  text: 'debug header: ', badge: '[REDACTED:gitlab-token]' },
+            { cls: 't-ok',     text: 'exit=0' },
+          ]
+        }
+      ]
+    },
+
+    deny: {
+      shimLabel: 'argv[0] = "gh"',
+      cliLabel: 'НЕ ЗАПУСКАЕТСЯ',
+      humanSub: 'не беспокоит',
+      steps: [
+        {
+          node: 'agent', tone: 'active', edge: null,
+          title: '1. Агент пытается украсть токен или подменить хост',
+          body: 'При prompt-injection или ошибке агент вызывает gh auth token или пытается отправить токен на сторонний сервер через --hostname evil.example.',
+          pills: ['gh auth token', '--hostname evil.example'],
+          term: [
+            { cls: 't-prompt', text: '$ gh auth token' },
+            { cls: 't-muted',  text: '# попытка вытащить токен в stdout' },
+          ]
+        },
+        {
+          node: 'shim', tone: 'active', edge: 'e-agent-shim', edgeCls: 'lit',
+          title: '2. Shim перехватывает вызов',
+          body: 'Вместо системного gh запускается shim ~/.pvault/shims/gh и отправляет аргументы ["auth", "token"] в pvaultd.',
+          pills: ['argv[0]="gh"', 'args=["auth","token"]'],
+          term: [
+            { cls: 't-prompt', text: '$ gh auth token' },
+            { cls: 't-muted',  text: '→ shim(gh) → agent.sock: exec ["auth","token"]' },
+          ]
+        },
+        {
+          node: 'daemon', tone: 'bad', edge: 'e-shim-daemon', edgeCls: 'lit-bad',
+          title: '3. Мгновенный отказ на уровне политики',
+          body: 'Пресет gh блокирует auth, ext, config и флаг --hostname. Реальный /local/bin/gh даже не стартует, секрет из памяти не читается.',
+          pills: ['arg_denied', 'бинарник не запущен'],
+          term: [
+            { cls: 't-prompt', text: '$ gh auth token' },
+            { cls: 't-bad',    text: '✕ policy deny: deny_prefixes ["auth"]' },
+            { cls: 't-muted',  text: 'audit.log ← decision=arg_denied (MAC)' },
+          ]
+        },
+        {
+          node: 'agent', tone: 'bad', edge: 'e-daemon-deny', edgeCls: 'lit-bad',
+          title: '4. Агент получает exit 126, секрет в безопасности',
+          body: 'В терминал агента возвращается только код причины и статус 126. Попытка зафиксирована в неподделываемом аудите.',
+          pills: ['exit=126', 'секрет не тронут'],
+          term: [
+            { cls: 't-prompt', text: '$ gh auth token' },
+            { cls: 't-bad',    text: 'pvault: arg_denied: arguments do not match allow_prefixes' },
+            { cls: 't-bad',    text: 'exit=126' },
+          ]
+        }
+      ]
+    },
+
+    approve: {
+      shimLabel: 'argv[0] = "psql"',
+      cliLabel: '/lib/pg/18/psql',
+      humanSub: 'нажми y или n ↓',
+      steps: [
+        {
+          node: 'agent', tone: 'active', edge: null,
+          title: '1. Агент пытается выполнить изменяющий SQL',
+          body: 'SELECT-запросы проходят автоматически, но агент отправляет DROP TABLE. Токена и пароля БД у агента нет.',
+          pills: ['psql', 'PGSSLMODE=verify-full'],
+          term: [
+            { cls: 't-prompt', text: '$ psql -c "DROP TABLE tmp_import;"' },
+          ]
+        },
+        {
+          node: 'shim', tone: 'active', edge: 'e-agent-shim', edgeCls: 'lit',
+          title: '2. Shim отправляет запрос демону',
+          body: '~/.pvault/shims/psql передаёт аргументы по agent.sock и ждёт решения.',
+          pills: ['argv[0]="psql"', 'stdin=off'],
+          term: [
+            { cls: 't-prompt', text: '$ psql -c "DROP TABLE tmp_import;"' },
+            { cls: 't-muted',  text: '→ shim(psql) → agent.sock' },
+          ]
+        },
+        {
+          node: 'daemon', tone: 'warn', edge: 'e-shim-daemon', edgeCls: 'lit-warn',
+          title: '3. Сработало правило approve_tokens_ci ("*drop*")',
+          body: 'pvaultd ставит вызов на паузу (60 с), фиксирует хеши конфигов и бинарника и отправляет запрос человеку.',
+          pills: ['rule=*drop*', 'ID=A7K9M2P4', 'таймаут 60с'],
+          term: [
+            { cls: 't-prompt', text: '$ psql -c "DROP TABLE tmp_import;"' },
+            { cls: 't-warn',   text: 'pvault: waiting for human approval A7K9M2P4 (60s)' },
+          ]
+        },
+        {
+          node: 'human', tone: 'warn', edge: 'e-daemon-human', edgeCls: 'lit-warn',
+          interactivePause: true,
+          title: '4. Решение за человеком в pvault watch',
+          body: 'Приходит desktop-уведомление (без секретов и флагов). Попробуй сам нажать «Одобрить (y)» или «Отклонить (n)» выше.',
+          pills: ['admin.sock (auth)', 'выбери y / n'],
+          term: [
+            { cls: 't-prompt', text: '$ psql -c "DROP TABLE tmp_import;"' },
+            { cls: 't-warn',   text: 'pvault: waiting for human approval A7K9M2P4 (60s)' },
+            { cls: 't-muted',  text: '# ждём решение человека...' },
+          ]
+        },
+        {
+          node: 'cli', tone: 'ok', edge: 'e-daemon-cli', edgeCls: 'lit-ok',
+          title: '5. После одобрения — повторная проверка и запуск',
+          body: 'Демон перепроверяет политику, SHA-256 и неизменность файлов проекта, затем запускает psql с PGPASSWORD из RAM.',
+          pills: ['re-verify ok', 'scram-sha-256', 'verify-full'],
+          term: [
+            { cls: 't-prompt', text: '$ psql -c "DROP TABLE tmp_import;"' },
+            { cls: 't-ok',     text: '✓ approved A7K9M2P4 → spawn /usr/lib/postgresql/18/bin/psql' },
+            { cls: 't-ok',     text: 'DROP TABLE' },
+            { cls: 't-ok',     text: 'exit=0' },
+          ]
+        }
+      ]
+    }
+  };
+
+  const SHIM_DATA = {
+    glab: {
+      link: '~/.pvault/shims/glab → ~/.pvault/bin/pvault',
+      real: '/usr/local/bin/glab',
+      secret: 'GITLAB_TOKEN=secret:gitlab-token',
+      rule: 'allow: mr, issue, ci · approve: mr merge, api · deny: auth, --hostname'
+    },
+    gh: {
+      link: '~/.pvault/shims/gh → ~/.pvault/bin/pvault',
+      real: '/usr/bin/gh',
+      secret: 'GH_TOKEN=secret:github-token',
+      rule: 'preset gh · allow: pr, issue, status · approve: pr merge, api · deny: auth'
+    },
+    psql: {
+      link: '~/.pvault/shims/psql → ~/.pvault/bin/pvault',
+      real: '/usr/lib/postgresql/18/bin/psql',
+      secret: 'PGPASSWORD=secret:pg-pass (verify-full + scram-sha-256)',
+      rule: 'preset psql · allow: -c SELECT · approve: DROP/UPDATE/INSERT · deny: -h, \\!'
+    },
+    wrangler: {
+      link: '~/.pvault/shims/wrangler → ~/.pvault/bin/pvault',
+      real: '/usr/bin/node + /usr/local/lib/wrangler/bin/wrangler.js',
+      secret: 'CLOUDFLARE_API_TOKEN=secret:cf-token',
+      rule: 'preset wrangler · allow: whoami, tail, d1 · approve: deploy, publish, delete'
+    }
+  };
+
+  let curScenario = 'allow';
+  let curStep = 0;
+  let playing = true;
+  let timer = null;
+  let deniedByHuman = false;
+  const reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  const $ = (id) => document.getElementById(id);
+
+  function clearClasses() {
+    document.querySelectorAll('.node-group').forEach(el => {
+      el.classList.remove('active', 'ok', 'bad', 'warn');
+    });
+    document.querySelectorAll('.edge').forEach(el => {
+      el.classList.remove('lit', 'lit-ok', 'lit-bad', 'lit-warn');
+    });
+  }
+
+  function movePacket(x, y, tone) {
+    const pkt = $('packet');
+    const dot = $('packet-dot');
+    const glow = $('packet-glow');
+    const color = tone === 'bad' ? 'var(--bad)'
+                : tone === 'warn' ? 'var(--warn)'
+                : tone === 'ok' ? 'var(--ok)'
+                : 'var(--accent-main)';
+    dot.setAttribute('fill', color);
+    glow.setAttribute('fill', color);
+    pkt.style.transition = reducedMotion ? 'none' : 'transform 0.48s cubic-bezier(0.22, 1, 0.36, 1)';
+    pkt.style.transform = `translate(${x}px, ${y}px)`;
+  }
+
+  function renderDots(sc) {
+    const wrap = $('step-dots');
+    wrap.innerHTML = '';
+    sc.steps.forEach((s, idx) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'step-dot';
+      b.setAttribute('aria-label', `Шаг ${idx + 1}`);
+      if (idx < curStep) b.classList.add('done');
+      if (idx === curStep) {
+        b.classList.add('active');
+        if (s.tone && s.tone !== 'active') b.classList.add(s.tone);
+        if (deniedByHuman && idx === sc.steps.length - 1) {
+          b.classList.remove('ok');
+          b.classList.add('bad');
+        }
+      }
+      b.addEventListener('click', () => {
+        deniedByHuman = false;
+        curStep = idx;
+        renderStep();
+        scheduleNext();
+      });
+      wrap.appendChild(b);
+    });
+  }
+
+  function renderStep() {
+    const sc = SCENARIOS[curScenario];
+    let st = sc.steps[curStep];
+
+    if (curScenario === 'approve' && curStep === sc.steps.length - 1 && deniedByHuman) {
+      st = {
+        node: 'agent', tone: 'bad', edge: 'e-daemon-deny', edgeCls: 'lit-bad',
+        title: '5. Отклонено человеком (n)',
+        body: 'Вы нажали n в pvault watch. Демон закрыл запрос без запуска psql и записал отказ в аудит.',
+        pills: ['approval_denied', 'exit=126', 'БД не тронута'],
+        term: [
+          { cls: 't-prompt', text: '$ psql -c "DROP TABLE tmp_import;"' },
+          { cls: 't-warn',   text: 'pvault: waiting for human approval A7K9M2P4 (60s)' },
+          { cls: 't-bad',    text: 'pvault: approval_denied: denied by human' },
+          { cls: 't-bad',    text: 'exit=126' },
+        ]
+      };
+    }
+
+    $('svg-shim-name').textContent = sc.shimLabel;
+    $('svg-cli-bin').textContent = sc.cliLabel;
+    $('svg-human-sub').textContent = sc.humanSub;
+
+    clearClasses();
+    const nodeEl = $('n-' + st.node);
+    if (nodeEl) nodeEl.classList.add(st.tone || 'active');
+    if (st.edge) {
+      const edgeEl = $(st.edge);
+      if (edgeEl) edgeEl.classList.add(st.edgeCls || 'lit');
+    }
+
+    const pos = NODES[st.node];
+    movePacket(pos.x, pos.y, st.tone);
+
+    $('stage-status').textContent = `Шаг ${curStep + 1} из ${sc.steps.length}`;
+    $('nar-title').textContent = st.title;
+    $('nar-body').textContent = st.body;
+
+    const pills = $('nar-pills');
+    pills.innerHTML = '';
+    st.pills.forEach(p => {
+      const span = document.createElement('span');
+      span.className = 'kv-pill';
+      span.textContent = p;
+      pills.appendChild(span);
+    });
+
+    const term = $('terminal-out');
+    term.innerHTML = '';
+    st.term.forEach(line => {
+      const div = document.createElement('div');
+      div.className = 'term-line ' + (line.cls || '');
+      div.textContent = line.text;
+      if (line.badge) {
+        const sp = document.createElement('span');
+        sp.className = 't-redact';
+        sp.textContent = line.badge;
+        div.appendChild(sp);
+      }
+      term.appendChild(div);
+    });
+
+    const bar = $('approval-bar');
+    bar.classList.toggle('visible', Boolean(st.interactivePause));
+
+    renderDots(sc);
+  }
+
+  function scheduleNext() {
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (!playing) return;
+    const sc = SCENARIOS[curScenario];
+    const st = sc.steps[curStep];
+    if (st.interactivePause) return; // pause so user can click y / n
+    const delay = curStep === sc.steps.length - 1 ? 3400 : 2100;
+    timer = setTimeout(() => {
+      if (curStep < sc.steps.length - 1) {
+        curStep++;
+      } else {
+        deniedByHuman = false;
+        curStep = 0;
+      }
+      renderStep();
+      scheduleNext();
+    }, delay);
+  }
+
+  function selectScenario(name) {
+    curScenario = name;
+    curStep = 0;
+    deniedByHuman = false;
+    document.querySelectorAll('.sc-btn').forEach(b => {
+      b.setAttribute('aria-pressed', b.dataset.scenario === name ? 'true' : 'false');
+    });
+    renderStep();
+    scheduleNext();
+  }
+
+  document.querySelectorAll('.sc-btn').forEach(b => {
+    b.addEventListener('click', () => selectScenario(b.dataset.scenario));
+  });
+
+  $('btn-play').addEventListener('click', () => {
+    playing = !playing;
+    $('btn-play').textContent = playing ? 'Пауза' : 'Запустить';
+    if (playing) scheduleNext();
+    else if (timer) { clearTimeout(timer); timer = null; }
+  });
+
+  $('btn-step').addEventListener('click', () => {
+    playing = false;
+    $('btn-play').textContent = 'Запустить';
+    if (timer) { clearTimeout(timer); timer = null; }
+    const sc = SCENARIOS[curScenario];
+    deniedByHuman = false;
+    curStep = (curStep + 1) % sc.steps.length;
+    renderStep();
+  });
+
+  $('btn-replay').addEventListener('click', () => {
+    deniedByHuman = false;
+    curStep = 0;
+    playing = true;
+    $('btn-play').textContent = 'Пауза';
+    renderStep();
+    scheduleNext();
+  });
+
+  $('btn-approve').addEventListener('click', () => {
+    deniedByHuman = false;
+    curStep = SCENARIOS.approve.steps.length - 1;
+    renderStep();
+    scheduleNext();
+  });
+
+  $('btn-deny').addEventListener('click', () => {
+    deniedByHuman = true;
+    curStep = SCENARIOS.approve.steps.length - 1;
+    renderStep();
+    scheduleNext();
+  });
+
+  // Tabs
+  document.querySelectorAll('.tab-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const target = btn.dataset.tab;
+      document.querySelectorAll('.tab-btn').forEach(b => b.setAttribute('aria-selected', b === btn ? 'true' : 'false'));
+      document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === 'panel-' + target));
+    });
+  });
+
+  // Shim interactive PATH trace
+  function renderShim(tool) {
+    const info = SHIM_DATA[tool];
+    document.querySelectorAll('.shim-chip').forEach(c => {
+      c.setAttribute('aria-pressed', c.dataset.tool === tool ? 'true' : 'false');
+    });
+    const el = $('shim-trace');
+    el.innerHTML = `
+      <div class="path-row hit">
+        <span>1. ~/.pvault/shims/<strong>${tool}</strong></span>
+        <span class="badge ok">найден первым</span>
+      </div>
+      <div class="path-arrow">симлинк: ${info.link}<br/>pvault видит argv[0]="${tool}" → шлёт в pvaultd</div>
+      <div class="path-row skipped">
+        <span>2. /usr/local/bin · /usr/bin · ~/.local/bin</span>
+        <span class="badge info">агент сюда не доходит</span>
+      </div>
+      <div class="path-arrow">демон проверяет SHA-256 и запускает:<br/><strong>${info.real}</strong><br/>env: ${info.secret}<br/>${info.rule}</div>
+    `;
+  }
+
+  document.querySelectorAll('.shim-chip').forEach(c => {
+    c.addEventListener('click', () => renderShim(c.dataset.tool));
+  });
+
+  // Shamir 2-of-3 interactive cards
+  const selectedShares = new Set([0]);
+  function renderShamir() {
+    document.querySelectorAll('.png-card').forEach(c => {
+      const idx = Number(c.dataset.share);
+      c.setAttribute('aria-pressed', selectedShares.has(idx) ? 'true' : 'false');
+    });
+    const n = selectedShares.size;
+    const meter = $('shamir-meter');
+    const txt = $('shamir-text');
+    const badge = $('shamir-badge');
+    if (n >= 2) {
+      meter.classList.add('unlocked');
+      txt.textContent = `Выбрано ${n} из 3 — порог достигнут, сейф и подписанная политика восстанавливаются!`;
+      badge.className = 'badge ok';
+      badge.textContent = 'Восстановлено';
+    } else {
+      meter.classList.remove('unlocked');
+      txt.textContent = `Выбрано ${n} из 3 — математически 0 бит информации о содержимом сейфа.`;
+      badge.className = 'badge warn';
+      badge.textContent = `Нужно ещё ${2 - n}`;
+    }
+  }
+
+  document.querySelectorAll('.png-card').forEach(c => {
+    c.addEventListener('click', () => {
+      const idx = Number(c.dataset.share);
+      if (selectedShares.has(idx)) selectedShares.delete(idx);
+      else selectedShares.add(idx);
+      renderShamir();
+    });
+  });
+
+  // Init
+  renderShim('glab');
+  renderShamir();
+  renderStep();
+  scheduleNext();
+})();
+</script>
+</body>
+</html>
