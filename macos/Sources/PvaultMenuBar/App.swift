@@ -309,89 +309,100 @@ final class AppModel: ObservableObject {
 
     private static func derivePublicKey(from seedBuffer: SeedBuffer) async -> Result<(String, String), HelperError> {
         let exeURL = EngineController.pvaultExecutableURL
-        return await Task.detached(priority: .userInitiated) { () -> Result<(String, String), HelperError> in
-            guard FileManager.default.isExecutableFile(atPath: exeURL.path) else {
-                return .failure(HelperError(message: "Missing pvault binary at \(exeURL.path)"))
-            }
-
-            let proc = Process()
-            proc.executableURL = exeURL
-            proc.arguments = ["approver", "pubkey-from-seed"]
-
-            let stdinPipe = Pipe()
-            let stdoutPipe = Pipe()
-            let stderrPipe = Pipe()
-            proc.standardInput = stdinPipe
-            proc.standardOutput = stdoutPipe
-            proc.standardError = stderrPipe
-
-            do {
-                try proc.run()
-            } catch {
-                return .failure(HelperError(message: "Failed to run pvault: \(error.localizedDescription)"))
-            }
-
-            try? stdinPipe.fileHandleForReading.close()
-            try? stdoutPipe.fileHandleForWriting.close()
-            try? stderrPipe.fileHandleForWriting.close()
-
-            let writeHandle = stdinPipe.fileHandleForWriting
-            _ = fcntl(writeHandle.fileDescriptor, F_SETNOSIGPIPE, 1)
-
-            var hexLine = seedBuffer.withUnsafeBytes { EngineController.hexEncode($0) }
-            hexLine.append(0x0A)
-            defer { KeychainStore.zeroBytes(&hexLine) }
-
-            do {
-                try writeHandle.write(contentsOf: hexLine)
-                try writeHandle.close()
-            } catch {
-                proc.terminate()
-                return .failure(HelperError(message: "Failed to pass seed to pvault: \(error.localizedDescription)"))
-            }
-
-            // Read stdout and stderr concurrently to prevent pipe buffer deadlocks.
-            final class DataBox: @unchecked Sendable {
-                var data = Data()
-            }
-            let errBox = DataBox()
-            let group = DispatchGroup()
-            group.enter()
+        // The helper blocks on pipes and DispatchGroup.wait(), so run it on a GCD queue
+        // instead of a Swift concurrency cooperative thread.
+        return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                errBox.data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-                try? stderrPipe.fileHandleForReading.close()
-                group.leave()
+                continuation.resume(returning: runPubkeyHelper(exeURL: exeURL, seedBuffer: seedBuffer))
             }
+        }
+    }
 
-            let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-            try? stdoutPipe.fileHandleForReading.close()
-            group.wait()
-            proc.waitUntilExit()
+    private nonisolated static func runPubkeyHelper(
+        exeURL: URL,
+        seedBuffer: SeedBuffer
+    ) -> Result<(String, String), HelperError> {
+        guard FileManager.default.isExecutableFile(atPath: exeURL.path) else {
+            return .failure(HelperError(message: "Missing pvault binary at \(exeURL.path)"))
+        }
 
-            let outStr = String(decoding: outData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            let errStr = String(decoding: errBox.data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        let proc = Process()
+        proc.executableURL = exeURL
+        proc.arguments = ["approver", "pubkey-from-seed"]
 
-            guard proc.terminationStatus == 0 else {
-                let detail = errStr.isEmpty ? "exit \(proc.terminationStatus)" : errStr
-                return .failure(HelperError(message: "pubkey-from-seed failed: \(detail)"))
+        let stdinPipe = Pipe()
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        proc.standardInput = stdinPipe
+        proc.standardOutput = stdoutPipe
+        proc.standardError = stderrPipe
+
+        do {
+            try proc.run()
+        } catch {
+            return .failure(HelperError(message: "Failed to run pvault: \(error.localizedDescription)"))
+        }
+
+        try? stdinPipe.fileHandleForReading.close()
+        try? stdoutPipe.fileHandleForWriting.close()
+        try? stderrPipe.fileHandleForWriting.close()
+
+        let writeHandle = stdinPipe.fileHandleForWriting
+        _ = fcntl(writeHandle.fileDescriptor, F_SETNOSIGPIPE, 1)
+
+        var hexLine = seedBuffer.withUnsafeBytes { EngineController.hexEncode($0) }
+        hexLine.append(0x0A)
+        defer { KeychainStore.zeroBytes(&hexLine) }
+
+        do {
+            try writeHandle.write(contentsOf: hexLine)
+            try writeHandle.close()
+        } catch {
+            proc.terminate()
+            return .failure(HelperError(message: "Failed to pass seed to pvault: \(error.localizedDescription)"))
+        }
+
+        // Read stdout and stderr concurrently to prevent pipe buffer deadlocks.
+        final class DataBox: @unchecked Sendable {
+            var data = Data()
+        }
+        let errBox = DataBox()
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            errBox.data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            try? stderrPipe.fileHandleForReading.close()
+            group.leave()
+        }
+
+        let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+        try? stdoutPipe.fileHandleForReading.close()
+        group.wait()
+        proc.waitUntilExit()
+
+        let outStr = String(decoding: outData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        let errStr = String(decoding: errBox.data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard proc.terminationStatus == 0 else {
+            let detail = errStr.isEmpty ? "exit \(proc.terminationStatus)" : errStr
+            return .failure(HelperError(message: "pubkey-from-seed failed: \(detail)"))
+        }
+
+        var fingerprint = ""
+        for line in errStr.split(separator: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("fingerprint:") {
+                fingerprint = trimmed
+                    .dropFirst("fingerprint:".count)
+                    .trimmingCharacters(in: .whitespaces)
+                break
             }
+        }
 
-            var fingerprint = ""
-            for line in errStr.split(separator: "\n") {
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                if trimmed.hasPrefix("fingerprint:") {
-                    fingerprint = trimmed
-                        .dropFirst("fingerprint:".count)
-                        .trimmingCharacters(in: .whitespaces)
-                    break
-                }
-            }
-
-            guard !outStr.isEmpty else {
-                return .failure(HelperError(message: "pubkey-from-seed produced empty output"))
-            }
-            return .success((outStr, fingerprint))
-        }.value
+        guard !outStr.isEmpty else {
+            return .failure(HelperError(message: "pubkey-from-seed produced empty output"))
+        }
+        return .success((outStr, fingerprint))
     }
 }
 
