@@ -1,6 +1,8 @@
 //! Mac policy editor end to end: the CLI `policy_sign` concurrency guard
-//! and (from T1.6) the scoped policy-edit session on `admin.sock`.
+//! and the scoped policy-edit session on `admin.sock` (authentication,
+//! scope guard, framing integrity, `read`, `preview` and `commit`).
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -8,23 +10,41 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
+use pentimento_agent_vault::approver::wire::{
+    auth_message, encode_signature_b64, APPROVER_AUTH_CTX,
+};
 use pentimento_agent_vault::fs_io;
 use pentimento_agent_vault::ipc::frame::{
     parse_control, write_control, write_frame, FrameReader, FrameType, IdlePolicy,
 };
-use pentimento_agent_vault::ipc::proto::{ClientMsg, DaemonMsg, Role};
+use pentimento_agent_vault::ipc::proto::{
+    ApprovalView, ClientMsg, DaemonMsg, ExecMode, ExecRequest, Role,
+};
 use pentimento_agent_vault::paths::PvPaths;
-use pentimento_agent_vault::policy::sign::{read_top_level_version, sign_policy, PolicyScope};
+use pentimento_agent_vault::policy::sign::{
+    pair_digest, read_top_level_version, sign_policy, PolicyScope,
+};
+use pentimento_agent_vault::policy_edit::wire::{
+    open_reply, pe_client_mac, pe_server_mac, request_mac, seal_request, session_key, PeReply,
+    PeRequest,
+};
 use pentimento_agent_vault::vault::format::{
     client_mac, derive_keys, derive_root, open_vault, parse_header, read_vault_file, KdfId, RootKey,
 };
 use pentimento_agent_vault::vault::store::VaultBody;
 use pentimento_agent_vault::{hex_decode, hex_lower, ErrorCode};
-use pentimento_core::{SigningAlgorithm, SigningSecretKey};
+use pentimento_core::{
+    encode_signing_public_key_armored, format_fingerprint, SigningAlgorithm, SigningSecretKey,
+};
+use zeroize::Zeroizing;
 
 const BIN: &str = env!("CARGO_BIN_EXE_pentimento-agent-vault");
 const FAKE: &str = env!("CARGO_BIN_EXE_pvault-fake-tool");
 const PASSWORD: &str = "policy edit password";
+const SOCK: &str = "box";
+const TOK: &str = "zq9-policy-edit-token-31337";
 
 // ---------------------------------------------------------------------------
 // Harness (copied from `approver.rs` / `daemon_admin.rs`: integration test
@@ -65,6 +85,21 @@ impl TestRoot {
         std::fs::create_dir_all(&d).unwrap();
         std::fs::canonicalize(&d).unwrap()
     }
+
+    /// The canonical project `<home>/src/proj` (also the `box` workspace).
+    fn project(&self) -> PathBuf {
+        let dir = self.user_home.join("src").join("proj");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::canonicalize(&dir).unwrap()
+    }
+
+    fn named_sock(&self) -> PathBuf {
+        self.paths().named_agent_sock(SOCK).unwrap()
+    }
+
+    fn approver_sock(&self) -> PathBuf {
+        self.paths().approver_sock()
+    }
 }
 
 fn pvault(root: &TestRoot) -> Command {
@@ -94,7 +129,6 @@ fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Option<ExitStatus>
     }
 }
 
-#[allow(dead_code)] // Used by later policy-edit tests.
 fn wait_until(timeout: Duration, mut f: impl FnMut() -> bool) -> bool {
     let end = Instant::now() + timeout;
     loop {
@@ -323,7 +357,6 @@ fn auth(root: &TestRoot) -> Conn {
     }
 }
 
-#[allow(dead_code)] // Used by later policy-edit tests.
 fn secret_set(c: &mut Conn, name: &str, value: &[u8]) {
     c.send(&ClientMsg::SecretSet { name: name.into() }).unwrap();
     write_frame(&mut c.stream, FrameType::SecretIn, value).unwrap();
@@ -333,14 +366,12 @@ fn secret_set(c: &mut Conn, name: &str, value: &[u8]) {
     }
 }
 
-#[allow(dead_code)] // Used by later policy-edit tests.
 fn lock(root: &TestRoot) {
     let mut c = Conn::hello(&root.paths().admin_sock(), Role::Admin).unwrap();
     c.send(&ClientMsg::Lock).unwrap();
     assert!(matches!(c.recv().unwrap(), DaemonMsg::Ok));
 }
 
-#[allow(dead_code)] // Used by later policy-edit tests.
 fn signing_key(root: &TestRoot) -> SigningSecretKey {
     let file = read_vault_file(&root.paths().vault_pv()).unwrap();
     let header = parse_header(&file).unwrap();
@@ -351,7 +382,6 @@ fn signing_key(root: &TestRoot) -> SigningSecretKey {
 }
 
 /// Signs `text` for `scope` with the vault's key (offline) and writes the pair.
-#[allow(dead_code)] // Used by later policy-edit tests.
 fn sign_offline(root: &TestRoot, scope: PolicyScope, text: &str) {
     let sk = signing_key(root);
     let version = read_top_level_version(text.as_bytes()).unwrap();
@@ -409,13 +439,11 @@ fn commit_policy(root: &TestRoot, c: &mut Conn, scope: &PolicyScope, text: &str)
     }
 }
 
-#[allow(dead_code)] // Used by later policy-edit tests.
 fn sha256_hex(p: &Path) -> String {
     hex_lower(&fs_io::sha256_file_nofollow(p, 1 << 30).unwrap())
 }
 
 /// A canonical copy of the fake tool at `<root>/tools/<name>`.
-#[allow(dead_code)] // Used by later policy-edit tests.
 fn tool_copy(root: &TestRoot, name: &str) -> PathBuf {
     let dst = root.side_dir("tools").join(name);
     std::fs::copy(FAKE, &dst).unwrap();
@@ -607,4 +635,1077 @@ fn cli_guard_policy_sign_audit_has_no_socket() {
     let sign = signs[0].as_object().unwrap();
     assert_eq!(sign["workspace"], "global");
     assert!(!sign.contains_key("socket"), "{sign:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Policy-edit session client.
+// ---------------------------------------------------------------------------
+
+/// An authenticated policy-edit session (`seq` is the next request's).
+struct PeSession {
+    conn: Conn,
+    k_sess: Zeroizing<[u8; 32]>,
+    seq: u64,
+}
+
+fn rand_nonce() -> [u8; 32] {
+    let mut n = [0u8; 32];
+    getrandom::fill(&mut n).unwrap();
+    n
+}
+
+/// `policy_edit_auth_init` on `c`: `(nonce_s, salt, kdf_id)` or the reply.
+#[allow(clippy::result_large_err)] // Test helpers return the raw reply.
+fn pe_challenge(c: &mut Conn) -> Result<([u8; 32], [u8; 16], u8), DaemonMsg> {
+    c.send(&ClientMsg::PolicyEditAuthInit).unwrap();
+    match c.recv().unwrap() {
+        DaemonMsg::PolicyEditChallenge {
+            nonce_s,
+            salt,
+            kdf_id,
+        } => Ok((
+            hex_decode::<32>(&nonce_s).unwrap(),
+            hex_decode::<16>(&salt).unwrap(),
+            kdf_id,
+        )),
+        other => Err(other),
+    }
+}
+
+/// `K_auth` for `password` under the challenge's `salt` / `kdf_id`.
+fn k_auth_for(password: &str, salt: &[u8; 16], kdf_id: u8) -> Zeroizing<[u8; 32]> {
+    let rk = derive_root(password, salt, KdfId::from_byte(kdf_id).unwrap()).unwrap();
+    derive_keys(&rk).k_auth
+}
+
+/// Answers a policy-edit challenge on `c` with `password`.
+#[allow(clippy::result_large_err)] // Test helpers return the raw reply.
+fn pe_respond(
+    mut c: Conn,
+    password: &str,
+    (nonce_s, salt, kdf_id): ([u8; 32], [u8; 16], u8),
+) -> Result<PeSession, (Conn, DaemonMsg)> {
+    let k_auth = k_auth_for(password, &salt, kdf_id);
+    let nonce_c = rand_nonce();
+    c.send(&ClientMsg::PolicyEditAuthResponse {
+        nonce_c: hex_lower(&nonce_c),
+        client_mac: hex_lower(&pe_client_mac(&k_auth, &nonce_s, &nonce_c)),
+    })
+    .unwrap();
+    match c.recv().unwrap() {
+        DaemonMsg::PolicyEditAuthOk { server_mac } => {
+            assert_eq!(
+                server_mac,
+                hex_lower(&pe_server_mac(&k_auth, &nonce_s, &nonce_c))
+            );
+            Ok(PeSession {
+                conn: c,
+                k_sess: session_key(&k_auth, &nonce_s, &nonce_c),
+                seq: 1,
+            })
+        }
+        other => Err((c, other)),
+    }
+}
+
+/// Opens a policy-edit session with `password`; on failure returns the
+/// daemon's reply (the connection is dropped).
+#[allow(clippy::result_large_err)] // Test helpers return the raw reply.
+fn pe_auth(root: &TestRoot, password: &str) -> Result<PeSession, DaemonMsg> {
+    let mut c = Conn::hello(&root.paths().admin_sock(), Role::Admin).unwrap();
+    let ch = pe_challenge(&mut c)?;
+    pe_respond(c, password, ch).map_err(|(_, m)| m)
+}
+
+/// [`pe_auth`] with the right password.
+#[track_caller]
+fn pe_session(root: &TestRoot) -> PeSession {
+    match pe_auth(root, PASSWORD) {
+        Ok(s) => s,
+        Err(other) => panic!("policy-edit auth failed: {other:?}"),
+    }
+}
+
+impl PeSession {
+    fn send_raw(&mut self, msg: &ClientMsg) {
+        self.conn.send(msg).unwrap();
+    }
+
+    /// Sends `body` as request `seq` with a valid MAC.
+    fn send_body(&mut self, seq: u64, body: &[u8]) {
+        let msg = ClientMsg::PolicyEdit {
+            seq,
+            body_b64: B64.encode(body),
+            mac: hex_lower(&request_mac(&self.k_sess, seq, body)),
+        };
+        self.send_raw(&msg);
+    }
+
+    /// The next frame: its raw body and the parsed message.
+    fn recv_raw(&mut self) -> (Vec<u8>, DaemonMsg) {
+        let frame = self
+            .conn
+            .reader
+            .read_frame(IdlePolicy::Deadline)
+            .unwrap()
+            .expect("eof");
+        let msg = parse_control(&frame).unwrap();
+        (frame.body.to_vec(), msg)
+    }
+
+    /// Verifies a `policy_edit_reply` for the current `seq` and advances it.
+    #[track_caller]
+    fn open(&mut self, msg: DaemonMsg) -> PeReply {
+        match msg {
+            DaemonMsg::PolicyEditReply { seq, body_b64, mac } => {
+                let reply = open_reply(&self.k_sess, self.seq, seq, &body_b64, &mac).unwrap();
+                self.seq += 1;
+                reply
+            }
+            other => panic!("expected policy_edit_reply, got {other:?}"),
+        }
+    }
+
+    #[track_caller]
+    fn call(&mut self, req: &PeRequest) -> PeReply {
+        let msg = seal_request(&self.k_sess, self.seq, req).unwrap();
+        self.send_raw(&msg);
+        let (_, reply) = self.recv_raw();
+        self.open(reply)
+    }
+
+    /// `read`: `(policy bytes, pair_digest hex)`.
+    #[track_caller]
+    fn read(&mut self) -> (Vec<u8>, String) {
+        match self.call(&PeRequest::Read {}) {
+            PeReply::Read {
+                policy_b64,
+                pair_digest,
+                ..
+            } => (B64.decode(policy_b64).unwrap(), pair_digest),
+            other => panic!("expected read, got {other:?}"),
+        }
+    }
+
+    fn preview(&mut self, base: &str, candidate: &[u8]) -> PeReply {
+        self.call(&PeRequest::Preview {
+            base_pair_digest: base.to_owned(),
+            candidate_b64: B64.encode(candidate),
+        })
+    }
+
+    /// A successful `preview`; returns the candidate digest.
+    #[track_caller]
+    fn preview_ok(&mut self, base: &str, candidate: &[u8]) -> String {
+        match self.preview(base, candidate) {
+            PeReply::Preview { digest, .. } => digest,
+            other => panic!("expected preview, got {other:?}"),
+        }
+    }
+
+    fn commit(&mut self, digest: &str) -> PeReply {
+        self.call(&PeRequest::Commit {
+            digest: digest.to_owned(),
+        })
+    }
+}
+
+/// Expects a MAC'd `{"op":"error"}` with `want`; returns its message.
+#[track_caller]
+fn expect_pe_error(reply: PeReply, want: ErrorCode) -> String {
+    match reply {
+        PeReply::Error { code, message } => {
+            assert_eq!(code, want, "{message}");
+            message
+        }
+        other => panic!("expected policy-edit error {want}, got {other:?}"),
+    }
+}
+
+/// Every audit line, read from the log file (works while locked or
+/// rate-limited).
+fn audit_lines(root: &TestRoot) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(root.paths().audit_log())
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn events(root: &TestRoot, name: &str) -> Vec<serde_json::Value> {
+    audit_lines(root)
+        .into_iter()
+        .filter(|l| l["event"] == name)
+        .collect()
+}
+
+/// A wrong-password policy-edit attempt that must fail with `auth_failed`.
+#[track_caller]
+fn failed_pe_auth(root: &TestRoot) {
+    match pe_auth(root, "not the password") {
+        Err(DaemonMsg::Error { code, message }) => {
+            assert_eq!(code, ErrorCode::AuthFailed, "{message}")
+        }
+        Err(other) => panic!("expected auth_failed, got {other:?}"),
+        Ok(_) => panic!("wrong password authenticated"),
+    }
+}
+
+/// Whether the daemon reports the vault locked.
+fn is_locked(root: &TestRoot) -> bool {
+    let mut c = Conn::hello(&root.paths().admin_sock(), Role::Admin).unwrap();
+    c.send(&ClientMsg::Status).unwrap();
+    match c.recv().unwrap() {
+        DaemonMsg::StatusReply(st) => st.locked,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Policy-edit authentication.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pe_auth_success_audits_policy_edit_auth_allowed() {
+    let (root, _d) = running();
+    let before = events(&root, "admin_auth").len();
+    let mut s = pe_session(&root);
+    assert!(matches!(s.call(&PeRequest::Ping {}), PeReply::Pong {}));
+    let entries = events(&root, "policy_edit_auth");
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["decision"], "allowed");
+    assert!(entries[0].get("code").is_none(), "{:?}", entries[0]);
+    assert!(!entries[0]["mac"].is_null());
+    // Policy-edit authentication is not an admin authentication.
+    assert_eq!(events(&root, "admin_auth").len(), before);
+}
+
+#[test]
+fn pe_auth_wrong_password_auth_failed_audited_denied() {
+    let (root, _d) = running();
+    let mut c = Conn::hello(&root.paths().admin_sock(), Role::Admin).unwrap();
+    let ch = pe_challenge(&mut c).unwrap();
+    let (mut c, reply) = match pe_respond(c, "not the password", ch) {
+        Err(e) => e,
+        Ok(_) => panic!("wrong password authenticated"),
+    };
+    match reply {
+        DaemonMsg::Error { code, .. } => assert_eq!(code, ErrorCode::AuthFailed),
+        other => panic!("unexpected {other:?}"),
+    }
+    c.expect_closed();
+    let entries = events(&root, "policy_edit_auth");
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["decision"], "denied");
+    assert_eq!(entries[0]["code"], "auth_failed");
+}
+
+#[test]
+fn pe_auth_repeated_failures_rate_limited() {
+    let (root, _d) = running();
+    for _ in 0..5 {
+        failed_pe_auth(&root);
+    }
+    // The shared admin bucket now blocks both kinds of authentication.
+    match pe_auth(&root, PASSWORD) {
+        Err(DaemonMsg::RateLimited { retry_after_secs }) => assert!(retry_after_secs >= 1),
+        Err(other) => panic!("expected rate_limited, got {other:?}"),
+        Ok(_) => panic!("rate limit ignored"),
+    }
+    let mut c = Conn::hello(&root.paths().admin_sock(), Role::Admin).unwrap();
+    c.send(&ClientMsg::AuthInit).unwrap();
+    assert!(matches!(c.recv().unwrap(), DaemonMsg::RateLimited { .. }));
+    assert_eq!(events(&root, "policy_edit_auth").len(), 5);
+}
+
+#[test]
+fn pe_auth_parallel_burst_serializes() {
+    let (root, _d) = running();
+    let mut pending = Vec::new();
+    for _ in 0..8 {
+        let mut c = Conn::hello(&root.paths().admin_sock(), Role::Admin).unwrap();
+        let ch = pe_challenge(&mut c).unwrap();
+        pending.push((c, ch));
+    }
+    let replies: Vec<DaemonMsg> = std::thread::scope(|s| {
+        let handles: Vec<_> = pending
+            .into_iter()
+            .map(|(c, ch)| {
+                s.spawn(move || match pe_respond(c, "not the password", ch) {
+                    Err((_, m)) => m,
+                    Ok(_) => panic!("wrong password authenticated"),
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let failed = replies
+        .iter()
+        .filter(|m| {
+            matches!(
+                m,
+                DaemonMsg::Error {
+                    code: ErrorCode::AuthFailed,
+                    ..
+                }
+            )
+        })
+        .count();
+    let limited = replies
+        .iter()
+        .filter(|m| matches!(m, DaemonMsg::RateLimited { .. }))
+        .count();
+    assert_eq!(failed + limited, 8, "{replies:?}");
+    assert!(failed <= 5, "{replies:?}");
+    assert!(limited >= 3, "{replies:?}");
+}
+
+#[test]
+fn pe_auth_locked_vault_is_vault_locked() {
+    let (root, _d) = running();
+    lock(&root);
+    match pe_auth(&root, PASSWORD) {
+        Err(DaemonMsg::Error { code, message }) => {
+            assert_eq!(code, ErrorCode::VaultLocked, "{message}")
+        }
+        Err(other) => panic!("expected vault_locked, got {other:?}"),
+        Ok(_) => panic!("authenticated while locked"),
+    }
+    assert!(events(&root, "policy_edit_auth").is_empty());
+}
+
+#[test]
+fn pe_auth_rate_limited_while_locked_audits_admin_auth() {
+    let (root, _d) = running();
+    for _ in 0..5 {
+        failed_pe_auth(&root);
+    }
+    lock(&root);
+    let before = events(&root, "admin_auth").len();
+    match pe_auth(&root, PASSWORD) {
+        Err(DaemonMsg::RateLimited { .. }) => {}
+        Err(other) => panic!("expected rate_limited, got {other:?}"),
+        Ok(_) => panic!("rate limit ignored"),
+    }
+    let entries = events(&root, "admin_auth");
+    assert_eq!(entries.len(), before + 1, "{entries:?}");
+    let last = entries.last().unwrap();
+    assert_eq!(last["decision"], "denied");
+    assert_eq!(last["code"], "rate_limited");
+}
+
+#[test]
+fn pe_auth_on_authenticated_connection_invalid_request() {
+    let (root, _d) = running();
+    let mut c = auth(&root);
+    c.send(&ClientMsg::PolicyEditAuthInit).unwrap();
+    expect_error(&mut c, ErrorCode::InvalidRequest);
+    c.expect_closed();
+
+    let mut c = auth(&root);
+    c.send(&ClientMsg::PolicyEditAuthResponse {
+        nonce_c: hex_lower(&[1u8; 32]),
+        client_mac: hex_lower(&[2u8; 32]),
+    })
+    .unwrap();
+    expect_error(&mut c, ErrorCode::InvalidRequest);
+    c.expect_closed();
+}
+
+#[test]
+fn pe_auth_in_active_session_protocol_violation() {
+    let (root, _d) = running();
+    let mut s = pe_session(&root);
+    s.send_raw(&ClientMsg::PolicyEditAuthInit);
+    expect_error(&mut s.conn, ErrorCode::ProtocolViolation);
+    s.conn.expect_closed();
+}
+
+#[test]
+fn pe_auth_challenges_not_interchangeable() {
+    let (root, _d) = running();
+    // A policy-edit challenge cannot be answered with `auth_response`.
+    let mut c = Conn::hello(&root.paths().admin_sock(), Role::Admin).unwrap();
+    let (nonce_s, salt, kdf_id) = pe_challenge(&mut c).unwrap();
+    let k_auth = k_auth_for(PASSWORD, &salt, kdf_id);
+    let nonce_c = rand_nonce();
+    c.send(&ClientMsg::AuthResponse {
+        nonce_c: hex_lower(&nonce_c),
+        client_mac: hex_lower(&client_mac(&k_auth, &nonce_s, &nonce_c)),
+    })
+    .unwrap();
+    let message = expect_error(&mut c, ErrorCode::InvalidRequest);
+    assert!(message.contains("no pending auth challenge"), "{message}");
+    c.expect_closed();
+
+    // An admin challenge cannot be answered with `policy_edit_auth_response`.
+    let mut c = Conn::hello(&root.paths().admin_sock(), Role::Admin).unwrap();
+    let (nonce_s, root_key) = challenge(&mut c);
+    let k_auth = derive_keys(&root_key).k_auth;
+    c.send(&ClientMsg::PolicyEditAuthResponse {
+        nonce_c: hex_lower(&nonce_c),
+        client_mac: hex_lower(&pe_client_mac(&k_auth, &nonce_s, &nonce_c)),
+    })
+    .unwrap();
+    let message = expect_error(&mut c, ErrorCode::InvalidRequest);
+    assert!(
+        message.contains("no pending policy-edit challenge"),
+        "{message}"
+    );
+    c.expect_closed();
+}
+
+#[test]
+fn pe_auth_epoch_change_between_challenge_and_response_vault_locked() {
+    let (root, _d) = running();
+    let mut c = Conn::hello(&root.paths().admin_sock(), Role::Admin).unwrap();
+    let ch = pe_challenge(&mut c).unwrap();
+    lock(&root);
+    drop(unlock(&root));
+    match pe_respond(c, PASSWORD, ch) {
+        Err((mut c, DaemonMsg::Error { code, message })) => {
+            assert_eq!(code, ErrorCode::VaultLocked, "{message}");
+            c.expect_closed();
+        }
+        Err((_, other)) => panic!("expected vault_locked, got {other:?}"),
+        Ok(_) => panic!("stale challenge authenticated"),
+    }
+    assert!(events(&root, "policy_edit_auth").is_empty());
+}
+
+#[test]
+fn pe_auth_client_mac_spliced_into_auth_response_fails() {
+    let (root, _d) = running();
+    let mut c = Conn::hello(&root.paths().admin_sock(), Role::Admin).unwrap();
+    let (nonce_s, root_key) = challenge(&mut c);
+    let k_auth = derive_keys(&root_key).k_auth;
+    let nonce_c = rand_nonce();
+    c.send(&ClientMsg::AuthResponse {
+        nonce_c: hex_lower(&nonce_c),
+        client_mac: hex_lower(&pe_client_mac(&k_auth, &nonce_s, &nonce_c)),
+    })
+    .unwrap();
+    expect_error(&mut c, ErrorCode::AuthFailed);
+    c.expect_closed();
+}
+
+// ---------------------------------------------------------------------------
+// Session scope.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pe_scope_full_admin_messages_auth_failed() {
+    let (root, _d) = running();
+    let forbidden = [
+        ClientMsg::SecretGet { name: "tok".into() },
+        ClientMsg::SecretList,
+        ClientMsg::PolicySign {
+            scope: "global".into(),
+        },
+        ClientMsg::Approve {
+            id: "0000000000000000".into(),
+        },
+        ClientMsg::PasswdRewrap {
+            new_salt: hex_lower(&[0u8; 16]),
+            new_kdf_id: 254,
+            weak_password: true,
+        },
+    ];
+    for msg in forbidden {
+        let mut s = pe_session(&root);
+        s.send_raw(&msg);
+        let message = expect_error(&mut s.conn, ErrorCode::AuthFailed);
+        assert!(
+            message.contains("policy-edit session"),
+            "{msg:?}: {message}"
+        );
+        s.conn.expect_closed();
+    }
+}
+
+#[test]
+fn pe_scope_lifecycle_and_auth_messages_protocol_violation() {
+    let (root, _d) = running();
+    let before = events(&root, "protocol_violation").len();
+    let forbidden = [
+        ClientMsg::Status,
+        ClientMsg::Lock,
+        ClientMsg::Stop,
+        ClientMsg::AuthInit,
+        ClientMsg::AuthResponse {
+            nonce_c: hex_lower(&[1u8; 32]),
+            client_mac: hex_lower(&[2u8; 32]),
+        },
+        ClientMsg::AuthUnlock {
+            nonce_c: hex_lower(&[1u8; 32]),
+            client_mac: hex_lower(&[2u8; 32]),
+            ttl_secs: 60,
+        },
+        ClientMsg::PolicyEditAuthInit,
+        ClientMsg::PolicyEditAuthResponse {
+            nonce_c: hex_lower(&[1u8; 32]),
+            client_mac: hex_lower(&[2u8; 32]),
+        },
+    ];
+    let n = forbidden.len();
+    for msg in forbidden {
+        let mut s = pe_session(&root);
+        s.send_raw(&msg);
+        expect_error(&mut s.conn, ErrorCode::ProtocolViolation);
+        s.conn.expect_closed();
+    }
+    let violations = events(&root, "protocol_violation");
+    assert_eq!(violations.len(), before + n, "{violations:?}");
+    assert!(violations.iter().all(|v| v["socket"] == "admin"));
+    // Neither `lock` nor `stop` took effect.
+    assert!(!is_locked(&root));
+}
+
+#[test]
+fn pe_scope_unknown_or_malformed_op_macd_invalid_request() {
+    let (root, _d) = running();
+    let bodies: [&[u8]; 5] = [
+        br#"{"op":"delete"}"#,
+        br#"{"op":"commit","digest":"00","extra":1}"#,
+        br#"{"op":"commit"}"#,
+        br#"{"digest":"00"}"#,
+        b"not json",
+    ];
+    for body in bodies {
+        let mut s = pe_session(&root);
+        assert!(matches!(s.call(&PeRequest::Ping {}), PeReply::Pong {}));
+        let seq = s.seq;
+        s.send_body(seq, body);
+        let (_, msg) = s.recv_raw();
+        let message = expect_pe_error(s.open(msg), ErrorCode::InvalidRequest);
+        assert_eq!(message, "unknown or malformed policy-edit op");
+        s.conn.expect_closed();
+    }
+}
+
+#[test]
+fn pe_scope_policy_edit_without_session_invalid_request() {
+    let (root, _d) = running();
+    let msg = ClientMsg::PolicyEdit {
+        seq: 1,
+        body_b64: B64.encode(br#"{"op":"ping"}"#),
+        mac: hex_lower(&[0u8; 32]),
+    };
+    let mut c = Conn::hello(&root.paths().admin_sock(), Role::Admin).unwrap();
+    c.send(&msg).unwrap();
+    let message = expect_error(&mut c, ErrorCode::InvalidRequest);
+    assert_eq!(message, "no policy-edit session");
+    c.expect_closed();
+
+    let mut c = auth(&root);
+    c.send(&msg).unwrap();
+    let message = expect_error(&mut c, ErrorCode::InvalidRequest);
+    assert_eq!(message, "no policy-edit session");
+    c.expect_closed();
+}
+
+// ---------------------------------------------------------------------------
+// Framing integrity.
+// ---------------------------------------------------------------------------
+
+/// Sends `msg` on a fresh session (after one `ping`) and expects a plain
+/// audited `protocol_violation` and a closed connection.
+#[track_caller]
+fn expect_integrity_violation(root: &TestRoot, s: &mut PeSession, msg: &ClientMsg) {
+    let before = events(root, "protocol_violation").len();
+    s.send_raw(msg);
+    expect_error(&mut s.conn, ErrorCode::ProtocolViolation);
+    s.conn.expect_closed();
+    assert_eq!(events(root, "protocol_violation").len(), before + 1);
+}
+
+#[test]
+fn pe_integrity_bad_mac() {
+    let (root, _d) = running();
+    let mut s = pe_session(&root);
+    let msg = match seal_request(&s.k_sess, 1, &PeRequest::Ping {}).unwrap() {
+        ClientMsg::PolicyEdit { seq, body_b64, mac } => {
+            let mut raw = hex_decode::<32>(&mac).unwrap();
+            raw[0] ^= 1;
+            ClientMsg::PolicyEdit {
+                seq,
+                body_b64,
+                mac: hex_lower(&raw),
+            }
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    expect_integrity_violation(&root, &mut s, &msg);
+}
+
+#[test]
+fn pe_integrity_bad_base64() {
+    let (root, _d) = running();
+    let mut s = pe_session(&root);
+    let msg = ClientMsg::PolicyEdit {
+        seq: 1,
+        body_b64: "!!not base64!!".into(),
+        mac: hex_lower(&request_mac(&s.k_sess, 1, b"!!not base64!!")),
+    };
+    expect_integrity_violation(&root, &mut s, &msg);
+}
+
+#[test]
+fn pe_integrity_seq_replay() {
+    let (root, _d) = running();
+    let mut s = pe_session(&root);
+    let first = seal_request(&s.k_sess, 1, &PeRequest::Ping {}).unwrap();
+    s.send_raw(&first);
+    let (_, reply) = s.recv_raw();
+    assert!(matches!(s.open(reply), PeReply::Pong {}));
+    expect_integrity_violation(&root, &mut s, &first);
+}
+
+#[test]
+fn pe_integrity_seq_skip() {
+    let (root, _d) = running();
+    let mut s = pe_session(&root);
+    let skipped = seal_request(&s.k_sess, 2, &PeRequest::Ping {}).unwrap();
+    expect_integrity_violation(&root, &mut s, &skipped);
+}
+
+// ---------------------------------------------------------------------------
+// `read` / `ping` / epoch.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pe_read_returns_exact_bytes_digest_counter_and_names() {
+    let (root, _d) = running();
+    let paths = root.paths();
+    let values: [(&str, &[u8]); 3] = [
+        ("zeta", b"VALUE-ZETA-8c1f2e"),
+        ("alpha", b"VALUE-ALPHA-77b0d4"),
+        ("mid", b"VALUE-MID-03aa91"),
+    ];
+    let mut c = auth(&root);
+    for (name, value) in values {
+        secret_set(&mut c, name, value);
+    }
+    // A newer signed pair on disk is verified (and self-healed) by `read`.
+    let text = global_text(2, 45);
+    sign_offline(&root, PolicyScope::Global, &text);
+
+    let mut s = pe_session(&root);
+    let req = seal_request(&s.k_sess, s.seq, &PeRequest::Read {}).unwrap();
+    s.send_raw(&req);
+    let (raw, msg) = s.recv_raw();
+    let body = match &msg {
+        DaemonMsg::PolicyEditReply { body_b64, .. } => B64.decode(body_b64).unwrap(),
+        other => panic!("unexpected {other:?}"),
+    };
+    for (_, value) in values {
+        for hay in [&raw, &body] {
+            assert!(!hay.windows(value.len()).any(|w| w == value));
+        }
+    }
+    match s.open(msg) {
+        PeReply::Read {
+            policy_b64,
+            pair_digest: digest,
+            version,
+            stored_counter,
+            signer,
+            secrets,
+            secrets_truncated,
+        } => {
+            let file = std::fs::read(paths.policy_toml()).unwrap();
+            let sig = std::fs::read(paths.policy_sig()).unwrap();
+            assert_eq!(B64.decode(policy_b64).unwrap(), file);
+            assert_eq!(file, text.as_bytes());
+            assert_eq!(digest, hex_lower(&pair_digest(&file, &sig)));
+            assert_eq!(version, 2);
+            assert_eq!(stored_counter, 2);
+            assert_eq!(
+                signer,
+                format_fingerprint(&signing_key(&root).public_key().fingerprint())
+            );
+            assert_eq!(secrets, ["alpha", "mid", "zeta"]);
+            assert!(!secrets_truncated);
+        }
+        other => panic!("expected read, got {other:?}"),
+    }
+    assert_eq!(global_counter(&mut c), Some(2));
+}
+
+#[test]
+fn pe_read_unsigned_hand_edit_is_policy_signature_invalid() {
+    let (root, _d) = running();
+    let paths = root.paths();
+    let mut text = std::fs::read_to_string(paths.policy_toml()).unwrap();
+    text.push_str("\n# hand edit\n");
+    std::fs::write(paths.policy_toml(), text).unwrap();
+    let mut s = pe_session(&root);
+    expect_pe_error(
+        s.call(&PeRequest::Read {}),
+        ErrorCode::PolicySignatureInvalid,
+    );
+    s.conn.expect_closed();
+}
+
+#[test]
+fn pe_read_ping_pong() {
+    let (root, _d) = running();
+    let mut s = pe_session(&root);
+    for want_seq in 1..=3 {
+        assert_eq!(s.seq, want_seq);
+        assert!(matches!(s.call(&PeRequest::Ping {}), PeReply::Pong {}));
+    }
+    let (bytes, _) = s.read();
+    assert!(!bytes.is_empty());
+    assert!(matches!(s.call(&PeRequest::Ping {}), PeReply::Pong {}));
+}
+
+#[test]
+fn pe_epoch_lock_unlock_between_ops_vault_locked() {
+    let (root, _d) = running();
+    let mut s = pe_session(&root);
+    assert!(matches!(s.call(&PeRequest::Ping {}), PeReply::Pong {}));
+    lock(&root);
+    drop(unlock(&root));
+    let message = expect_pe_error(s.call(&PeRequest::Ping {}), ErrorCode::VaultLocked);
+    assert_eq!(message, "vault was locked since this session started");
+    s.conn.expect_closed();
+}
+
+// ---------------------------------------------------------------------------
+// `preview` / `commit`.
+// ---------------------------------------------------------------------------
+
+/// One `[[approvers]]` entry of a test policy.
+struct ApproverSpec {
+    name: &'static str,
+    key: SigningSecretKey,
+}
+
+/// A deterministic ML-DSA-87 approver key.
+fn approver_key(seed_byte: u8) -> SigningSecretKey {
+    SigningSecretKey::from_seed(SigningAlgorithm::MlDsa87, [seed_byte; 32])
+}
+
+fn mac_approver() -> ApproverSpec {
+    ApproverSpec {
+        name: "mac",
+        key: approver_key(0xA1),
+    }
+}
+
+/// Every exec of `fake` needs approval (`approve_all`); `FAKE_TOKEN` is the
+/// vault secret `tok`; the `box` socket pins the project.
+fn policy_text_with(
+    exec: &Path,
+    project: &Path,
+    version: u64,
+    approvers: &[ApproverSpec],
+) -> String {
+    let mut text = format!(
+        "schema = 1\nversion = {version}\n\n[settings]\nexec_timeout_secs = 60\n\
+         max_pending_approvals = 3\nmax_pending_per_socket = 2\nnotify = \"off\"\n\n\
+         [tools.fake]\nexec = \"{}\"\nsha256 = \"{}\"\napprove_all = true\n\n\
+         [tools.fake.env]\nFAKE_TOKEN = \"secret:tok\"\n\n\
+         [tools.fake.args]\nallow_prefixes = [[\"dump\"], [\"exit\"]]\n\n\
+         [[agent_sockets]]\nname = \"{SOCK}\"\nworkspace = \"{}\"\n\
+         container_root = \"/workspace\"\ntools = [\"fake\"]\n",
+        exec.display(),
+        sha256_hex(exec),
+        project.display()
+    );
+    for a in approvers {
+        text.push_str(&format!(
+            "\n[[approvers]]\nname = \"{}\"\npubkey = \"\"\"\n{}\"\"\"\n\
+             notify_only = false\ntools = [\"fake\"]\n",
+            a.name,
+            encode_signing_public_key_armored(&a.key.public_key()),
+        ));
+    }
+    text
+}
+
+/// Authenticates an `approver.sock` connection as `spec`.
+fn approver_session(root: &TestRoot, spec: &ApproverSpec) -> Conn {
+    let mut c = Conn::hello(&root.approver_sock(), Role::Approver).unwrap();
+    c.send(&ClientMsg::ApproverAuthInit {
+        name: spec.name.into(),
+    })
+    .unwrap();
+    let nonce_s = match c.recv().unwrap() {
+        DaemonMsg::ApproverChallenge { nonce_s } => hex_decode::<32>(&nonce_s).unwrap(),
+        other => panic!("expected approver_challenge, got {other:?}"),
+    };
+    let nonce_c = rand_nonce();
+    let sig = spec
+        .key
+        .sign(
+            &auth_message(spec.name, &nonce_s, &nonce_c),
+            APPROVER_AUTH_CTX.as_bytes(),
+            &mut getrandom::SysRng,
+        )
+        .unwrap();
+    c.send(&ClientMsg::ApproverAuthResponse {
+        nonce_c: hex_lower(&nonce_c),
+        signature: encode_signature_b64(&sig),
+    })
+    .unwrap();
+    match c.recv().unwrap() {
+        DaemonMsg::ApproverAuthOk { .. } => c,
+        other => panic!("expected approver_auth_ok, got {other:?}"),
+    }
+}
+
+fn approvals_list(c: &mut Conn) -> Vec<ApprovalView> {
+    c.send(&ClientMsg::ApprovalsList).unwrap();
+    match c.recv().unwrap() {
+        DaemonMsg::ApprovalsReply { items } => items,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+/// Polls `approvals_list` until `n` approvals are pending.
+#[track_caller]
+fn wait_pending(c: &mut Conn, n: usize) -> Vec<ApprovalView> {
+    let mut items = Vec::new();
+    let ok = wait_until(Duration::from_secs(30), || {
+        items = approvals_list(c);
+        items.len() == n
+    });
+    assert!(ok, "expected {n} pending, got {items:?}");
+    items
+}
+
+/// A raw agent `exec` of `fake` on the `box` socket.
+fn raw_exec(root: &TestRoot) -> Conn {
+    let mut a = Conn::hello(&root.named_sock(), Role::Agent).unwrap();
+    a.send(&ClientMsg::Exec(ExecRequest {
+        mode: ExecMode::BrokeredExec,
+        tool: "fake".into(),
+        argv: vec!["dump".into()],
+        cwd: "/workspace".into(),
+        env: BTreeMap::new(),
+        stdin: true,
+    }))
+    .unwrap();
+    a
+}
+
+/// A tool `x` whose `deny_tokens` hold `tokens`.
+fn deny_tokens_text(exec: &Path, version: u64, tokens: &[&str]) -> String {
+    let list: Vec<String> = tokens.iter().map(|t| format!("\"{t}\"")).collect();
+    format!(
+        "schema = 1\nversion = {version}\n\n[tools.x]\nexec = \"{}\"\nsha256 = \"{}\"\n\n\
+         [tools.x.args]\nallow_prefixes = [[\"a\"]]\ndeny_tokens = [{}]\n",
+        exec.display(),
+        sha256_hex(exec),
+        list.join(", ")
+    )
+}
+
+#[test]
+fn pe_commit_happy_path() {
+    let root = TestRoot::new();
+    init_fast(&root);
+    let paths = root.paths();
+    let project = root.project();
+    let exec = tool_copy(&root, "fake");
+    sign_offline(
+        &root,
+        PolicyScope::Global,
+        &policy_text_with(&exec, &project, 2, &[mac_approver()]),
+    );
+    let _d = start_daemon(&root);
+    let mut admin = unlock(&root);
+    secret_set(&mut admin, "tok", TOK.as_bytes());
+
+    // A pending approval and an authenticated approver stream.
+    let mut agent = raw_exec(&root);
+    match agent.recv().unwrap() {
+        DaemonMsg::PendingApproval { .. } => {}
+        other => panic!("expected pending_approval, got {other:?}"),
+    }
+    wait_pending(&mut admin, 1);
+    let mut approver = approver_session(&root, &mac_approver());
+    approver.send(&ClientMsg::Subscribe).unwrap();
+    match approver.recv().unwrap() {
+        DaemonMsg::ApprovalsReply { items } => assert_eq!(items.len(), 1),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    let mut s = pe_session(&root);
+    let (bytes, base) = s.read();
+    assert_eq!(
+        bytes,
+        policy_text_with(&exec, &project, 2, &[mac_approver()]).as_bytes()
+    );
+    let candidate = policy_text_with(&exec, &project, 3, &[mac_approver()]);
+    let digest = s.preview_ok(&base, candidate.as_bytes());
+    let (version, new_pair) = match s.commit(&digest) {
+        PeReply::Commit {
+            version,
+            pair_digest,
+        } => (version, pair_digest),
+        other => panic!("expected commit, got {other:?}"),
+    };
+    assert_eq!(version, 3);
+
+    // Both files written 0600; the reply names the on-disk pair.
+    let file = std::fs::read(paths.policy_toml()).unwrap();
+    let sig = std::fs::read(paths.policy_sig()).unwrap();
+    assert_eq!(file, candidate.as_bytes());
+    assert_eq!(new_pair, hex_lower(&pair_digest(&file, &sig)));
+    for p in [paths.policy_toml(), paths.policy_sig()] {
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{}", p.display());
+    }
+    assert_eq!(global_counter(&mut admin), Some(3));
+
+    // The approver stream sees the cancellation, then ends.
+    match approver.recv().unwrap() {
+        DaemonMsg::ApprovalResolved { outcome, .. } => assert_eq!(
+            serde_json::to_value(outcome).unwrap(),
+            serde_json::json!("cancelled")
+        ),
+        other => panic!("unexpected {other:?}"),
+    }
+    approver.expect_closed();
+    assert!(approvals_list(&mut admin).is_empty());
+
+    // Audited as an ordinary `policy_sign` from the policy-edit session.
+    let signs = events(&root, "policy_sign");
+    assert_eq!(signs.len(), 1, "{signs:?}");
+    assert_eq!(signs[0]["workspace"], "global");
+    assert_eq!(signs[0]["socket"], "policy_edit");
+
+    // The session stays usable and sees the new base.
+    let (bytes, base2) = s.read();
+    assert_eq!(bytes, candidate.as_bytes());
+    assert_eq!(base2, new_pair);
+}
+
+#[test]
+fn pe_preview_base_mismatch_policy_conflict() {
+    let (root, _d) = running();
+    let mut s = pe_session(&root);
+    let (_, base) = s.read();
+    let mut c = auth(&root);
+    commit_policy(&root, &mut c, &PolicyScope::Global, &global_text(2, 45));
+    let message = expect_pe_error(
+        s.preview(&base, global_text(3, 60).as_bytes()),
+        ErrorCode::PolicyConflict,
+    );
+    assert_eq!(
+        message,
+        "the global policy changed since it was loaded; reload"
+    );
+    s.conn.expect_closed();
+}
+
+#[test]
+fn pe_commit_cli_sign_between_preview_and_commit_policy_conflict() {
+    let (root, _d) = running();
+    let paths = root.paths();
+    let mut s = pe_session(&root);
+    let (_, base) = s.read();
+    let digest = s.preview_ok(&base, global_text(2, 30).as_bytes());
+
+    let mut c = auth(&root);
+    let cli_text = global_text(2, 45);
+    commit_policy(&root, &mut c, &PolicyScope::Global, &cli_text);
+    let cli_sig = std::fs::read(paths.policy_sig()).unwrap();
+
+    expect_pe_error(s.commit(&digest), ErrorCode::PolicyConflict);
+    s.conn.expect_closed();
+    assert_eq!(
+        std::fs::read_to_string(paths.policy_toml()).unwrap(),
+        cli_text
+    );
+    assert_eq!(std::fs::read(paths.policy_sig()).unwrap(), cli_sig);
+    assert_eq!(global_counter(&mut c), Some(2));
+    assert_eq!(events(&root, "policy_sign").len(), 1);
+}
+
+#[test]
+fn pe_commit_then_cli_confirm_policy_conflict() {
+    let (root, _d) = running();
+    let paths = root.paths();
+    let mut c = auth(&root);
+    let cli_digest = policy_sign(&mut c, &PolicyScope::Global, &global_text(2, 45));
+
+    let mut s = pe_session(&root);
+    let (_, base) = s.read();
+    let mac_text = global_text(2, 30);
+    let digest = s.preview_ok(&base, mac_text.as_bytes());
+    assert!(matches!(
+        s.commit(&digest),
+        PeReply::Commit { version: 2, .. }
+    ));
+    let mac_sig = std::fs::read(paths.policy_sig()).unwrap();
+
+    c.send(&ClientMsg::PolicySignConfirm { digest: cli_digest })
+        .unwrap();
+    expect_error(&mut c, ErrorCode::PolicyConflict);
+    c.expect_closed();
+    assert_eq!(
+        std::fs::read_to_string(paths.policy_toml()).unwrap(),
+        mac_text
+    );
+    assert_eq!(std::fs::read(paths.policy_sig()).unwrap(), mac_sig);
+}
+
+#[test]
+fn pe_preview_oversized_reply_is_macd_policy_invalid() {
+    let (root, _d) = running();
+    let exec = tool_copy(&root, "x");
+    let tabs = "\t".repeat(200_000);
+    let base_text = deny_tokens_text(&exec, 2, &[&tabs]);
+    assert!(base_text.len() < 262_144);
+    sign_offline(&root, PolicyScope::Global, &base_text);
+
+    let mut s = pe_session(&root);
+    let (bytes, base) = s.read();
+    assert_eq!(bytes, base_text.as_bytes());
+    let candidate = deny_tokens_text(&exec, 3, &[&tabs, "y"]);
+    let message = expect_pe_error(
+        s.preview(&base, candidate.as_bytes()),
+        ErrorCode::PolicyInvalid,
+    );
+    assert_eq!(
+        message,
+        "preview exceeds IPC frame limit; edit policy.toml by hand"
+    );
+    s.conn.expect_closed();
+    // Nothing was committed.
+    let mut c = auth(&root);
+    assert_eq!(global_counter(&mut c), Some(2));
+}
+
+#[test]
+fn pe_commit_unknown_digest_invalid_request() {
+    let (root, _d) = running();
+    let mut s = pe_session(&root);
+    let (_, base) = s.read();
+    let digest = s.preview_ok(&base, global_text(2, 30).as_bytes());
+    let mut other = hex_decode::<32>(&digest).unwrap();
+    other[31] ^= 1;
+    let message = expect_pe_error(s.commit(&hex_lower(&other)), ErrorCode::InvalidRequest);
+    assert_eq!(message, "no pending preview with this digest");
+    s.conn.expect_closed();
+    let mut c = auth(&root);
+    assert_eq!(global_counter(&mut c), Some(1));
+}
+
+#[test]
+fn pe_preview_drops_previous_pending() {
+    let (root, _d) = running();
+    let mut s = pe_session(&root);
+    let (_, base) = s.read();
+    let first = s.preview_ok(&base, global_text(2, 30).as_bytes());
+    let second = s.preview_ok(&base, global_text(2, 45).as_bytes());
+    assert_ne!(first, second);
+    expect_pe_error(s.commit(&first), ErrorCode::InvalidRequest);
+    s.conn.expect_closed();
+    let mut c = auth(&root);
+    assert_eq!(global_counter(&mut c), Some(1));
 }

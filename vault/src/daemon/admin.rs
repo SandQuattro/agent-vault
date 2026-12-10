@@ -18,6 +18,7 @@ use pentimento_core::{format_fingerprint, SigningAlgorithm, SigningSecretKey};
 use zeroize::Zeroizing;
 
 use super::approval::{ApprovalEvent, ResolvedBy};
+use super::policy_edit::PolicyEditSession;
 use super::{
     accept_global, accepted_policy, audit_event, audit_in_state, audit_protocol_violation,
     audit_unlocked, key32, lock_ignore_poison, lock_now, lock_state, peer_info, persist_body,
@@ -231,6 +232,8 @@ pub fn handle_admin_conn(shared: Arc<DaemonShared>, stream: UnixStream) {
         authenticated: false,
         pending_challenge: None,
         pending_sign: None,
+        pending_pe_challenge: None,
+        policy_edit: None,
     };
     if let Err(e) = conn.serve(&mut writer) {
         if e.code == ErrorCode::ProtocolViolation {
@@ -263,6 +266,12 @@ pub(crate) struct AdminConn<'a> {
     pub(crate) authenticated: bool,
     pending_challenge: Option<[u8; 32]>,
     pending_sign: Option<PendingPolicySign>,
+    /// `policy_edit_auth_init` challenge: `(nonce_s, unlock_epoch)`
+    /// (separate from `pending_challenge`).
+    pub(crate) pending_pe_challenge: Option<([u8; 32], u64)>,
+    /// The active policy-edit session, if this connection opened one. It
+    /// never sets `authenticated`.
+    pub(crate) policy_edit: Option<PolicyEditSession>,
 }
 
 /// Runs `f` on the unlocked state while holding the state lock.
@@ -473,6 +482,8 @@ impl AdminConn<'_> {
                     "approver request on the admin socket",
                 ))
             }
+            // An active policy-edit session reaches only `policy_edit`.
+            msg if self.policy_edit.is_some() => self.pe_session_dispatch(w, msg),
             ClientMsg::Status => {
                 write_control(w, &DaemonMsg::StatusReply(self.shared.status_info()))?;
                 Ok(Flow::Continue)
@@ -504,6 +515,14 @@ impl AdminConn<'_> {
                 client_mac,
                 ttl_secs,
             } => self.auth_unlock(w, &nonce_c, &client_mac, ttl_secs),
+            ClientMsg::PolicyEditAuthInit => self.policy_edit_auth_init(w),
+            ClientMsg::PolicyEditAuthResponse {
+                nonce_c,
+                client_mac,
+            } => self.policy_edit_auth_response(w, &nonce_c, &client_mac),
+            ClientMsg::PolicyEdit { .. } => {
+                Err(err(ErrorCode::InvalidRequest, "no policy-edit session"))
+            }
             msg if !self.authenticated => {
                 drop(msg);
                 Err(err(ErrorCode::AuthFailed, "authentication required"))
