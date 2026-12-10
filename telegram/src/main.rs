@@ -35,7 +35,7 @@ use pvault_tg::config::{
     default_config_path, load_bot_token, load_config, write_initial_config, Config, Mode,
     BOT_TOKEN_ENV,
 };
-use pvault_tg::telegram::{HttpTelegram, TelegramApi};
+use pvault_tg::telegram::{HttpTelegram, TelegramApi, User};
 use zeroize::Zeroizing;
 
 #[derive(Debug, Parser)]
@@ -304,13 +304,9 @@ fn run_check(args: &ConfigArgs) -> bool {
         match token {
             Some(token) => HttpTelegram::new(token)
                 .get_me()
-                .map(|me| {
-                    let name = me
-                        .username
-                        .map_or_else(|| format!("id {}", me.id), |u| format!("@{u}"));
-                    ((), Some(name))
-                })
-                .map_err(|e| e.to_string()),
+                .map_err(|e| e.to_string())
+                .and_then(|me| validate_bot_identity(cfg.allowed_user_id, &me))
+                .map(|name| ((), Some(name))),
             None => Err("skipped: no bot token".to_owned()),
         },
     );
@@ -322,6 +318,20 @@ fn run_check(args: &ConfigArgs) -> bool {
         },
     );
     telegram.is_some() && daemon.is_some()
+}
+
+fn validate_bot_identity(allowed_user_id: i64, me: &User) -> Result<String, String> {
+    let name = me
+        .username
+        .as_deref()
+        .map_or_else(|| format!("id {}", me.id), |u| format!("@{u}"));
+    if allowed_user_id == me.id {
+        return Err(format!(
+            "allowed_user_id ({allowed_user_id}) matches the bot's own user id ({name}); \
+             use your personal Telegram user id"
+        ));
+    }
+    Ok(name)
 }
 
 /// Connects to `approver.sock` (checking the daemon peer), then lets the
@@ -470,5 +480,36 @@ fn main() -> ExitCode {
             eprintln!("pvault-tg: {}: {}", err.code.as_str(), err.message);
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_rejects_bot_own_user_id() {
+        let me = User {
+            id: 9_066_870_135,
+            is_bot: true,
+            username: Some("my_pvault_bot".into()),
+        };
+        let err = validate_bot_identity(me.id, &me).unwrap_err();
+        assert!(err.contains("9066870135"));
+        assert!(err.contains("@my_pvault_bot"));
+        assert!(err.contains("personal Telegram user id"));
+    }
+
+    #[test]
+    fn check_accepts_personal_user_id() {
+        let me = User {
+            id: 9_066_870_135,
+            is_bot: true,
+            username: Some("my_pvault_bot".into()),
+        };
+        assert_eq!(
+            validate_bot_identity(138_137_157, &me).unwrap(),
+            "@my_pvault_bot"
+        );
     }
 }
