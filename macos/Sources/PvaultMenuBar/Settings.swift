@@ -1,0 +1,119 @@
+import Combine
+import Foundation
+import ServiceManagement
+
+struct EngineSettingsSnapshot: Equatable, Sendable {
+    let sshTarget: String
+    let remoteBin: String
+    let approverName: String
+}
+
+/// Application settings stored in `UserDefaults.standard`.
+/// Never uses `UserDefaults(suiteName: "com.pentimento.pvault-mac")` per Apple guidelines.
+@MainActor
+final class AppSettings: ObservableObject {
+    private enum Keys {
+        static let sshTarget = "sshTarget"
+        static let remoteBin = "remoteBin"
+        static let approverName = "approverName"
+        static let requireTouchID = "requireTouchID"
+        static let launchAtLogin = "launchAtLogin"
+    }
+
+    private let defaults: UserDefaults
+    private var isSyncingLaunchAtLogin = false
+
+    let engineConfigChanged = PassthroughSubject<Void, Never>()
+
+    @Published var sshTarget: String {
+        didSet {
+            defaults.set(sshTarget, forKey: Keys.sshTarget)
+            if oldValue != sshTarget {
+                engineConfigChanged.send()
+            }
+        }
+    }
+
+    @Published var remoteBin: String {
+        didSet {
+            defaults.set(remoteBin, forKey: Keys.remoteBin)
+            if oldValue != remoteBin {
+                engineConfigChanged.send()
+            }
+        }
+    }
+
+    @Published var approverName: String {
+        didSet {
+            defaults.set(approverName, forKey: Keys.approverName)
+            if oldValue != approverName {
+                engineConfigChanged.send()
+            }
+        }
+    }
+
+    @Published var requireTouchID: Bool {
+        didSet {
+            defaults.set(requireTouchID, forKey: Keys.requireTouchID)
+        }
+    }
+
+    @Published var launchAtLogin: Bool {
+        didSet {
+            defaults.set(launchAtLogin, forKey: Keys.launchAtLogin)
+            guard !isSyncingLaunchAtLogin, oldValue != launchAtLogin else { return }
+            applyLaunchAtLogin(launchAtLogin)
+        }
+    }
+
+    @Published private(set) var launchAtLoginError: String?
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        self.sshTarget = defaults.string(forKey: Keys.sshTarget) ?? ""
+        self.remoteBin = defaults.string(forKey: Keys.remoteBin) ?? "pvault"
+        self.approverName = defaults.string(forKey: Keys.approverName) ?? "macbook"
+        self.requireTouchID = defaults.bool(forKey: Keys.requireTouchID)
+        let storedLaunch = defaults.bool(forKey: Keys.launchAtLogin)
+        self.launchAtLogin = storedLaunch
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            let actual = (SMAppService.mainApp.status == .enabled)
+            if actual != storedLaunch {
+                isSyncingLaunchAtLogin = true
+                self.launchAtLogin = actual
+                defaults.set(actual, forKey: Keys.launchAtLogin)
+                isSyncingLaunchAtLogin = false
+            }
+        }
+    }
+
+    var isEngineConfigValid: Bool {
+        Validation.isValidSSHTarget(sshTarget)
+            && Validation.isValidRemoteBin(remoteBin)
+            && Validation.isValidApproverName(approverName)
+    }
+
+    var engineSnapshot: EngineSettingsSnapshot {
+        EngineSettingsSnapshot(
+            sshTarget: sshTarget,
+            remoteBin: remoteBin,
+            approverName: approverName
+        )
+    }
+
+    private func applyLaunchAtLogin(_ enabled: Bool) {
+        launchAtLoginError = nil
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            launchAtLoginError = error.localizedDescription
+            isSyncingLaunchAtLogin = true
+            launchAtLogin = (SMAppService.mainApp.status == .enabled)
+            isSyncingLaunchAtLogin = false
+        }
+    }
+}

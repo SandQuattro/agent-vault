@@ -2375,3 +2375,19 @@ fn approver_client_ssh_dispatches_without_home() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn swift_fixture_matches_golden_ndjson() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let rust_fixture = manifest_dir.join("tests/fixtures/approver-client.ndjson");
+    let swift_fixture =
+        manifest_dir.join("../macos/Tests/PvaultMenuBarTests/Fixtures/approver-client.ndjson");
+    let rust_bytes = std::fs::read(&rust_fixture)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", rust_fixture.display()));
+    let swift_bytes = std::fs::read(&swift_fixture)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", swift_fixture.display()));
+    assert_eq!(
+        swift_bytes, rust_bytes,
+        "Swift NDJSON fixture drifted from vault golden fixture"
+    );
+}

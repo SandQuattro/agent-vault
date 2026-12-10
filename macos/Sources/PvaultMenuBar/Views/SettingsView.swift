@@ -1,0 +1,152 @@
+import SwiftUI
+
+struct SettingsView: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var settings: AppSettings
+    @ObservedObject var engine: EngineController
+
+    @State private var showResetConfirm = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Connection")
+                    .font(.headline)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    labeledField(
+                        title: "SSH target",
+                        placeholder: "me@devbox",
+                        text: $settings.sshTarget,
+                        isValid: Validation.isValidSSHTarget(settings.sshTarget),
+                        hint: "Non-empty SSH host/alias, no leading '-' or spaces."
+                    )
+
+                    labeledField(
+                        title: "Remote pvault binary",
+                        placeholder: "pvault",
+                        text: $settings.remoteBin,
+                        isValid: Validation.isValidRemoteBin(settings.remoteBin),
+                        hint: "Allowed characters: A-Z, a-z, 0-9, _ . / ~ + -"
+                    )
+
+                    labeledField(
+                        title: "Approver name",
+                        placeholder: "macbook",
+                        text: $settings.approverName,
+                        isValid: Validation.isValidApproverName(settings.approverName),
+                        hint: "Must match ^[a-z0-9][a-z0-9_-]{0,63}$"
+                    )
+                }
+
+                Divider()
+
+                Text("Security & Startup")
+                    .font(.headline)
+
+                Toggle("Require Touch ID to Approve", isOn: $settings.requireTouchID)
+                Text("Deny never requires Touch ID. Never falls back to account password.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Toggle("Launch at Login", isOn: $settings.launchAtLogin)
+                if let err = settings.launchAtLoginError {
+                    Text(verbatim: err)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+
+                Divider()
+
+                Text("Approver Key")
+                    .font(.headline)
+
+                if let fp = model.currentFingerprint, !fp.isEmpty {
+                    Text(verbatim: fp)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+
+                HStack(spacing: 8) {
+                    Button("Copy Public Key (.ppk)") {
+                        if let ppk = model.currentPublicKeyPPK {
+                            model.copyToPasteboard(ppk, label: "Copied .ppk")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(model.currentPublicKeyPPK == nil)
+
+                    Button("Reset Key\u{2026}", role: .destructive) {
+                        showResetConfirm = true
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .alert("Reset Approver Key?", isPresented: $showResetConfirm) {
+                    Button("Cancel", role: .cancel) {}
+                    Button("Reset Key", role: .destructive) {
+                        model.resetKey()
+                    }
+                } message: {
+                    Text("The existing key will be deleted from Keychain and a new one generated. The server registration stops working until you register the new public key.")
+                }
+
+                Divider()
+
+                HStack {
+                    Text("Diagnostics")
+                        .font(.headline)
+                    Spacer()
+                    Button("Copy Log") {
+                        let joined = engine.stderrTail.joined(separator: "\n")
+                        model.copyToPasteboard(joined, label: "Copied diagnostics")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(engine.stderrTail.isEmpty)
+                }
+
+                if engine.stderrTail.isEmpty {
+                    Text("No diagnostic output.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ScrollView {
+                        Text(verbatim: engine.stderrTail.joined(separator: "\n"))
+                            .font(.system(size: 10, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(6)
+                    }
+                    .frame(height: 120)
+                    .background(Color(nsColor: .textBackgroundColor))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+            }
+            .padding(12)
+        }
+    }
+
+    @ViewBuilder
+    private func labeledField(
+        title: String,
+        placeholder: String,
+        text: Binding<String>,
+        isValid: Bool,
+        hint: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            TextField(placeholder, text: text)
+                .textFieldStyle(.roundedBorder)
+                .font(.body.monospaced())
+            if !isValid {
+                Text(verbatim: hint)
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            }
+        }
+    }
+}

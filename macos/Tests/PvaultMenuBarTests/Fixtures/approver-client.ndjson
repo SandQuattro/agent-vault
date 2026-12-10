@@ -1,0 +1,17 @@
+{"event":"state","state":"connecting"}
+{"event":"state","state":"locked"}
+{"event":"state","state":"ready","approver":{"name":"macbook","fingerprint":"1A2B-3C4D-5E6F-7081-92A3-B4C5-D6E7-F809","notify_only":false,"tools":[]},"ttl_remaining_secs":840}
+{"event":"state","state":"disconnected","reason":"daemon_unreachable","retry_in_secs":2}
+{"event":"state","state":"auth_failed","reason":"approver authentication failed","retry_in_secs":30}
+{"event":"status","locked":false,"ttl_remaining_secs":810,"pending_approvals":1}
+{"event":"snapshot","items":[{"id":"K7Q2M9XD","tool":"gh","exec":"/usr/bin/gh","argv":["pr","merge","42","--squash"],"env_secrets":[{"var":"GH_TOKEN","secret":"gh.token"}],"cwd":"/home/me/src/shop","workspace":"/home/me/src/shop","socket":"host","peer":{"pid":31337,"uid":1000,"exe":"/usr/bin/node"},"matched_rule":"approve_prefixes: pr merge","config_digests":[{"path":"/home/me/src/shop/.git/config","digest":"c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00","changed_since_last_approval":true}],"created_unix":1797000000,"deadline_unix":1797000180}]}
+{"event":"requested","approval":{"id":"K7Q2M9XD","tool":"gh","exec":"/usr/bin/gh","argv":["pr","merge","42","--squash"],"env_secrets":[{"var":"GH_TOKEN","secret":"gh.token"}],"cwd":"/home/me/src/shop","workspace":"/home/me/src/shop","socket":"host","peer":{"pid":31337,"uid":1000,"exe":"/usr/bin/node"},"matched_rule":"approve_prefixes: pr merge","config_digests":[{"path":"/home/me/src/shop/.git/config","digest":"c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00","changed_since_last_approval":true}],"created_unix":1797000000,"deadline_unix":1797000180}}
+{"event":"resolved","id":"K7Q2M9XD","outcome":"approved","resolved_by":"approver:telegram"}
+{"event":"resolved","id":"H2N8B4QW","outcome":"timeout","resolved_by":null}
+{"event":"result","cmd":"approve","id":"K7Q2M9XD","ok":true}
+{"event":"result","cmd":"deny","id":"K7Q2M9XD","ok":false,"code":"approval_not_found","message":"no pending approval K7Q2M9XD"}
+{"event":"error","message":"first command must be init"}
+{"cmd":"init","seed_hex":"0000000000000000000000000000000000000000000000000000000000000000"}
+{"cmd":"approve","id":"K7Q2M9XD"}
+{"cmd":"deny","id":"K7Q2M9XD"}
+{"cmd":"reconnect"}

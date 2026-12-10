@@ -1,0 +1,505 @@
+import AppKit
+import Combine
+import Darwin
+import Foundation
+import SwiftUI
+
+enum KeyState: Equatable {
+    case loading
+    case ready(ppk: String, fingerprint: String)
+    case keychainLocked
+    case keyError(OSStatus)
+    case helperError(String)
+}
+
+enum PopoverTab: Hashable {
+    case approvals
+    case onboarding
+    case settings
+}
+
+@MainActor
+final class AppModel: ObservableObject {
+    let settings: AppSettings
+    let keychain: KeychainStore
+    let engine: EngineController
+    let notifications: NotificationManager
+
+    @Published var keyState: KeyState = .loading
+    @Published var activeTab: PopoverTab = .approvals
+    @Published var focusedApprovalId: String?
+    @Published var touchIDErrorByApprovalId: [String: String] = [:]
+    @Published var copiedBanner: String?
+
+    var onOpenPopover: (() -> Void)?
+    var onStatusAppearanceChanged: (() -> Void)?
+
+    private var cancellables: Set<AnyCancellable> = []
+    private var keyLoadTask: Task<Void, Never>?
+    private var copiedClearTask: Task<Void, Never>?
+
+    init(
+        settings: AppSettings = AppSettings(),
+        keychain: KeychainStore = KeychainStore(),
+        engine: EngineController = EngineController(),
+        notifications: NotificationManager = NotificationManager()
+    ) {
+        self.settings = settings
+        self.keychain = keychain
+        self.engine = engine
+        self.notifications = notifications
+
+        wireCallbacks()
+        wireObservers()
+    }
+
+    private func wireCallbacks() {
+        engine.onRequested = { [weak self] view in
+            guard let self else { return }
+            let notifyOnly = self.engine.approver?.notifyOnly ?? false
+            self.notifications.post(view: view, notifyOnly: notifyOnly)
+        }
+        engine.onResolved = { [weak self] id in
+            guard let self else { return }
+            self.notifications.remove(ids: [id])
+            self.touchIDErrorByApprovalId.removeValue(forKey: id)
+            if self.focusedApprovalId == id {
+                self.focusedApprovalId = nil
+            }
+        }
+        engine.onSnapshot = { [weak self] ids in
+            guard let self else { return }
+            self.notifications.reconcile(snapshotIds: ids)
+            self.touchIDErrorByApprovalId = self.touchIDErrorByApprovalId.filter { ids.contains($0.key) }
+        }
+        engine.onRestartRequested = { [weak self] in
+            self?.loadKeyAndStartEngine(userInteractionAllowed: false, openOnboardingIfNew: false)
+        }
+
+        notifications.livePendingIds = { [weak self] in
+            guard let self else { return Set() }
+            return Set(self.engine.pending.keys)
+        }
+        notifications.onReview = { [weak self] id in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.focusedApprovalId = id
+                self.activeTab = .approvals
+                NSApp.activate(ignoringOtherApps: true)
+                self.onOpenPopover?()
+            }
+        }
+        notifications.onDeny = { [weak self] id in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if !self.engine.isReady {
+                    // Re-surface popover with error if the engine wasn't ready when banner Deny fired.
+                    self.deny(id: id)
+                    self.activeTab = .approvals
+                    self.onOpenPopover?()
+                } else {
+                    self.deny(id: id)
+                }
+            }
+        }
+    }
+
+    private func wireObservers() {
+        settings.engineConfigChanged
+            .debounce(for: .milliseconds(400), scheduler: RunLoop.main)
+            .sink { [weak self] in
+                guard let self else { return }
+                self.engine.resetBackoff()
+                if self.settings.isEngineConfigValid {
+                    self.loadKeyAndStartEngine(userInteractionAllowed: false, openOnboardingIfNew: false)
+                } else {
+                    self.engine.stop()
+                    self.engine.clearPending()
+                }
+                self.onStatusAppearanceChanged?()
+            }
+            .store(in: &cancellables)
+
+        engine.$state
+            .sink { [weak self] _ in self?.onStatusAppearanceChanged?() }
+            .store(in: &cancellables)
+
+        engine.$pending
+            .sink { [weak self] _ in self?.onStatusAppearanceChanged?() }
+            .store(in: &cancellables)
+
+        $keyState
+            .sink { [weak self] _ in self?.onStatusAppearanceChanged?() }
+            .store(in: &cancellables)
+    }
+
+    func startup() {
+        notifications.requestPermission()
+        loadKeyAndStartEngine(userInteractionAllowed: false, openOnboardingIfNew: true)
+    }
+
+    func retryKeyLoad() {
+        engine.resetBackoff()
+        loadKeyAndStartEngine(userInteractionAllowed: true, openOnboardingIfNew: true)
+    }
+
+    func handleScreenUnlockedOrWake() {
+        if keyState == .keychainLocked {
+            loadKeyAndStartEngine(userInteractionAllowed: false, openOnboardingIfNew: true)
+        }
+    }
+
+    func loadKeyAndStartEngine(userInteractionAllowed: Bool, openOnboardingIfNew: Bool) {
+        keyLoadTask?.cancel()
+        keyLoadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let outcome = await self.keychain.loadOrCreateOutcome(
+                userInteractionAllowed: userInteractionAllowed
+            )
+            guard !Task.isCancelled else { return }
+
+            switch outcome.value {
+            case .seed(let seedBuffer):
+                defer { seedBuffer.wipe() }
+                let derived = await Self.derivePublicKey(from: seedBuffer)
+                guard !Task.isCancelled else { return }
+                switch derived {
+                case .success(let (ppk, fingerprint)):
+                    self.keyState = .ready(ppk: ppk, fingerprint: fingerprint)
+                    if outcome.created && openOnboardingIfNew {
+                        self.activeTab = .onboarding
+                        self.onOpenPopover?()
+                    }
+                    if self.settings.isEngineConfigValid {
+                        self.engine.start(seedBuffer: seedBuffer, settings: self.settings)
+                    } else {
+                        self.engine.stop()
+                    }
+                case .failure(let err):
+                    self.engine.stop()
+                    self.keyState = .helperError(err.message)
+                }
+
+            case .keychainLocked:
+                self.engine.stop()
+                self.keyState = .keychainLocked
+
+            case .keyError(let status):
+                self.engine.stop()
+                self.keyState = .keyError(status)
+            }
+        }
+    }
+
+    func resetKey() {
+        engine.stop()
+        engine.clearPending()
+        engine.resetBackoff()
+        keyLoadTask?.cancel()
+        keyLoadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let status = await self.keychain.reset()
+            guard status == errSecSuccess || status == errSecItemNotFound else {
+                self.keyState = .keyError(status)
+                return
+            }
+            self.loadKeyAndStartEngine(userInteractionAllowed: true, openOnboardingIfNew: true)
+        }
+    }
+
+    func approve(view: ApprovalView) {
+        guard engine.isReady else { return }
+        guard !view.isDaemonTruncated else { return }
+        guard !(engine.approver?.notifyOnly ?? false) else { return }
+        guard !engine.inFlightIds.contains(view.id) else { return }
+        touchIDErrorByApprovalId.removeValue(forKey: view.id)
+
+        if settings.requireTouchID {
+            engine.markInFlight(view.id)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let outcome = await TouchIDGate.authorize(tool: view.tool, id: view.id)
+                switch outcome {
+                case .success:
+                    self.engine.send(.approve(id: view.id))
+                case .failure(let err):
+                    self.engine.clearInFlight(view.id)
+                    self.touchIDErrorByApprovalId[view.id] = err.userMessage
+                }
+            }
+        } else {
+            engine.send(.approve(id: view.id))
+        }
+    }
+
+    func deny(id: String) {
+        guard !(engine.approver?.notifyOnly ?? false) else { return }
+        touchIDErrorByApprovalId.removeValue(forKey: id)
+        engine.send(.deny(id: id))
+    }
+
+    func copyToPasteboard(_ text: String, label: String) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        copiedBanner = label
+        copiedClearTask?.cancel()
+        copiedClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.copiedBanner = nil
+        }
+    }
+
+    var currentPublicKeyPPK: String? {
+        if case .ready(let ppk, _) = keyState {
+            return ppk
+        }
+        return nil
+    }
+
+    var currentFingerprint: String? {
+        if case .ready(_, let fp) = keyState {
+            return fp
+        }
+        return nil
+    }
+
+    // MARK: - pubkey-from-seed helper
+
+    private struct HelperError: Error {
+        let message: String
+    }
+
+    private static func derivePublicKey(from seedBuffer: SeedBuffer) async -> Result<(String, String), HelperError> {
+        let exeURL = EngineController.pvaultExecutableURL
+        return await Task.detached(priority: .userInitiated) { () -> Result<(String, String), HelperError> in
+            guard FileManager.default.isExecutableFile(atPath: exeURL.path) else {
+                return .failure(HelperError(message: "Missing pvault binary at \(exeURL.path)"))
+            }
+
+            let proc = Process()
+            proc.executableURL = exeURL
+            proc.arguments = ["approver", "pubkey-from-seed"]
+
+            let stdinPipe = Pipe()
+            let stdoutPipe = Pipe()
+            let stderrPipe = Pipe()
+            proc.standardInput = stdinPipe
+            proc.standardOutput = stdoutPipe
+            proc.standardError = stderrPipe
+
+            do {
+                try proc.run()
+            } catch {
+                return .failure(HelperError(message: "Failed to run pvault: \(error.localizedDescription)"))
+            }
+
+            try? stdinPipe.fileHandleForReading.close()
+            try? stdoutPipe.fileHandleForWriting.close()
+            try? stderrPipe.fileHandleForWriting.close()
+
+            let writeHandle = stdinPipe.fileHandleForWriting
+            _ = fcntl(writeHandle.fileDescriptor, F_SETNOSIGPIPE, 1)
+
+            var hexLine = seedBuffer.withUnsafeBytes { EngineController.hexEncode($0) }
+            hexLine.append(0x0A)
+            defer { KeychainStore.zeroBytes(&hexLine) }
+
+            do {
+                try writeHandle.write(contentsOf: hexLine)
+                try writeHandle.close()
+            } catch {
+                proc.terminate()
+                return .failure(HelperError(message: "Failed to pass seed to pvault: \(error.localizedDescription)"))
+            }
+
+            // Read stdout and stderr concurrently to prevent pipe buffer deadlocks.
+            final class DataBox: @unchecked Sendable {
+                var data = Data()
+            }
+            let errBox = DataBox()
+            let group = DispatchGroup()
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                errBox.data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                try? stderrPipe.fileHandleForReading.close()
+                group.leave()
+            }
+
+            let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+            try? stdoutPipe.fileHandleForReading.close()
+            group.wait()
+            proc.waitUntilExit()
+
+            let outStr = String(decoding: outData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            let errStr = String(decoding: errBox.data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+
+            guard proc.terminationStatus == 0 else {
+                let detail = errStr.isEmpty ? "exit \(proc.terminationStatus)" : errStr
+                return .failure(HelperError(message: "pubkey-from-seed failed: \(detail)"))
+            }
+
+            var fingerprint = ""
+            for line in errStr.split(separator: "\n") {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("fingerprint:") {
+                    fingerprint = trimmed
+                        .dropFirst("fingerprint:".count)
+                        .trimmingCharacters(in: .whitespaces)
+                    break
+                }
+            }
+
+            guard !outStr.isEmpty else {
+                return .failure(HelperError(message: "pubkey-from-seed produced empty output"))
+            }
+            return .success((outStr, fingerprint))
+        }.value
+    }
+}
+
+@main
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var statusItem: NSStatusItem?
+    private let popover = NSPopover()
+    private var model: AppModel?
+    private var screenUnlockObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
+
+    nonisolated static func main() {
+        // Ignore SIGPIPE so writes to an exited helper's stdin pipe surface as errors
+        // instead of terminating the menu bar app.
+        signal(SIGPIPE, SIG_IGN)
+        MainActor.assumeIsolated {
+            let app = NSApplication.shared
+            let delegate = AppDelegate()
+            app.delegate = delegate
+            withExtendedLifetime(delegate) {
+                app.run()
+            }
+        }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+
+        let model = AppModel()
+        self.model = model
+
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = item.button {
+            button.action = #selector(togglePopover(_:))
+            button.target = self
+        }
+        statusItem = item
+
+        popover.behavior = .transient
+        popover.contentSize = NSSize(width: 460, height: 580)
+        popover.contentViewController = NSHostingController(rootView: PopoverView(model: model))
+
+        model.onOpenPopover = { [weak self] in
+            self?.showPopover()
+        }
+        model.onStatusAppearanceChanged = { [weak self] in
+            self?.updateStatusIcon()
+        }
+
+        screenUnlockObserver = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.model?.handleScreenUnlockedOrWake()
+            }
+        }
+
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.model?.handleScreenUnlockedOrWake()
+            }
+        }
+
+        updateStatusIcon()
+        model.startup()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        model?.engine.stop()
+        if let screenUnlockObserver {
+            DistributedNotificationCenter.default().removeObserver(screenUnlockObserver)
+        }
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
+    }
+
+    @objc private func togglePopover(_ sender: Any?) {
+        if popover.isShown {
+            popover.performClose(sender)
+        } else {
+            showPopover()
+        }
+    }
+
+    private func showPopover() {
+        guard let button = statusItem?.button else { return }
+        if !popover.isShown {
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func updateStatusIcon() {
+        guard let button = statusItem?.button, let model else { return }
+
+        let symbolName: String
+        let tint: NSColor
+        let title: String
+        let accessibility: String
+
+        let isReady: Bool
+        if case .ready = model.keyState,
+           model.settings.isEngineConfigValid,
+           case .ready = model.engine.state
+        {
+            isReady = true
+        } else {
+            isReady = false
+        }
+
+        if isReady {
+            let pendingCount = model.engine.pending.count
+            if pendingCount > 0 {
+                symbolName = "exclamationmark.shield.fill"
+                tint = .systemOrange
+                title = " \(pendingCount)"
+                accessibility = "pvault \(pendingCount) pending approvals"
+            } else {
+                symbolName = "checkmark.shield"
+                tint = .systemGreen
+                title = ""
+                accessibility = "pvault ready"
+            }
+        } else {
+            symbolName = "lock.shield"
+            tint = .systemGray
+            title = ""
+            accessibility = "pvault not ready"
+        }
+
+        let config = NSImage.SymbolConfiguration(paletteColors: [tint])
+        let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: accessibility)?
+            .withSymbolConfiguration(config)
+        img?.isTemplate = false
+        button.image = img
+        button.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
+        button.title = title
+    }
+}
