@@ -13,6 +13,8 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
 
     var onReview: ((String) -> Void)?
     var onDeny: ((String) -> Void)?
+    var onDiagnostic: ((String) -> Void)?
+    var onStatusChanged: ((String) -> Void)?
     /// Optional closure returning the current live pending approval IDs on the main actor.
     /// Prevents `reconcile(snapshotIds:)` from removing a newly arrived `requested` banner
     /// while `getDeliveredNotifications` / `getPendingNotificationRequests` are in flight.
@@ -51,7 +53,73 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func requestPermission() {
-        center?.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        guard let center else {
+            emitStatus("Unavailable (not running from .app bundle)")
+            return
+        }
+        center.requestAuthorization(options: [.alert, .sound]) { [weak self] granted, error in
+            if let error {
+                self?.emitDiagnostic("notification auth error: \(error.localizedDescription)")
+            } else if !granted {
+                self?.emitDiagnostic("notification permission not granted")
+            }
+            self?.refreshStatus()
+        }
+    }
+
+    func refreshStatus() {
+        guard let center else {
+            emitStatus("Unavailable (not running from .app bundle)")
+            return
+        }
+        center.getNotificationSettings { [weak self] settings in
+            let summary: String
+            switch settings.authorizationStatus {
+            case .notDetermined:
+                summary = "Not requested"
+            case .denied:
+                summary = "Denied — enable in System Settings"
+            case .authorized:
+                switch settings.alertStyle {
+                case .alert:
+                    summary = "Allowed (Alerts)"
+                case .banner:
+                    summary = "Allowed (Banners)"
+                case .none:
+                    summary = "Allowed, but style is None — enable Banners/Alerts in System Settings"
+                @unknown default:
+                    summary = "Allowed"
+                }
+            case .provisional:
+                summary = "Provisional"
+            @unknown default:
+                summary = "Unknown"
+            }
+            self?.emitStatus(summary)
+        }
+    }
+
+    func postTestNotification() {
+        guard let center else {
+            emitDiagnostic("cannot post test notification: not running from .app bundle")
+            return
+        }
+        let content = UNMutableNotificationContent()
+        content.title = "pvault \u{00B7} test"
+        content.subtitle = "Notifications enabled"
+        content.body = "Approval toasts will appear here."
+        content.sound = .default
+        let request = UNNotificationRequest(
+            identifier: "pvault-test-\(UUID().uuidString)",
+            content: content,
+            trigger: nil
+        )
+        center.add(request) { [weak self] error in
+            if let error {
+                self?.emitDiagnostic("test notification failed: \(error.localizedDescription)")
+            }
+            self?.refreshStatus()
+        }
     }
 
     func post(view: ApprovalView, notifyOnly: Bool) {
@@ -69,7 +137,23 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
             content: content,
             trigger: nil
         )
-        center.add(request, withCompletionHandler: nil)
+        center.add(request) { [weak self] error in
+            if let error {
+                self?.emitDiagnostic("notification post failed (\(view.id)): \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func emitDiagnostic(_ message: String) {
+        DispatchQueue.main.async { [weak self] in
+            self?.onDiagnostic?(message)
+        }
+    }
+
+    private func emitStatus(_ status: String) {
+        DispatchQueue.main.async { [weak self] in
+            self?.onStatusChanged?(status)
+        }
     }
 
     func remove(ids: [String]) {
@@ -113,7 +197,7 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        completionHandler([.banner, .sound])
+        completionHandler([.banner, .list, .sound])
     }
 
     func userNotificationCenter(
