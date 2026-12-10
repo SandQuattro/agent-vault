@@ -2,6 +2,7 @@
 members = [
     "core",
     "vault",
+    "telegram",
 ]
 default-members = [
     "core",
