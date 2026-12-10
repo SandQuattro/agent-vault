@@ -59,6 +59,13 @@ struct PopoverView: View {
                         .lineLimit(1)
                 }
                 Spacer()
+                Button("Rules\u{2026}") {
+                    model.openPolicyEditor()
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+                .disabled(!model.canOpenPolicyEditor)
+                .help("Edit tool rules of the vault policy on the SSH host")
                 Button("Quit") {
                     NSApp.terminate(nil)
                 }
