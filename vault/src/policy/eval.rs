@@ -2012,6 +2012,7 @@ mod tests {
             settings: Settings::default(),
             tools,
             agent_sockets: Vec::new(),
+            approvers: Vec::new(),
         }
     }
 

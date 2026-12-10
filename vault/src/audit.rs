@@ -59,7 +59,7 @@ macro_rules! audit_events {
 
         impl AuditEvent {
             /// Every event, in declaration order.
-            pub const ALL: [AuditEvent; 23] = [$(AuditEvent::$variant,)+];
+            pub const ALL: [AuditEvent; 25] = [$(AuditEvent::$variant,)+];
 
             /// The stable wire string (identical to the serde form).
             pub fn as_str(&self) -> &'static str {
@@ -95,6 +95,8 @@ audit_events! {
     InboxAccept => "inbox_accept",
     InboxReject => "inbox_reject",
     Checkpoint => "checkpoint",
+    ApproverAuth => "approver_auth",
+    ApproverResolve => "approver_resolve",
 }
 
 impl AuditEvent {
@@ -129,8 +131,8 @@ pub struct PeerInfo {
 
 /// Optional per-event fields; `None` fields are omitted from the line.
 ///
-/// `argv` elements, `cwd` and `peer.exe` are passed through [`audit_token`]
-/// when written.
+/// `argv` elements, `cwd`, `peer.exe` and `approver` are passed through
+/// [`audit_token`] when written.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AuditFields {
     pub exec_id: Option<String>,
@@ -147,6 +149,8 @@ pub struct AuditFields {
     pub signal: Option<i32>,
     pub duration_ms: Option<u64>,
     pub redactions: Option<u64>,
+    /// `"<name>/<fingerprint>"` of a remote approver (or `"admin"`).
+    pub approver: Option<String>,
 }
 
 /// The MAC key for a line, or `Null` while locked (allowlisted events only).
@@ -191,6 +195,8 @@ struct Record<'a> {
     duration_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     redactions: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approver: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     head: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -346,6 +352,7 @@ impl AuditLog {
             signal: fields.signal,
             duration_ms: fields.duration_ms,
             redactions: fields.redactions,
+            approver: fields.approver.as_deref().map(audit_token),
             head,
             sig,
         };
@@ -675,6 +682,7 @@ struct LineRecord {
     signal: Option<i32>,
     duration_ms: Option<u64>,
     redactions: Option<u64>,
+    approver: Option<String>,
     head: Option<String>,
     sig: Option<String>,
 }
@@ -1145,6 +1153,7 @@ mod tests {
             signal: Some(15),
             duration_ms: Some(12),
             redactions: Some(2),
+            approver: Some("macbook/1A2B-3C4D-5E6F-7081-92A3-B4C5-D6E7-F809".into()),
         };
         keyed(&mut log, AuditEvent::ExecStart, &fields);
         let line = read_lines(&active(dir.path())).remove(0);
@@ -1168,6 +1177,7 @@ mod tests {
             "signal",
             "duration_ms",
             "redactions",
+            "approver",
             "mac",
         ];
         let mut last = 0;
@@ -1197,6 +1207,23 @@ mod tests {
         assert!(without_mac.get("mac").is_none());
         assert_eq!(without_mac["seq"], 1);
         assert_eq!(without_mac["redactions"], 2);
+        assert_eq!(
+            without_mac["approver"],
+            "macbook/1A2B-3C4D-5E6F-7081-92A3-B4C5-D6E7-F809"
+        );
+    }
+
+    #[test]
+    fn approver_events_have_wire_names() {
+        assert_eq!(AuditEvent::ALL.len(), 25);
+        assert_eq!(AuditEvent::ApproverAuth.as_str(), "approver_auth");
+        assert_eq!(AuditEvent::ApproverResolve.as_str(), "approver_resolve");
+        for e in AuditEvent::ALL {
+            assert_eq!(
+                serde_json::to_string(&e).unwrap(),
+                format!("\"{}\"", e.as_str())
+            );
+        }
     }
 
     #[test]
@@ -1772,5 +1799,94 @@ mod tests {
         let long = "x".repeat(600);
         fs::write(active(dir.path()), format!("{long}\n")).unwrap();
         assert_eq!(tail_lines(dir.path(), 1).unwrap(), vec![long]);
+    }
+
+    #[test]
+    fn approver_field_written_in_order_and_verifies() {
+        let dir = tempfile::tempdir().unwrap();
+        let sk = signer(1);
+        let approver = "macbook/1A2B-3C4D-5E6F-7081-92A3-B4C5-D6E7-F809";
+        {
+            let mut log = AuditLog::open(dir.path()).unwrap();
+            keyed(&mut log, AuditEvent::Unlock, &gen_fields(1));
+            let fields = AuditFields {
+                exec_id: Some("e-1".into()),
+                tool: Some("gh".into()),
+                argv: Some(vec!["pr".into(), "merge".into()]),
+                socket: Some("host".into()),
+                peer: Some(PeerInfo {
+                    pid: Some(7),
+                    uid: 1000,
+                    exe: None,
+                }),
+                decision: Some("approved".into()),
+                redactions: Some(1),
+                approver: Some(approver.into()),
+                ..Default::default()
+            };
+            keyed(&mut log, AuditEvent::Approval, &fields);
+            log.append_checkpoint(&sk, &KEY).unwrap();
+        }
+        let lines = read_lines(&active(dir.path()));
+        let line = &lines[1];
+        let v = json(line);
+        assert_eq!(v["event"], "approval");
+        assert_eq!(v["approver"], approver);
+        let pos = |k: &str| {
+            line.find(&format!("\"{k}\":"))
+                .unwrap_or_else(|| panic!("missing {k}: {line}"))
+        };
+        assert!(pos("decision") < pos("redactions"), "{line}");
+        assert!(pos("redactions") < pos("approver"), "{line}");
+        assert!(pos("approver") < pos("mac"), "{line}");
+        // `head` (checkpoints only) comes after `approver`.
+        let ckpt = &lines[2];
+        assert!(ckpt.find("\"head\":").is_some() && !ckpt.contains("\"approver\":"));
+
+        let report = verify(dir.path(), &sk);
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.entries, 3);
+
+        // The value is passed through `audit_token` (control chars escaped).
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut log = AuditLog::open(dir2.path()).unwrap();
+        let fields = AuditFields {
+            approver: Some("evil\u{1b}[2J".into()),
+            ..Default::default()
+        };
+        keyed(&mut log, AuditEvent::ApproverAuth, &fields);
+        let line = read_lines(&active(dir2.path())).remove(0);
+        assert_eq!(json(&line)["approver"], audit_token("evil\u{1b}[2J"));
+        assert!(!line.contains('\u{1b}'), "{line}");
+    }
+
+    #[test]
+    fn approver_events_never_accept_null_mac() {
+        for event in [AuditEvent::ApproverAuth, AuditEvent::ApproverResolve] {
+            assert!(!event.null_mac_allowed());
+            // The writer refuses.
+            let dir = tempfile::tempdir().unwrap();
+            let mut log = AuditLog::open(dir.path()).unwrap();
+            let err = log
+                .append(event, &AuditFields::default(), MacKey::Null)
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::AuditUnavailable);
+            drop(log);
+
+            // A hand-appended unMACed line is rejected by the verifier.
+            let sk = signer(1);
+            clean_log(dir.path(), &sk);
+            let mut lines = read_lines(&active(dir.path()));
+            let seq = lines.len() + 1;
+            let prev = b3hex(lines.last().unwrap());
+            lines.push(format!(
+                "{{\"seq\":{seq},\"ts\":\"2026-12-10T14:05:01Z\",\"prev\":\"{prev}\",\
+                 \"event\":\"{}\",\"socket\":\"approver\",\"decision\":\"allowed\",\
+                 \"approver\":\"macbook/1A2B\",\"mac\":null}}",
+                event.as_str()
+            ));
+            write_lines(&active(dir.path()), &lines);
+            assert_fails(&verify(dir.path(), &sk), "null");
+        }
     }
 }

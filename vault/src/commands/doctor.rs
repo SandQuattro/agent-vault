@@ -1026,6 +1026,7 @@ mod tests {
             settings: Default::default(),
             tools: tools.into_iter().map(|(n, t)| (n.to_owned(), t)).collect(),
             agent_sockets: Vec::new(),
+            approvers: Vec::new(),
         }
     }
 

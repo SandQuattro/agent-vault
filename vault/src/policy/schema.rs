@@ -34,10 +34,12 @@ pub const SIG_HEADER: &str = "pvault-signature-v1";
 pub const DEFAULT_SOLE_OPTIONS: &[&str] = &["--help", "--version"];
 
 /// Bounds for [`Settings`] fields.
-pub const APPROVAL_TIMEOUT_RANGE: std::ops::RangeInclusive<u64> = 5..=600;
+pub const APPROVAL_TIMEOUT_RANGE: std::ops::RangeInclusive<u64> = 5..=1800;
 pub const MAX_PENDING_APPROVALS_RANGE: std::ops::RangeInclusive<u32> = 1..=1024;
 pub const SESSION_TTL_MAX_RANGE: std::ops::RangeInclusive<u64> = 60..=604_800;
 pub const EXEC_TIMEOUT_RANGE: std::ops::RangeInclusive<u64> = 0..=604_800;
+/// Maximum number of global `[[approvers]]` entries.
+pub const MAX_APPROVERS: usize = 32;
 /// Maximum env name length accepted in policy files.
 const MAX_ENV_NAME_LEN: usize = 128;
 
@@ -79,7 +81,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            approval_timeout_secs: 60,
+            approval_timeout_secs: 180,
             max_pending_approvals: 32,
             max_pending_per_socket: 8,
             session_ttl_max_secs: 86_400,
@@ -206,6 +208,20 @@ pub struct AgentSocket {
     pub tools: Vec<String>,
 }
 
+/// Global `[[approvers]]` (remote approval clients).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApproverEntry {
+    pub name: String,
+    /// Armored `PNVK` ML-DSA-87 public key (`.ppk` text).
+    pub pubkey: String,
+    #[serde(default)]
+    pub notify_only: bool,
+    /// Empty = every configured tool.
+    #[serde(default)]
+    pub tools: Vec<String>,
+}
+
 /// Parsed and validated `policy.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -218,6 +234,8 @@ pub struct GlobalPolicy {
     pub tools: BTreeMap<String, ToolRule>,
     #[serde(default)]
     pub agent_sockets: Vec<AgentSocket>,
+    #[serde(default)]
+    pub approvers: Vec<ApproverEntry>,
 }
 
 /// Manifest `[tools.X.args]`: only narrowing / additive keys.
@@ -311,6 +329,7 @@ pub fn parse_global_policy(bytes: &[u8], ctx: &ValidationContext) -> PvResult<Gl
         validate_tool(name, rule)?;
     }
     validate_sockets(&policy, ctx)?;
+    validate_approvers(&policy)?;
     validate_exec_locations(&policy, ctx)?;
     Ok(policy)
 }
@@ -318,7 +337,7 @@ pub fn parse_global_policy(bytes: &[u8], ctx: &ValidationContext) -> PvResult<Gl
 fn validate_settings(s: &Settings) -> PvResult<()> {
     if !APPROVAL_TIMEOUT_RANGE.contains(&s.approval_timeout_secs) {
         return Err(invalid(
-            "settings.approval_timeout_secs must be within 5..=600",
+            "settings.approval_timeout_secs must be within 5..=1800",
         ));
     }
     if !MAX_PENDING_APPROVALS_RANGE.contains(&s.max_pending_approvals) {
@@ -593,6 +612,59 @@ fn validate_sockets(policy: &GlobalPolicy, ctx: &ValidationContext) -> PvResult<
             return Err(invalid(format!(
                 "agent_sockets.{n}.tools: unknown tool '{t}'"
             )));
+        }
+    }
+    Ok(())
+}
+
+/// Decodes an approver's pinned `pubkey` and requires ML-DSA-87.
+///
+/// Errors are `policy_invalid` with the `approvers.<name>.pubkey…` messages
+/// used by policy validation.
+pub fn approver_public_key(entry: &ApproverEntry) -> PvResult<pentimento_core::SigningPublicKey> {
+    let n = &entry.name;
+    let vk = pentimento_core::decode_signing_public_key_armored(&entry.pubkey)
+        .map_err(|e| invalid(format!("approvers.{n}.pubkey: {e}")))?;
+    if vk.algorithm() != pentimento_core::SigningAlgorithm::MlDsa87 {
+        return Err(invalid(format!("approvers.{n}.pubkey must be ML-DSA-87")));
+    }
+    Ok(vk)
+}
+
+fn validate_approvers(policy: &GlobalPolicy) -> PvResult<()> {
+    if policy.approvers.len() > MAX_APPROVERS {
+        return Err(invalid(format!(
+            "approvers: at most {MAX_APPROVERS} entries"
+        )));
+    }
+    let mut names = BTreeSet::new();
+    let mut fingerprints: BTreeMap<[u8; pentimento_core::FINGERPRINT_LEN], &str> = BTreeMap::new();
+    for entry in &policy.approvers {
+        let n = &entry.name;
+        if !crate::approver::wire::is_valid_approver_name(n) {
+            return Err(invalid(format!(
+                "approvers: name '{n}' must match ^[a-z0-9][a-z0-9_-]{{0,63}}$"
+            )));
+        }
+        if !names.insert(n.as_str()) {
+            return Err(invalid(format!("approvers: duplicate name '{n}'")));
+        }
+        let vk = approver_public_key(entry)?;
+        if let Some(m) = fingerprints.insert(vk.fingerprint(), n.as_str()) {
+            return Err(invalid(format!(
+                "approvers.{n}.pubkey duplicates approvers.{m}"
+            )));
+        }
+        let mut tools = BTreeSet::new();
+        for t in &entry.tools {
+            if !policy.tools.contains_key(t) {
+                return Err(invalid(format!("approvers.{n}.tools: unknown tool '{t}'")));
+            }
+            if !tools.insert(t.as_str()) {
+                return Err(invalid(format!(
+                    "approvers.{n}.tools: duplicate tool '{t}'"
+                )));
+            }
         }
     }
     Ok(())
@@ -1713,7 +1785,7 @@ mod tests {
                 d.max_pending_approvals,
                 d.max_pending_per_socket
             ),
-            (60, 32, 8)
+            (180, 32, 8)
         );
         assert_eq!(
             (d.session_ttl_max_secs, d.exec_timeout_secs),
@@ -1722,7 +1794,8 @@ mod tests {
         assert_eq!(d.notify, NotifyMode::Auto);
         for ok in [
             "approval_timeout_secs = 5",
-            "approval_timeout_secs = 600",
+            "approval_timeout_secs = 60",
+            "approval_timeout_secs = 1800",
             "exec_timeout_secs = 0",
             "max_pending_approvals = 1\nmax_pending_per_socket = 1",
             "max_pending_approvals = 1024",
@@ -1735,12 +1808,27 @@ mod tests {
             s(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
         }
         assert_eq!(
+            s("approval_timeout_secs = 60")
+                .unwrap()
+                .settings
+                .approval_timeout_secs,
+            60
+        );
+        for bad in ["approval_timeout_secs = 4", "approval_timeout_secs = 1801"] {
+            let e = s(bad).unwrap_err();
+            assert_eq!(e.code, ErrorCode::PolicyInvalid, "{bad}");
+            assert_eq!(
+                e.message, "settings.approval_timeout_secs must be within 5..=1800",
+                "{bad}"
+            );
+        }
+        assert_eq!(
             s("notify = \"osascript\"").unwrap().settings.notify,
             NotifyMode::Osascript
         );
         for bad in [
             "approval_timeout_secs = 4",
-            "approval_timeout_secs = 601",
+            "approval_timeout_secs = 1801",
             "approval_timeout_secs = -1",
             "max_pending_approvals = 0",
             "max_pending_approvals = 1025",
@@ -1755,5 +1843,203 @@ mod tests {
         ] {
             assert_eq!(code(s(bad)), ErrorCode::PolicyInvalid, "{bad}");
         }
+    }
+
+    fn pk(alg: pentimento_core::SigningAlgorithm, i: u8) -> String {
+        let sk = pentimento_core::SigningSecretKey::from_seed(alg, [i; 32]);
+        pentimento_core::encode_signing_public_key_armored(&sk.public_key())
+    }
+
+    fn pk87(i: u8) -> String {
+        pk(pentimento_core::SigningAlgorithm::MlDsa87, i)
+    }
+
+    fn approver(name: &str, pubkey: &str, extra: &str) -> String {
+        format!("[[approvers]]\nname = \"{name}\"\npubkey = \"\"\"\n{pubkey}\"\"\"\n{extra}\n")
+    }
+
+    fn two_tools() -> String {
+        format!(
+            "{}{}",
+            tool("gh", "/usr/bin/gh", ""),
+            tool("glab", "/usr/bin/glab", "")
+        )
+    }
+
+    fn approvers_err(f: &Fx, approvers: &str) -> PvError {
+        parse(f, &format!("{}{approvers}", two_tools())).unwrap_err()
+    }
+
+    fn assert_approvers_err(f: &Fx, approvers: &str, msg: &str) {
+        let e = approvers_err(f, approvers);
+        assert_eq!(e.code, ErrorCode::PolicyInvalid, "{}", e.message);
+        assert_eq!(e.message, msg);
+    }
+
+    #[test]
+    fn approvers_absent_parses_unchanged() {
+        let f = fx();
+        let p = parse(&f, &two_tools()).unwrap();
+        assert!(p.approvers.is_empty());
+        assert_eq!(p.tools.len(), 2);
+        assert_eq!(p.settings, Settings::default());
+    }
+
+    #[test]
+    fn approvers_valid_entries_parse() {
+        let f = fx();
+        let body = format!(
+            "{}{}{}",
+            two_tools(),
+            approver("macbook", &pk87(1), ""),
+            approver(
+                "telegram",
+                &pk87(2),
+                "notify_only = true\ntools = [\"gh\", \"glab\"]"
+            )
+        );
+        let p = parse(&f, &body).unwrap();
+        assert_eq!(p.schema, 1);
+        assert_eq!(
+            p.approvers,
+            vec![
+                ApproverEntry {
+                    name: "macbook".to_owned(),
+                    pubkey: pk87(1),
+                    notify_only: false,
+                    tools: Vec::new(),
+                },
+                ApproverEntry {
+                    name: "telegram".to_owned(),
+                    pubkey: pk87(2),
+                    notify_only: true,
+                    tools: vec!["gh".to_owned(), "glab".to_owned()],
+                },
+            ]
+        );
+        let expected = pentimento_core::SigningSecretKey::from_seed(
+            pentimento_core::SigningAlgorithm::MlDsa87,
+            [1; 32],
+        )
+        .public_key();
+        assert_eq!(approver_public_key(&p.approvers[0]).unwrap(), expected);
+    }
+
+    #[test]
+    fn approvers_32_pass_33_fail() {
+        let f = fx();
+        let entries: Vec<String> = (0..33u8)
+            .map(|i| approver(&format!("a{i}"), &pk87(i), ""))
+            .collect();
+        let ok = format!("{}{}", two_tools(), entries[..32].concat());
+        assert_eq!(parse(&f, &ok).unwrap().approvers.len(), MAX_APPROVERS);
+        assert_approvers_err(&f, &entries.concat(), "approvers: at most 32 entries");
+    }
+
+    #[test]
+    fn approvers_reject_bad_name() {
+        let f = fx();
+        let long = "a".repeat(65);
+        for n in [
+            "",
+            "Mac",
+            "-mac",
+            "_mac",
+            "mac.book",
+            "mac book",
+            long.as_str(),
+        ] {
+            assert_approvers_err(
+                &f,
+                &approver(n, &pk87(1), ""),
+                &format!("approvers: name '{n}' must match ^[a-z0-9][a-z0-9_-]{{0,63}}$"),
+            );
+        }
+        let max = "a".repeat(64);
+        let body = format!("{}{}", two_tools(), approver(&max, &pk87(1), ""));
+        parse(&f, &body).unwrap();
+    }
+
+    #[test]
+    fn approvers_reject_duplicate_name() {
+        let f = fx();
+        assert_approvers_err(
+            &f,
+            &format!(
+                "{}{}",
+                approver("mac", &pk87(1), ""),
+                approver("mac", &pk87(2), "")
+            ),
+            "approvers: duplicate name 'mac'",
+        );
+    }
+
+    #[test]
+    fn approvers_reject_bad_pubkey() {
+        let f = fx();
+        let e = approvers_err(&f, &approver("mac", "not a key\n", ""));
+        assert_eq!(e.code, ErrorCode::PolicyInvalid);
+        assert!(
+            e.message.starts_with("approvers.mac.pubkey: ") && e.message.len() > 22,
+            "{}",
+            e.message
+        );
+    }
+
+    #[test]
+    fn approvers_reject_non_ml_dsa_87() {
+        let f = fx();
+        assert_approvers_err(
+            &f,
+            &approver(
+                "mac",
+                &pk(pentimento_core::SigningAlgorithm::MlDsa65, 1),
+                "",
+            ),
+            "approvers.mac.pubkey must be ML-DSA-87",
+        );
+    }
+
+    #[test]
+    fn approvers_reject_duplicate_fingerprint() {
+        let f = fx();
+        assert_approvers_err(
+            &f,
+            &format!(
+                "{}{}{}",
+                approver("a", &pk87(1), ""),
+                approver("b", &pk87(2), ""),
+                approver("c", &pk87(1), "")
+            ),
+            "approvers.c.pubkey duplicates approvers.a",
+        );
+    }
+
+    #[test]
+    fn approvers_reject_unknown_tool() {
+        let f = fx();
+        assert_approvers_err(
+            &f,
+            &approver("mac", &pk87(1), "tools = [\"gh\", \"nope\"]"),
+            "approvers.mac.tools: unknown tool 'nope'",
+        );
+    }
+
+    #[test]
+    fn approvers_reject_duplicate_tool() {
+        let f = fx();
+        assert_approvers_err(
+            &f,
+            &approver("mac", &pk87(1), "tools = [\"gh\", \"glab\", \"gh\"]"),
+            "approvers.mac.tools: duplicate tool 'gh'",
+        );
+    }
+
+    #[test]
+    fn approvers_reject_unknown_field() {
+        let f = fx();
+        let e = approvers_err(&f, &approver("mac", &pk87(1), "fingerprint = \"x\""));
+        assert_eq!(e.code, ErrorCode::PolicyInvalid);
+        assert!(e.message.contains("fingerprint"), "{}", e.message);
     }
 }

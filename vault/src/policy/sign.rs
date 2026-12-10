@@ -20,8 +20,8 @@ use crate::fs_io;
 use crate::paths::PvPaths;
 use crate::policy::presets::PresetName;
 use crate::policy::schema::{
-    GlobalPolicy, HomeMode, ProjectManifest, MAX_GLOBAL_POLICY_LEN, MAX_MANIFEST_LEN,
-    MAX_SIG_FILE_LEN, SIG_HEADER,
+    approver_public_key, GlobalPolicy, HomeMode, ProjectManifest, MAX_GLOBAL_POLICY_LEN,
+    MAX_MANIFEST_LEN, MAX_SIG_FILE_LEN, SIG_HEADER,
 };
 use crate::vault::format::macs_equal;
 use crate::vault::store::PolicyCounter;
@@ -649,6 +649,17 @@ fn global_items(p: &GlobalPolicy) -> Items {
             ),
         );
     }
+    for a in &p.approvers {
+        let k = |f: &str| format!("approvers.{}.{f}", esc(&a.name));
+        // Validated policies always decode; never panic on a preview.
+        let fingerprint = approver_public_key(a).map_or_else(
+            |_| "invalid".to_owned(),
+            |vk| format_fingerprint(&vk.fingerprint()),
+        );
+        put(&mut it, k("fingerprint"), fingerprint);
+        put(&mut it, k("notify_only"), a.notify_only.to_string());
+        put(&mut it, k("tools"), list(&a.tools));
+    }
     it
 }
 
@@ -737,6 +748,11 @@ fn global_warnings(p: &GlobalPolicy) -> Vec<String> {
         }
         if t.home == HomeMode::Inherit {
             w.push(format!("home = inherit for {}", esc(name)));
+        }
+    }
+    for a in &p.approvers {
+        if !a.notify_only && a.tools.is_empty() {
+            w.push(format!("approver {} can approve every tool", esc(&a.name)));
         }
     }
     w
@@ -1309,6 +1325,7 @@ mod tests {
             settings: Settings::default(),
             tools: tools.into_iter().map(|(n, t)| (n.to_owned(), t)).collect(),
             agent_sockets: Vec::new(),
+            approvers: Vec::new(),
         }
     }
 
@@ -1465,5 +1482,115 @@ mod tests {
         let mut raw = good.clone().into_bytes();
         raw[3] = 0xff;
         assert!(decode_signature_file(&raw).is_err());
+    }
+
+    fn approver_entry(
+        name: &str,
+        seed: u8,
+        notify_only: bool,
+        tools: &[&str],
+    ) -> crate::policy::schema::ApproverEntry {
+        crate::policy::schema::ApproverEntry {
+            name: name.to_owned(),
+            pubkey: pentimento_core::encode_signing_public_key_armored(&key(seed).public_key()),
+            notify_only,
+            tools: tools.iter().map(|t| (*t).to_owned()).collect(),
+        }
+    }
+
+    fn fp(seed: u8) -> String {
+        format_fingerprint(&key(seed).public_key().fingerprint())
+    }
+
+    #[test]
+    fn approver_items_present() {
+        let mut p = global(vec![
+            ("gh", tool(Some(PresetName::Gh), HomeMode::Isolated)),
+            ("glab", tool(Some(PresetName::Gh), HomeMode::Isolated)),
+        ]);
+        p.approvers = vec![
+            approver_entry("macbook", 1, false, &[]),
+            approver_entry("telegram", 2, true, &["gh", "glab"]),
+        ];
+        let summary = semantic_summary_global(&p);
+        for line in [
+            format!("approvers.macbook.fingerprint = {}", fp(1)),
+            "approvers.macbook.notify_only = false".to_owned(),
+            "approvers.macbook.tools = []".to_owned(),
+            format!("approvers.telegram.fingerprint = {}", fp(2)),
+            "approvers.telegram.notify_only = true".to_owned(),
+            "approvers.telegram.tools = [\"gh\", \"glab\"]".to_owned(),
+        ] {
+            assert!(summary.contains(&line), "missing {line}: {summary:#?}");
+        }
+        assert_eq!(
+            summary
+                .iter()
+                .filter(|l| l.starts_with("approvers."))
+                .count(),
+            6
+        );
+    }
+
+    #[test]
+    fn approver_items_diff_add_change_remove() {
+        let gh = || ("gh", tool(Some(PresetName::Gh), HomeMode::Isolated));
+        let mut old = global(vec![gh()]);
+        old.approvers = vec![
+            approver_entry("keep", 1, true, &[]),
+            approver_entry("gone", 2, false, &["gh"]),
+        ];
+        let mut new = global(vec![gh()]);
+        new.approvers = vec![
+            approver_entry("keep", 3, false, &["gh"]),
+            approver_entry("added", 4, true, &[]),
+        ];
+        let diff = semantic_diff_global(Some(&old), &new);
+        let preview = crate::commands::policy::format_preview(
+            &semantic_summary_global(&new),
+            &diff.lines,
+            &diff.warnings,
+        );
+        for line in [
+            format!("  + approvers.added.fingerprint = {}\n", fp(4)),
+            "  + approvers.added.notify_only = true\n".to_owned(),
+            "  + approvers.added.tools = []\n".to_owned(),
+            format!(
+                "  ~ approvers.keep.fingerprint = {} (was {})\n",
+                fp(3),
+                fp(1)
+            ),
+            "  ~ approvers.keep.notify_only = false (was true)\n".to_owned(),
+            "  ~ approvers.keep.tools = [\"gh\"] (was [])\n".to_owned(),
+            format!("  - approvers.gone.fingerprint = {}\n", fp(2)),
+            "  - approvers.gone.notify_only = false\n".to_owned(),
+            "  - approvers.gone.tools = [\"gh\"]\n".to_owned(),
+        ] {
+            assert!(preview.contains(&line), "missing {line:?} in:\n{preview}");
+        }
+        assert_eq!(
+            semantic_diff_global(Some(&new), &new).lines,
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn approver_warning_only_for_unscoped_approvers() {
+        let mut p = global(vec![("gh", tool(Some(PresetName::Gh), HomeMode::Isolated))]);
+        p.approvers = vec![
+            approver_entry("open", 1, false, &[]),
+            approver_entry("scoped", 2, false, &["gh"]),
+            approver_entry("watcher", 3, true, &[]),
+            approver_entry("watcher-scoped", 4, true, &["gh"]),
+        ];
+        let warnings = semantic_diff_global(None, &p).warnings;
+        let approver_warnings: Vec<&String> = warnings
+            .iter()
+            .filter(|w| w.starts_with("approver "))
+            .collect();
+        assert_eq!(
+            approver_warnings,
+            vec![&"approver open can approve every tool".to_owned()]
+        );
     }
 }
