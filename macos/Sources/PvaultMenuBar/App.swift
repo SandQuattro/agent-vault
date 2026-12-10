@@ -38,11 +38,20 @@ final class AppModel: ObservableObject {
     private var keyLoadTask: Task<Void, Never>?
     private var copiedClearTask: Task<Void, Never>?
 
+    convenience init() {
+        self.init(
+            settings: AppSettings(),
+            keychain: KeychainStore(),
+            engine: EngineController(),
+            notifications: NotificationManager()
+        )
+    }
+
     init(
-        settings: AppSettings = AppSettings(),
-        keychain: KeychainStore = KeychainStore(),
-        engine: EngineController = EngineController(),
-        notifications: NotificationManager = NotificationManager()
+        settings: AppSettings,
+        keychain: KeychainStore,
+        engine: EngineController,
+        notifications: NotificationManager
     ) {
         self.settings = settings
         self.keychain = keychain
