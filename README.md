@@ -1,9 +1,13 @@
-# Highly Secure Post-Quantum Steganography-based Agent Vault (`pvault`)
+# Post-Quantum Secret Broker for AI Agents
 
 <img width="800" height="373" alt="635378240390220512_9b2638fb3e" src="https://github.com/user-attachments/assets/256ed0e1-c4cc-4b93-b342-756554a873ae" />
 
 
-A local, pure-Rust, post-quantum encrypted secret broker that lets AI coding agents (Claude Code, Codex, etc.) run real CLIs (`gh`, `wrangler`, `aws`, `psql`, `stripe`, `glab`, or pinned custom tools) **without ever exposing secret values** to the agent, its environment, or its transcripts.
+A local, pure-Rust secret broker that enables AI coding agents such as Claude Code and Codex to execute authenticated CLI commands without directly accessing sensitive credentials.
+
+Built with post-quantum cryptography and steganography, pvault is designed to keep secrets out of the agent’s context, environment, and conversation history.
+
+Supports gh, wrangler, aws, psql, stripe, glab, and explicitly pinned custom executables.
 
 > **Interactive diagram:** open [docs/pvault-how-it-works.html](docs/pvault-how-it-works.html) in any browser (zero build, no server needed).
 
