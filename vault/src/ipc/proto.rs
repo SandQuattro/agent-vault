@@ -310,6 +310,20 @@ pub enum ClientMsg {
         view_digest: String,
         signature: String,
     },
+    /// Admin socket: starts a scoped policy-edit authentication.
+    PolicyEditAuthInit,
+    /// Admin socket: hex `nonce_c` and the `PNAVPEDT-C` client MAC (64 hex each).
+    PolicyEditAuthResponse {
+        nonce_c: String,
+        client_mac: String,
+    },
+    /// Admin socket: one MAC'd policy-edit operation. `body_b64` is standard
+    /// Base64 of the UTF-8 JSON op body; `mac` is 64 hex.
+    PolicyEdit {
+        seq: u64,
+        body_b64: String,
+        mac: String,
+    },
 }
 
 /// Daemon → client control messages.
@@ -449,6 +463,22 @@ pub enum DaemonMsg {
         /// Tools this approver is scoped to; empty means all.
         tools: Vec<String>,
     },
+    /// Admin socket: policy-edit challenge (`nonce_s` 64 hex, `salt` 32 hex).
+    PolicyEditChallenge {
+        nonce_s: String,
+        salt: String,
+        kdf_id: u8,
+    },
+    /// Admin socket: policy-edit authentication succeeded (`PNAVPEDT-S` MAC).
+    PolicyEditAuthOk {
+        server_mac: String,
+    },
+    /// Admin socket: the MAC'd reply to the `policy_edit` request with `seq`.
+    PolicyEditReply {
+        seq: u64,
+        body_b64: String,
+        mac: String,
+    },
 }
 
 #[cfg(test)]
@@ -587,7 +617,7 @@ mod tests {
             }
         }
         assert_eq!(mapped, 22);
-        assert_eq!(ErrorCode::ALL.len() - mapped, 34);
+        assert_eq!(ErrorCode::ALL.len() - mapped, 36);
     }
 
     #[test]
@@ -665,6 +695,84 @@ mod tests {
         round_trip::<DaemonMsg>(
             r#"{"type":"approver_auth_ok","name":"phone","fingerprint":"F","notify_only":true,"tools":["gh","wrangler"]}"#,
         );
+    }
+
+    #[test]
+    fn policy_edit_messages_round_trip() {
+        let nonce_c = "a0".repeat(32);
+        let nonce_s = "5b".repeat(32);
+        let mac = "7e".repeat(32);
+        let salt = "c3".repeat(16);
+        let init = r#"{"type":"policy_edit_auth_init"}"#;
+        let resp = format!(
+            r#"{{"type":"policy_edit_auth_response","nonce_c":"{nonce_c}","client_mac":"{mac}"}}"#
+        );
+        let edit = format!(
+            r#"{{"type":"policy_edit","seq":1,"body_b64":"eyJvcCI6InBpbmcifQ==","mac":"{mac}"}}"#
+        );
+        round_trip::<ClientMsg>(init);
+        round_trip::<ClientMsg>(&resp);
+        round_trip::<ClientMsg>(&edit);
+        assert_eq!(
+            serde_json::from_str::<ClientMsg>(init).unwrap(),
+            ClientMsg::PolicyEditAuthInit
+        );
+        assert_eq!(
+            serde_json::from_str::<ClientMsg>(&resp).unwrap(),
+            ClientMsg::PolicyEditAuthResponse {
+                nonce_c: nonce_c.clone(),
+                client_mac: mac.clone(),
+            }
+        );
+        assert_eq!(
+            serde_json::from_str::<ClientMsg>(&edit).unwrap(),
+            ClientMsg::PolicyEdit {
+                seq: 1,
+                body_b64: "eyJvcCI6InBpbmcifQ==".into(),
+                mac: mac.clone(),
+            }
+        );
+
+        let challenge = format!(
+            r#"{{"type":"policy_edit_challenge","nonce_s":"{nonce_s}","salt":"{salt}","kdf_id":254}}"#
+        );
+        let auth_ok = format!(r#"{{"type":"policy_edit_auth_ok","server_mac":"{mac}"}}"#);
+        let reply = format!(
+            r#"{{"type":"policy_edit_reply","seq":1,"body_b64":"eyJvcCI6InBvbmcifQ==","mac":"{mac}"}}"#
+        );
+        round_trip::<DaemonMsg>(&challenge);
+        round_trip::<DaemonMsg>(&auth_ok);
+        round_trip::<DaemonMsg>(&reply);
+        assert_eq!(
+            serde_json::from_str::<DaemonMsg>(&challenge).unwrap(),
+            DaemonMsg::PolicyEditChallenge {
+                nonce_s: nonce_s.clone(),
+                salt: salt.clone(),
+                kdf_id: 254,
+            }
+        );
+        assert_eq!(
+            serde_json::from_str::<DaemonMsg>(&auth_ok).unwrap(),
+            DaemonMsg::PolicyEditAuthOk {
+                server_mac: mac.clone()
+            }
+        );
+        assert_eq!(
+            serde_json::from_str::<DaemonMsg>(&reply).unwrap(),
+            DaemonMsg::PolicyEditReply {
+                seq: 1,
+                body_b64: "eyJvcCI6InBvbmcifQ==".into(),
+                mac: mac.clone(),
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&ClientMsg::PolicyEditAuthInit).unwrap(),
+            init
+        );
+        assert_eq!(ErrorCode::PolicyConflict.as_str(), "policy_conflict");
+        assert_eq!(ErrorCode::KdfPinMismatch.as_str(), "kdf_pin_mismatch");
+        assert!(ErrorCode::PolicyConflict.deny_code().is_none());
+        assert!(ErrorCode::KdfPinMismatch.deny_code().is_none());
     }
 
     #[test]

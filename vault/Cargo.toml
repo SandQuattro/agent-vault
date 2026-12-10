@@ -90,3 +90,8 @@ required-features = ["insecure-test-kdf"]
 name = "approver"
 path = "tests/approver.rs"
 required-features = ["insecure-test-kdf"]
+
+[[test]]
+name = "policy_edit"
+path = "tests/policy_edit.rs"
+required-features = ["insecure-test-kdf"]

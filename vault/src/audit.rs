@@ -59,7 +59,7 @@ macro_rules! audit_events {
 
         impl AuditEvent {
             /// Every event, in declaration order.
-            pub const ALL: [AuditEvent; 25] = [$(AuditEvent::$variant,)+];
+            pub const ALL: [AuditEvent; 26] = [$(AuditEvent::$variant,)+];
 
             /// The stable wire string (identical to the serde form).
             pub fn as_str(&self) -> &'static str {
@@ -97,6 +97,7 @@ audit_events! {
     Checkpoint => "checkpoint",
     ApproverAuth => "approver_auth",
     ApproverResolve => "approver_resolve",
+    PolicyEditAuth => "policy_edit_auth",
 }
 
 impl AuditEvent {
@@ -1215,7 +1216,7 @@ mod tests {
 
     #[test]
     fn approver_events_have_wire_names() {
-        assert_eq!(AuditEvent::ALL.len(), 25);
+        assert_eq!(AuditEvent::ALL.len(), 26);
         assert_eq!(AuditEvent::ApproverAuth.as_str(), "approver_auth");
         assert_eq!(AuditEvent::ApproverResolve.as_str(), "approver_resolve");
         for e in AuditEvent::ALL {
@@ -1224,6 +1225,16 @@ mod tests {
                 format!("\"{}\"", e.as_str())
             );
         }
+    }
+
+    #[test]
+    fn policy_edit_auth_event_wire_name_and_mac_policy() {
+        assert_eq!(AuditEvent::PolicyEditAuth.as_str(), "policy_edit_auth");
+        assert_eq!(
+            serde_json::to_string(&AuditEvent::PolicyEditAuth).unwrap(),
+            "\"policy_edit_auth\""
+        );
+        assert!(!AuditEvent::PolicyEditAuth.null_mac_allowed());
     }
 
     #[test]

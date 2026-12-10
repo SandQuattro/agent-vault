@@ -54,8 +54,9 @@ pub mod policy {
     pub mod toml_lines;
 }
 pub mod policy_edit {
-    //! Mac policy editor: shared JSON model.
+    //! Mac policy editor: shared JSON model and session wire contracts.
     pub mod model;
+    pub mod wire;
 }
 pub mod scrub;
 pub mod shim;
@@ -311,6 +312,8 @@ error_codes! {
     InboxEntryInvalid => "inbox_entry_invalid",
     InboxDigestMismatch => "inbox_digest_mismatch",
     ApprovalNotFound => "approval_not_found",
+    PolicyConflict => "policy_conflict",
+    KdfPinMismatch => "kdf_pin_mismatch",
 }
 
 impl ErrorCode {
@@ -483,7 +486,7 @@ mod tests {
 
     #[test]
     fn error_code_wire_strings_round_trip() {
-        assert_eq!(ErrorCode::ALL.len(), 56);
+        assert_eq!(ErrorCode::ALL.len(), 58);
         let mut seen = HashSet::new();
         for code in ErrorCode::ALL {
             let json = serde_json::to_string(code).unwrap();
