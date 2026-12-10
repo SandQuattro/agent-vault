@@ -44,10 +44,29 @@ struct SettingsView: View {
                 Text("Security & Startup")
                     .font(.headline)
 
-                Toggle("Require Touch ID to Approve", isOn: $settings.requireTouchID)
-                Text("Deny never requires Touch ID. Never falls back to account password.")
+                Toggle("Require Touch ID (approve, read and sign rules)", isOn: $settings.requireTouchID)
+                Text("Approve, and reading, previewing and signing tool rules, need Touch ID. Deny never requires Touch ID. Never falls back to account password. Turning it off wipes a cached rules password.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 8) {
+                    Button("Forget host KDF pins") {
+                        settings.forgetKdfPins()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(settings.policyKdfPins.isEmpty)
+
+                    let pinCount = settings.policyKdfPins.count
+                    Text(verbatim: pinCount == 1 ? "1 host pinned" : "\(pinCount) hosts pinned")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Text("The Rules window pins each host's vault KDF parameters on first use and asks before trusting new ones (expected after pvault passwd).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 Toggle("Launch at Login", isOn: $settings.launchAtLogin)
                 if let err = settings.launchAtLoginError {

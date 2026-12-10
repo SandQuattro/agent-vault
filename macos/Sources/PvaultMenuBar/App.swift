@@ -24,6 +24,19 @@ final class AppModel: ObservableObject {
     let keychain: KeychainStore
     let engine: EngineController
     let notifications: NotificationManager
+    /// RAM-only vault password for the Rules window.
+    let passwordCache: PasswordCache
+
+    /// Rules window state; created on first use.
+    lazy var policyEditor: PolicyEditorModel = PolicyEditorModel(
+        settings: settings,
+        cache: passwordCache,
+        runnerFactory: { PolicyClientRunner() },
+        checker: PolicyCheckRunner(),
+        touchID: SystemTouchID(),
+        pendingCount: { [weak self] in self?.engine.pending.count ?? 0 },
+        now: Date.init
+    )
 
     @Published var keyState: KeyState = .loading
     @Published var activeTab: PopoverTab = .approvals
@@ -38,13 +51,15 @@ final class AppModel: ObservableObject {
     private var cancellables: Set<AnyCancellable> = []
     private var keyLoadTask: Task<Void, Never>?
     private var copiedClearTask: Task<Void, Never>?
+    private var policyEditorWindowController: PolicyEditorWindowController?
 
     convenience init() {
         self.init(
             settings: AppSettings(),
             keychain: KeychainStore(),
             engine: EngineController(),
-            notifications: NotificationManager()
+            notifications: NotificationManager(),
+            passwordCache: PasswordCache()
         )
     }
 
@@ -52,15 +67,42 @@ final class AppModel: ObservableObject {
         settings: AppSettings,
         keychain: KeychainStore,
         engine: EngineController,
-        notifications: NotificationManager
+        notifications: NotificationManager,
+        passwordCache: PasswordCache
     ) {
         self.settings = settings
         self.keychain = keychain
         self.engine = engine
         self.notifications = notifications
+        self.passwordCache = passwordCache
 
+        passwordCache.bind(settings: settings)
         wireCallbacks()
         wireObservers()
+    }
+
+    // MARK: - Rules window
+
+    /// The Rules window needs a usable SSH target and remote binary, not an approver key.
+    var canOpenPolicyEditor: Bool {
+        Validation.isValidSSHTarget(settings.sshTarget) && Validation.isValidRemoteBin(settings.remoteBin)
+    }
+
+    func openPolicyEditor() {
+        guard canOpenPolicyEditor else { return }
+        let controller: PolicyEditorWindowController
+        if let existing = policyEditorWindowController {
+            controller = existing
+        } else {
+            controller = PolicyEditorWindowController(model: policyEditor, cache: passwordCache)
+            policyEditorWindowController = controller
+        }
+        controller.show()
+        // Opening a locked window asks for the password right away (or refuses when
+        // Touch ID is required but unavailable).
+        if policyEditor.state == .locked, !policyEditor.needsPassword, policyEditor.kdfMismatch == nil {
+            policyEditor.requestLoad()
+        }
     }
 
     private func wireCallbacks() {
@@ -436,6 +478,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        installMainMenu()
 
         let model = AppModel()
         self.model = model
@@ -483,6 +526,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // Wipe the rules password, stop its helper and drop drafts without asking.
+        model?.policyEditor.shutdown()
         model?.engine.stop()
         if let screenUnlockObserver {
             DistributedNotificationCenter.default().removeObserver(screenUnlockObserver)
@@ -490,6 +535,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
         }
+    }
+
+    /// A minimal main menu: the accessory app has no visible menu bar, but its key
+    /// equivalents give the Rules window ⌘Q, ⌘W and the standard Edit shortcuts
+    /// (paste into the password field and every text field). Edit items target the
+    /// first responder (`nil` target).
+    private func installMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu(title: "PvaultMenuBar")
+        _ = appMenu.addItem(
+            withTitle: "Quit PvaultMenuBar",
+            action: #selector(NSApplication.terminate(_:)),
+            keyEquivalent: "q"
+        )
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        let fileMenuItem = NSMenuItem()
+        let fileMenu = NSMenu(title: "File")
+        _ = fileMenu.addItem(
+            withTitle: "Close",
+            action: #selector(NSWindow.performClose(_:)),
+            keyEquivalent: "w"
+        )
+        fileMenuItem.submenu = fileMenu
+        mainMenu.addItem(fileMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        _ = editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(NSMenuItem.separator())
+        _ = editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        _ = editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        _ = editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        _ = editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        NSApp.mainMenu = mainMenu
     }
 
     @objc private func togglePopover(_ sender: Any?) {

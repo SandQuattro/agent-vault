@@ -1,5 +1,7 @@
+import AppKit
 import Combine
 import Foundation
+import SwiftUI
 
 /// Rules window session state (spec "Session state machine"):
 ///
@@ -798,5 +800,72 @@ final class PolicyEditorModel: ObservableObject {
             task.cancel()
         }
         effectiveTasks = [:]
+    }
+}
+
+// MARK: - Window
+
+/// Owns the Rules window (`NSApp` is an accessory app without a SwiftUI `App`).
+@MainActor
+final class PolicyEditorWindowController: NSWindowController, NSWindowDelegate {
+    private let model: PolicyEditorModel
+    private let cache: PasswordCache
+
+    init(model: PolicyEditorModel, cache: PasswordCache) {
+        self.model = model
+        self.cache = cache
+
+        let hosting = NSHostingController(rootView: PolicyEditorView(model: model))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1100, height: 760),
+            styleMask: [.titled, .closable, .resizable, .miniaturizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "pvault Rules"
+        window.contentViewController = hosting
+        window.setContentSize(NSSize(width: 1100, height: 760))
+        window.minSize = NSSize(width: 900, height: 600)
+        window.isReleasedWhenClosed = false
+        window.center()
+
+        super.init(window: window)
+        window.delegate = self
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    func show() {
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    // MARK: NSWindowDelegate
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard model.hasDrafts else { return true }
+        let count = model.drafts.count
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Discard unsaved changes?"
+        alert.informativeText = count == 1
+            ? "The draft rules of 1 tool will be lost and the cached password wiped."
+            : "The draft rules of \(count) tools will be lost and the cached password wiped."
+        alert.addButton(withTitle: "Discard")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return false }
+        model.discardDrafts()
+        return true
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        cache.wipe(.windowClosed)
+        // Also covers an already-cold cache (no `onWipe` then): stop any helper or pending
+        // Touch ID prompt and lock.
+        model.needsPassword = false
+        model.handleWipe(.windowClosed)
     }
 }
