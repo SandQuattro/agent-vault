@@ -240,10 +240,16 @@ How it behaves:
 #### 1. Build on macOS
 
 ```bash
-# Optional (recommended once): create a self-signed 'pvault-mac-dev' code-signing
-# identity in login.keychain-db so Keychain ACL and notification permissions
-# survive rebuilds without repeated prompts. On the first codesign run, click
-# "Always Allow" if macOS prompts for access to the signing key.
+# Optional: create-dev-cert.sh makes a self-signed 'pvault-mac-dev'
+# code-signing identity in login.keychain-db. Run it one time. With this
+# identity, the designated requirement of the app and the notification
+# permission stay the same across rebuilds.
+# The identity does not stop the Keychain prompt. For code that does not have
+# a signature from an Apple-issued certificate, macOS attaches Keychain access
+# to the cdhash of the build. After each rebuild, click "Retry" in the app,
+# then click "Always Allow". The key stays the same.
+# If macOS shows an access prompt for the signing key during the first
+# codesign run, click "Always Allow".
 bash macos/scripts/create-dev-cert.sh
 
 # Build target/release/pentimento-agent-vault + macos/build/PvaultMenuBar.app

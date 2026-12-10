@@ -1332,7 +1332,7 @@ Matches spec `## File-level changes` one to one.
 
 **Interfaces / Contracts:**
 - `## Remote approvals` gains a `### macOS menu bar app` section covering:
-  - Build with `macos/scripts/build-app.sh`; optionally run `macos/scripts/create-dev-cert.sh` once so rebuilds keep Keychain access.
+  - Build with `macos/scripts/build-app.sh`; optionally run `macos/scripts/create-dev-cert.sh` one time for a stable signing identity (after each rebuild, the Keychain shows one access prompt).
   - Set `sshTarget`/`remoteBin`/`approverName`, then register the shown `.ppk` with `pvault approver add macbook --pubkey - <<'EOF' … EOF`.
   - Banner behaviour: Deny or Inspect & Approve, with no blind Approve.
   - The optional Touch ID setting.
@@ -1354,7 +1354,7 @@ Matches spec `## File-level changes` one to one.
   2. Tap Deny from a banner.
   3. Click the banner or Review → inspect and Approve from the popover; Approve with Touch ID on.
   4. Sleep and lock the Mac for 5 minutes, unlock it → reconnects within 30 s.
-  5. Rebuild with `pvault-mac-dev` → no Keychain prompt.
+  5. Rebuild with `pvault-mac-dev` → one Keychain access prompt (Retry, then "Always Allow"), then a reconnect with the same key fingerprint.
   6. Rebuild ad-hoc → a Keychain error or prompt never regenerates the key.
 - [ ] `git status --porcelain macos/build macos/.build` → nothing staged (build outputs are not committed).
 

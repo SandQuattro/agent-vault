@@ -21,7 +21,7 @@
 **P3 — macOS menu bar app (`macos/` → `PvaultMenuBar.app`)**
 - **What:** a menu bar app shows pending approvals and notification banners (Deny or open popover to inspect and Approve). It reaches the server through `ssh <host> pvault approver-stdio`.
 - **Why:** the approver key lives only in the Mac Login Keychain, raising the bar against a prompt-injected agent on the Linux host (Mode H is still not a hard boundary; see `pvault doctor`).
-- **You decide/do:** set the SSH target, register the app's public key on the server once, optionally enable "Require Touch ID on Approve", and optionally run `macos/scripts/create-dev-cert.sh` once so rebuilds keep Keychain access.
+- **You decide/do:** set the SSH target, register the app's public key on the server once, optionally enable "Require Touch ID on Approve", and optionally run `macos/scripts/create-dev-cert.sh` one time for a stable signing identity (after each rebuild, the Keychain shows one access prompt).
 - **Does NOT:** need an Apple Developer account, write the key to disk, approve from a summary banner without showing full details, unlock the vault, or replace `pvault watch`.
 
 ## Problem(s)
@@ -921,7 +921,9 @@ macos/
 4. `security add-trusted-cert -r trustRoot -p codeSign -k ~/Library/Keychains/login.keychain-db cert.pem` (macOS asks for the user password).
 5. Deletes the temp directory. Refuses to run if the identity already exists.
 
-A stable identity keeps the code signature's designated requirement stable across rebuilds. The Keychain ACL and notification permission then survive. Ad-hoc builds work but may prompt for Keychain access after each rebuild.
+A stable identity keeps the designated requirement of the code signature the same across rebuilds. The app then keeps its notification permission.
+
+The identity does not stop the Keychain prompt. For code that does not have a signature from an Apple-issued certificate, `securityd` sets the partition ID of the client to `cdhash:<hash>` ([`clientid.cpp`](https://github.com/apple-oss-distributions/Security/blob/3dab46a11f45f2ffdbd70e2127cc5a8ce4a1f222/securityd/src/clientid.cpp#L187-L287)). The cdhash changes with each build. Thus, after each ad-hoc or `pvault-mac-dev` rebuild, the Keychain shows one access prompt. "Always Allow" adds the new cdhash to the partition list of the item. The key stays the same.
 
 `Info.plist`: `CFBundleIdentifier = com.pentimento.pvault-mac`, `CFBundleName = PvaultMenuBar`, `CFBundleExecutable = PvaultMenuBar`, `CFBundlePackageType = APPL`, `CFBundleShortVersionString = 0.1.0`, `CFBundleVersion = 1`, `LSUIElement = true`, `LSMinimumSystemVersion = 13.0`. No App Sandbox: the app spawns `ssh` and reads `~/.ssh`.
 
@@ -956,7 +958,7 @@ Settings ▸ "Reset Key…" ─► confirm dialog ("the server registration stop
             ─► SecItemDelete ─► same path as errSecItemNotFound
 ```
 
-- Item: `kSecClassGenericPassword`, `kSecAttrService = "com.pentimento.pvault-mac"`, `kSecAttrAccount = "approver-seed"`, `kSecValueData` = 32 raw bytes, `kSecAttrSynchronizable = false`, in the file-based login keychain (`kSecUseDataProtectionKeychain` is intentionally unset because it requires a team-signed Keychain Access Groups entitlement; per Apple TN3137, Data Protection Keychain attributes like `kSecAttrAccessible` and `kSecUseAuthenticationContext` are omitted so we do not mix keychain paradigms). Protection comes from the login keychain's lock state and its code-signing ACL (bound to the app's designated requirement when created, preserved across rebuilds by `pvault-mac-dev`).
+- Item: `kSecClassGenericPassword`, `kSecAttrService = "com.pentimento.pvault-mac"`, `kSecAttrAccount = "approver-seed"`, `kSecValueData` = 32 raw bytes, `kSecAttrSynchronizable = false`, in the file-based login keychain (`kSecUseDataProtectionKeychain` is intentionally unset because it requires a team-signed Keychain Access Groups entitlement; per Apple TN3137, Data Protection Keychain attributes like `kSecAttrAccessible` and `kSecUseAuthenticationContext` are omitted so we do not mix keychain paradigms). Protection comes from the login keychain's lock state and its code-signing ACL. The ACL contains the designated requirement of the app. The partition list of the item contains the cdhash of each build for which the user clicked "Always Allow". Thus, each rebuild causes one access prompt.
 - On background engine restarts, `KeychainStore` serializes all Keychain reads on a single actor/serial queue, saving/restoring the process-global flag via `SecKeychainGetUserInteractionAllowed` / `SecKeychainSetUserInteractionAllowed(false)` around `SecItemCopyMatching`: if the login keychain is locked (`errSecInteractionNotAllowed` `-25308` or `errSecInteractionRequired` `-25315`), the app pauses cleanly and automatically retries when `DistributedNotificationCenter.default()` delivers `NSNotification.Name("com.apple.screenIsUnlocked")` (in addition to `NSWorkspace.didWakeNotification` on `NSWorkspace.shared.notificationCenter`). Clicking the manual UI **"Retry"** button runs with user interaction allowed (`true`).
 - Onboarding validates `approverName` against `^[a-z0-9][a-z0-9_-]{0,63}$` before interpolating it into the displayed command, and shows the armored `.ppk`, fingerprint, a Copy button, and:
 
@@ -1157,7 +1159,7 @@ Modes are defined in `README.md` ("Threat Model Honesty: Mode H vs Mode C") and 
 ### Manual tests
 - P1: two terminals on Linux. Unlock, run `pvault approver-client --name test --key test.seed`, trigger an approval-gated shim, approve with `{"cmd":"approve","id":…}`, then check `pvault audit tail`.
 - P2: real bot. Approve and deny from the phone. Resolve from `pvault watch` and watch the Telegram card update. Lock the vault and watch the cards turn `🚫 Cancelled`. Restart the service and confirm old buttons do nothing.
-- P3: on a Mac, first launch → onboarding → register the key → tap Deny from a banner, click banner / Review to inspect & Approve from the popover, and Approve with Touch ID on. Sleep and lock the Mac for 5 minutes, unlock it, confirm reconnect within 30 s. Rebuild with `pvault-mac-dev`; confirm no Keychain prompt. Rebuild ad-hoc; confirm a Keychain error or prompt never regenerates the key.
+- P3: on a Mac, first launch → onboarding → register the key → tap Deny from a banner, click banner / Review to inspect & Approve from the popover, and Approve with Touch ID on. Sleep and lock the Mac for 5 minutes, unlock it, confirm reconnect within 30 s. Rebuild with `pvault-mac-dev`, then confirm one Keychain access prompt (Retry, then "Always Allow") and a reconnect with the same key fingerprint. Rebuild ad-hoc; confirm a Keychain error or prompt never regenerates the key.
 
 ## Failure modes & decisions
 
