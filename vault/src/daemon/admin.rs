@@ -17,7 +17,7 @@ use pentimento_core::crypto::pqc::{MlKem1024DecapsulationKey, ML_KEM_1024_DK_LEN
 use pentimento_core::{format_fingerprint, SigningAlgorithm, SigningSecretKey};
 use zeroize::Zeroizing;
 
-use super::approval::ApprovalEvent;
+use super::approval::{ApprovalEvent, ResolvedBy};
 use super::{
     accepted_policy, audit_event, audit_in_state, audit_protocol_violation, audit_unlocked, key32,
     lock_ignore_poison, lock_now, lock_state, peer_info, persist_body, rebuild_scrubber,
@@ -224,6 +224,17 @@ pub fn handle_admin_conn(shared: Arc<DaemonShared>, stream: UnixStream) {
     }
 }
 
+/// `approver_auth_init` / `approver_auth_response` / `approver_resolve`:
+/// valid only on `approver.sock`, a protocol violation anywhere else.
+fn is_approver_msg(msg: &ClientMsg) -> bool {
+    matches!(
+        msg,
+        ClientMsg::ApproverAuthInit { .. }
+            | ClientMsg::ApproverAuthResponse { .. }
+            | ClientMsg::ApproverResolve { .. }
+    )
+}
+
 /// Whether the connection stays open after a request.
 enum Flow {
     Continue,
@@ -311,9 +322,20 @@ fn stream_events(
             ApprovalEvent::Requested(approval) => {
                 (DaemonMsg::ApprovalRequested { approval }, false)
             }
-            ApprovalEvent::Resolved { id, outcome } => {
-                (DaemonMsg::ApprovalResolved { id, outcome }, false)
-            }
+            ApprovalEvent::Resolved {
+                id,
+                outcome,
+                tool,
+                resolved_by,
+            } => (
+                DaemonMsg::ApprovalResolved {
+                    id,
+                    outcome,
+                    tool: Some(tool),
+                    resolved_by: resolved_by.map(|b| b.wire()),
+                },
+                false,
+            ),
             ApprovalEvent::ExecStarted { exec_id, tool } => {
                 (DaemonMsg::ExecStarted { exec_id, tool }, false)
             }
@@ -321,11 +343,13 @@ fn stream_events(
                 exec_id,
                 code,
                 signal,
+                tool,
             } => (
                 DaemonMsg::ExecFinished {
                     exec_id,
                     code,
                     signal,
+                    tool: Some(tool),
                 },
                 false,
             ),
@@ -425,6 +449,14 @@ impl AdminConn<'_> {
 
     fn dispatch(&mut self, w: &mut UnixStream, msg: ClientMsg) -> PvResult<Flow> {
         match msg {
+            // Approver messages belong on `approver.sock` only.
+            msg if is_approver_msg(&msg) => {
+                drop(msg);
+                Err(err(
+                    ErrorCode::ProtocolViolation,
+                    "approver request on the admin socket",
+                ))
+            }
             ClientMsg::Status => {
                 write_control(w, &DaemonMsg::StatusReply(self.shared.status_info()))?;
                 Ok(Flow::Continue)
@@ -594,7 +626,9 @@ impl AdminConn<'_> {
     /// (`approval_not_found` if it is not pending).
     fn resolve_approval(&mut self, w: &mut UnixStream, id: &str, approve: bool) -> PvResult<Flow> {
         require_unlocked(self.shared)?;
-        self.shared.approvals.resolve(id, approve)?;
+        self.shared
+            .approvals
+            .resolve(id, approve, ResolvedBy::Admin)?;
         write_control(w, &DaemonMsg::Ok)?;
         Ok(Flow::Continue)
     }
@@ -646,6 +680,7 @@ impl AdminConn<'_> {
             let (id, approve) = match parse_control::<ClientMsg>(&frame) {
                 Ok(ClientMsg::Approve { id }) => (id, true),
                 Ok(ClientMsg::Deny { id }) => (id, false),
+                Ok(msg) if is_approver_msg(&msg) => return violation(),
                 Ok(_) => return,
                 Err(e) => {
                     if e.code == ErrorCode::ProtocolViolation {
@@ -654,10 +689,11 @@ impl AdminConn<'_> {
                     return;
                 }
             };
-            let result = self
-                .shared
-                .require_audit()
-                .and_then(|()| self.shared.approvals.resolve(&id, approve));
+            let result = self.shared.require_audit().and_then(|()| {
+                self.shared
+                    .approvals
+                    .resolve(&id, approve, ResolvedBy::Admin)
+            });
             let reply = match result {
                 Ok(()) => DaemonMsg::Ok,
                 Err(e) => DaemonMsg::Error {

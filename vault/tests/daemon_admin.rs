@@ -1903,14 +1903,22 @@ fn active_watch_survives_backoff() {
     while !(ok && resolved && finished) {
         match sub.recv().unwrap() {
             DaemonMsg::Ok => ok = true,
-            DaemonMsg::ApprovalResolved { id, outcome } => {
+            DaemonMsg::ApprovalResolved {
+                id,
+                outcome,
+                tool,
+                resolved_by,
+            } => {
                 assert_eq!(id, approval.id);
                 assert_eq!(outcome, ApprovalOutcome::Approved);
+                assert_eq!(tool.as_deref(), Some("fake"));
+                assert_eq!(resolved_by.as_deref(), Some("admin"));
                 resolved = true;
             }
             DaemonMsg::ExecStarted { tool, .. } => assert_eq!(tool, "fake"),
-            DaemonMsg::ExecFinished { code, .. } => {
+            DaemonMsg::ExecFinished { code, tool, .. } => {
                 assert_eq!(code, Some(4));
+                assert_eq!(tool.as_deref(), Some("fake"));
                 finished = true;
             }
             other => panic!("unexpected {other:?}"),
@@ -1925,4 +1933,48 @@ fn active_watch_survives_backoff() {
         auth_init(&mut late).map_err(|m| *m),
         Err(DaemonMsg::RateLimited { .. })
     ));
+}
+
+#[test]
+fn approver_messages_on_admin_socket_are_protocol_violations() {
+    let root = TestRoot::new();
+    init_fast(&root);
+    let _d = start_daemon(&root);
+    let mut unlocked = unlock(&root, PASSWORD, 600);
+    let msgs = [
+        ClientMsg::ApproverAuthInit {
+            name: "macbook".into(),
+        },
+        ClientMsg::ApproverAuthResponse {
+            nonce_c: "00".repeat(32),
+            signature: "AA==".into(),
+        },
+        ClientMsg::ApproverResolve {
+            id: "K7Q2M9XD".into(),
+            approve: true,
+            view_digest: "00".repeat(32),
+            signature: "AA==".into(),
+        },
+    ];
+    // Unauthenticated and authenticated admin connections alike.
+    for msg in &msgs {
+        let mut c = admin(&root);
+        c.send(msg).unwrap();
+        expect_error(c.recv().unwrap(), ErrorCode::ProtocolViolation);
+        expect_closed(&mut c);
+    }
+    unlocked.send(&msgs[2]).unwrap();
+    expect_error(unlocked.recv().unwrap(), ErrorCode::ProtocolViolation);
+    expect_closed(&mut unlocked);
+
+    // `hello{role: approver}` is not an admin hello.
+    let mut c = Conn::connect(&root.paths().admin_sock()).unwrap();
+    assert!(c.hello(Role::Approver).is_err());
+
+    let lines = audit_log_lines(&root);
+    let pv = lines
+        .iter()
+        .filter(|l| l["event"] == "protocol_violation" && l["socket"] == "admin")
+        .count();
+    assert_eq!(pv, 5, "{lines:?}");
 }

@@ -119,21 +119,33 @@ fn read_pidfile(paths: &PvPaths) -> PvResult<(Option<i32>, PidfileMeta)> {
     Ok((holder, meta))
 }
 
-/// Client-side admin peer check (spec steps 1–5).
+/// Client-side admin peer check (spec steps 1–5): [`verify_daemon_peer`]
+/// with the exe check against `own_exe`.
+pub fn verify_admin_peer(
+    stream: &UnixStream,
+    paths: &PvPaths,
+    own_exe: &Path,
+) -> PvResult<PeerTrust> {
+    verify_daemon_peer(stream, paths, Some(own_exe))
+}
+
+/// Client-side check that `stream`'s peer is the running daemon.
 ///
 /// 1. The peer UID must equal ours and the peer PID must be known.
 /// 2. `run/pvaultd.pid` is opened `O_RDONLY | O_NOFOLLOW`, its `F_GETLK`
 ///    holder queried and its [`PidfileMeta`] parsed.
 /// 3. The lock must be held, by the peer PID, which must equal `meta.pid`.
 /// 4. The peer's immutable OS start time must equal the recorded one.
-/// 5. `(exe_dev, exe_ino)` of `canonical(own_exe)` equal to the recorded
-///    pair → [`PeerTrust::Trusted`], else [`PeerTrust::StaleBinary`].
+/// 5. Only with `expected_exe`: `(exe_dev, exe_ino)` of
+///    `canonical(expected_exe)` equal to the recorded pair →
+///    [`PeerTrust::Trusted`], else [`PeerTrust::StaleBinary`]. Without it,
+///    passing steps 1–4 is [`PeerTrust::Trusted`].
 ///
 /// Steps 1–4 fail with [`ErrorCode::AdminSocketUntrusted`].
-pub fn verify_admin_peer(
+pub fn verify_daemon_peer(
     stream: &UnixStream,
     paths: &PvPaths,
-    own_exe: &Path,
+    expected_exe: Option<&Path>,
 ) -> PvResult<PeerTrust> {
     let cred = sys::peer_cred(stream)
         .map_err(|e| untrusted(format!("cannot read peer credentials: {e}")))?;
@@ -172,6 +184,9 @@ pub fn verify_admin_peer(
         ));
     }
 
+    let Some(own_exe) = expected_exe else {
+        return Ok(PeerTrust::Trusted);
+    };
     let (dev, ino) = sys::exe_dev_ino(own_exe).map_err(|e| {
         PvError::new(
             ErrorCode::IoError,
@@ -783,6 +798,42 @@ mod tests {
         std::fs::remove_file(paths.pidfile()).unwrap();
         std::os::unix::fs::symlink("/etc/hostname", paths.pidfile()).unwrap();
         let err = verify_admin_peer(&stream, &paths, &exe).unwrap_err();
+        assert_eq!(err.code, ErrorCode::AdminSocketUntrusted, "{err}");
+    }
+
+    #[test]
+    fn verify_daemon_peer_rejects_foreign_listener() {
+        let (_tmp, paths) = temp_paths();
+        let _listener = UnixListener::bind(paths.approver_sock()).unwrap();
+        let stream = UnixStream::connect(paths.approver_sock()).unwrap();
+
+        // No pidfile at all.
+        let err = verify_daemon_peer(&stream, &paths, None).unwrap_err();
+        assert_eq!(err.code, ErrorCode::AdminSocketUntrusted, "{err}");
+        assert_eq!(daemon_lock_holder(&paths).unwrap(), None);
+
+        // A pidfile naming our own PID, but nobody holds its lock. Without
+        // `expected_exe` the zeroed exe pair is never reached either.
+        let meta = PidfileMeta {
+            pid: std::process::id(),
+            linux_starttime_ticks: None,
+            macos_start_tvsec: None,
+            macos_start_tvusec: None,
+            exe_dev: 0,
+            exe_ino: 0,
+        };
+        std::fs::write(paths.pidfile(), serde_json::to_vec(&meta).unwrap()).unwrap();
+        let err = verify_daemon_peer(&stream, &paths, None).unwrap_err();
+        assert_eq!(err.code, ErrorCode::AdminSocketUntrusted, "{err}");
+        let exe = std::env::current_exe().unwrap();
+        let err = verify_daemon_peer(&stream, &paths, Some(&exe)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::AdminSocketUntrusted, "{err}");
+        assert_eq!(daemon_lock_holder(&paths).unwrap(), None);
+
+        // A symlinked pidfile is refused (O_NOFOLLOW).
+        std::fs::remove_file(paths.pidfile()).unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", paths.pidfile()).unwrap();
+        let err = verify_daemon_peer(&stream, &paths, None).unwrap_err();
         assert_eq!(err.code, ErrorCode::AdminSocketUntrusted, "{err}");
     }
 

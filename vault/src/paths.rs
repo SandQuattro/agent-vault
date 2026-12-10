@@ -111,6 +111,10 @@ impl PvPaths {
     pub fn admin_sock(&self) -> PathBuf {
         self.run_dir().join("admin.sock")
     }
+    /// The remote-approver socket, next to `admin.sock`.
+    pub fn approver_sock(&self) -> PathBuf {
+        self.run_dir().join("approver.sock")
+    }
     pub fn pidfile(&self) -> PathBuf {
         self.run_dir().join("pvaultd.pid")
     }
@@ -225,6 +229,20 @@ pub fn check_socket_path_len(path: &Path) -> PvResult<()> {
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    #[test]
+    fn approver_sock_is_under_run() {
+        let p = PvPaths::resolve_from(Some(OsStr::new("/home/me")), Some(OsStr::new("/srv/pv")))
+            .unwrap();
+        assert_eq!(
+            p.approver_sock(),
+            PathBuf::from("/srv/pv/run/approver.sock")
+        );
+        assert_eq!(p.approver_sock().parent(), p.admin_sock().parent());
+        assert_eq!(p.approver_sock().parent(), Some(p.run_dir().as_path()));
+        assert_ne!(p.approver_sock(), p.admin_sock());
+        assert_ne!(p.approver_sock(), p.agent_sock());
+    }
 
     #[test]
     fn pvault_home_env_override() {

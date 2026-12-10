@@ -26,7 +26,7 @@ use zeroize::Zeroizing;
 
 use super::approval::{
     compute_config_digests, reverify_after_approval, ApprovalEvent, ApprovalRequest,
-    ApprovalTicket, CancelReason, ConfigDigest, Resolution,
+    ApprovalTicket, CancelReason, ConfigDigest, Decision, Resolution, ResolvedBy,
 };
 use super::exec::{self, ChildEnv, ChildHandle, ExecHome, SlotGuard};
 use super::{
@@ -281,12 +281,20 @@ impl ExecCtx<'_> {
     }
 
     /// The `approval` entry for `decision` (skipped while locked, C14).
-    fn audit_approval(&self, scrubber: &Scrubber, plan: &ExecPlan, decision: &str) {
+    /// The `approval` entry; `approver` is set for an approval or denial.
+    fn audit_approval(
+        &self,
+        scrubber: &Scrubber,
+        plan: &ExecPlan,
+        decision: &str,
+        approver: Option<&ResolvedBy>,
+    ) {
         let _ = audit_event(
             self.shared,
             AuditEvent::Approval,
             &AuditFields {
                 decision: Some(decision.to_owned()),
+                approver: approver.map(ResolvedBy::audit),
                 ..self.fields(scrubber, Some(plan))
             },
         );
@@ -747,14 +755,15 @@ fn run_approval(
         );
     }
 
-    let (resolution, client_gone) = wait_watching(ctx, &writer, &ticket);
-    let decision = match resolution {
-        Resolution::Approved => "approved",
-        Resolution::Denied => "denied",
-        Resolution::Timeout => "timeout",
-        Resolution::Cancelled(_) => "cancelled",
+    let (decision, client_gone) = wait_watching(ctx, &writer, &ticket);
+    let resolution = decision.resolution;
+    let (label, approver) = match resolution {
+        Resolution::Approved => ("approved", decision.by.as_ref()),
+        Resolution::Denied => ("denied", decision.by.as_ref()),
+        Resolution::Timeout => ("timeout", None),
+        Resolution::Cancelled(_) => ("cancelled", None),
     };
-    ctx.audit_approval(scrubber, plan, decision);
+    ctx.audit_approval(scrubber, plan, label, approver);
     if client_gone {
         // Disconnected, cancelled or violated the protocol: close silently.
         return;
@@ -821,13 +830,13 @@ fn run_approved(
 
 /// Waits for `ticket` while a watcher thread cancels it if the client
 /// disconnects, sends `cancel` or violates the protocol. Returns the
-/// resolution and whether the client is gone (then nothing may be sent or
+/// decision and whether the client is gone (then nothing may be sent or
 /// run). The watcher leaves the socket open and blocking for the run.
 fn wait_watching(
     ctx: &ExecCtx<'_>,
     stream: &UnixStream,
     ticket: &ApprovalTicket,
-) -> (Resolution, bool) {
+) -> (Decision, bool) {
     let shared = ctx.shared;
     let Ok(watch) = stream.try_clone() else {
         shared
@@ -848,10 +857,10 @@ fn wait_watching(
                 .cancel(&ticket.id, CancelReason::Disconnect);
             return (shared.approvals.wait(ticket), true);
         };
-        let resolution = shared.approvals.wait(ticket);
+        let decision = shared.approvals.wait(ticket);
         done.store(true, Ordering::SeqCst);
         let gone = watcher.join().unwrap_or(true);
-        (resolution, gone)
+        (decision, gone)
     })
 }
 
@@ -1094,6 +1103,7 @@ impl ChildRun<'_> {
                     exec_id: self.plan.exec_id.clone(),
                     code,
                     signal,
+                    tool: self.plan.tool.clone(),
                 });
             done.store(true, Ordering::SeqCst);
             let mut w = lock_ignore_poison(out);

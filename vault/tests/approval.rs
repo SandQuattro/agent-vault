@@ -741,6 +741,7 @@ fn approve_via_admin_rpc_runs_child() {
     let exec_id = approval["exec_id"].as_str().unwrap().to_owned();
     assert_eq!(approval["tool"], "fake");
     assert_eq!(approval["socket"], "host");
+    assert_eq!(approval["approver"], "admin");
     assert!(wait_until(Duration::from_secs(10), || audit_lines(&s.root)
         .iter()
         .any(
@@ -817,9 +818,16 @@ fn shim_kill_cancels_pending() {
     shim.kill().unwrap();
     let _ = shim.wait();
     match sub.recv().unwrap() {
-        DaemonMsg::ApprovalResolved { id: got, outcome } => {
+        DaemonMsg::ApprovalResolved {
+            id: got,
+            outcome,
+            tool,
+            resolved_by,
+        } => {
             assert_eq!(got, id);
             assert_eq!(outcome, ApprovalOutcome::Cancelled);
+            assert_eq!(tool.as_deref(), Some("fake"));
+            assert_eq!(resolved_by, None);
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -840,9 +848,16 @@ fn lock_cancels_pending_with_vault_locked() {
     let out = shim_output(shim);
     assert_shim_denied(&out, 125, "vault_locked");
     match sub.recv().unwrap() {
-        DaemonMsg::ApprovalResolved { id: got, outcome } => {
+        DaemonMsg::ApprovalResolved {
+            id: got,
+            outcome,
+            tool,
+            resolved_by,
+        } => {
             assert_eq!(got, id);
             assert_eq!(outcome, ApprovalOutcome::Cancelled);
+            assert_eq!(tool.as_deref(), Some("fake"));
+            assert_eq!(resolved_by, None);
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -1106,9 +1121,16 @@ fn subscribe_snapshot_contains_config_digests() {
     while !(ok && resolved && finished) {
         match sub.recv().unwrap() {
             DaemonMsg::Ok => ok = true,
-            DaemonMsg::ApprovalResolved { id, outcome } => {
+            DaemonMsg::ApprovalResolved {
+                id,
+                outcome,
+                tool,
+                resolved_by,
+            } => {
                 assert_eq!(id, v.id);
                 assert_eq!(outcome, ApprovalOutcome::Approved);
+                assert_eq!(tool.as_deref(), Some("fake"));
+                assert_eq!(resolved_by.as_deref(), Some("admin"));
                 resolved = true;
             }
             DaemonMsg::ExecStarted { exec_id, tool } => {
@@ -1119,8 +1141,10 @@ fn subscribe_snapshot_contains_config_digests() {
                 exec_id,
                 code,
                 signal,
+                tool,
             } => {
                 assert_eq!(Some(&exec_id), started.as_ref());
+                assert_eq!(tool.as_deref(), Some("fake"));
                 assert_eq!(code, Some(7));
                 assert_eq!(signal, None);
                 finished = true;

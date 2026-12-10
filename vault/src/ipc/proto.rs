@@ -21,6 +21,8 @@ pub fn client_id() -> String {
 pub enum Role {
     Agent,
     Admin,
+    /// A remote approver on `approver.sock`.
+    Approver,
 }
 
 /// Tool execution mode.
@@ -290,6 +292,24 @@ pub enum ClientMsg {
     InboxReject {
         id: String,
     },
+    /// Approver socket: starts challenge-response auth as approver `name`.
+    ApproverAuthInit {
+        name: String,
+    },
+    /// Approver socket: hex `nonce_c` and the Base64 ML-DSA-87 signature
+    /// over the auth transcript.
+    ApproverAuthResponse {
+        nonce_c: String,
+        signature: String,
+    },
+    /// Approver socket: approves or denies `id`, bound to the hex digest of
+    /// the view the approver saw and signed.
+    ApproverResolve {
+        id: String,
+        approve: bool,
+        view_digest: String,
+        signature: String,
+    },
 }
 
 /// Daemon → client control messages.
@@ -378,6 +398,12 @@ pub enum DaemonMsg {
     ApprovalResolved {
         id: String,
         outcome: ApprovalOutcome,
+        /// Always set by the daemon; absent from older daemons.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool: Option<String>,
+        /// `"admin"` or `"approver:<name>"`; absent on timeout or cancel.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_by: Option<String>,
     },
     ExecStarted {
         exec_id: String,
@@ -387,6 +413,9 @@ pub enum DaemonMsg {
         exec_id: String,
         code: Option<i32>,
         signal: Option<i32>,
+        /// Always set by the daemon; absent from older daemons.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool: Option<String>,
     },
     VaultLocked,
     AuditVerifyReply {
@@ -407,6 +436,18 @@ pub enum DaemonMsg {
     InboxAcceptReply {
         imported: Vec<String>,
         skipped: Vec<String>,
+    },
+    /// Approver socket: the server nonce (hex) for `approver_auth_init`.
+    ApproverChallenge {
+        nonce_s: String,
+    },
+    /// Approver socket: authentication succeeded.
+    ApproverAuthOk {
+        name: String,
+        fingerprint: String,
+        notify_only: bool,
+        /// Tools this approver is scoped to; empty means all.
+        tools: Vec<String>,
     },
 }
 
@@ -561,5 +602,158 @@ mod tests {
             ClientMsg::Exec(req) => assert_eq!(req.mode, ExecMode::ReverseProxy),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn approver_messages_round_trip() {
+        let sig = "Q".repeat(6172);
+        let nonce_c = "a0".repeat(32);
+        let nonce_s = "5b".repeat(32);
+        let digest = "7e".repeat(32);
+        let auth_init = r#"{"type":"approver_auth_init","name":"macbook"}"#;
+        let auth_resp = format!(
+            r#"{{"type":"approver_auth_response","nonce_c":"{nonce_c}","signature":"{sig}"}}"#
+        );
+        let resolve = format!(
+            r#"{{"type":"approver_resolve","id":"K7Q2M9XD","approve":true,"view_digest":"{digest}","signature":"{sig}"}}"#
+        );
+        round_trip::<ClientMsg>(auth_init);
+        round_trip::<ClientMsg>(&auth_resp);
+        round_trip::<ClientMsg>(&resolve);
+        assert_eq!(
+            serde_json::from_str::<ClientMsg>(auth_init).unwrap(),
+            ClientMsg::ApproverAuthInit {
+                name: "macbook".into()
+            }
+        );
+        assert_eq!(
+            serde_json::from_str::<ClientMsg>(&auth_resp).unwrap(),
+            ClientMsg::ApproverAuthResponse {
+                nonce_c: nonce_c.clone(),
+                signature: sig.clone(),
+            }
+        );
+        assert_eq!(
+            serde_json::from_str::<ClientMsg>(&resolve).unwrap(),
+            ClientMsg::ApproverResolve {
+                id: "K7Q2M9XD".into(),
+                approve: true,
+                view_digest: digest.clone(),
+                signature: sig.clone(),
+            }
+        );
+
+        let challenge = format!(r#"{{"type":"approver_challenge","nonce_s":"{nonce_s}"}}"#);
+        let auth_ok = r#"{"type":"approver_auth_ok","name":"macbook","fingerprint":"1A2B-3C4D-5E6F-7081-92A3-B4C5-D6E7-F809","notify_only":false,"tools":[]}"#;
+        round_trip::<DaemonMsg>(&challenge);
+        round_trip::<DaemonMsg>(auth_ok);
+        assert_eq!(
+            serde_json::from_str::<DaemonMsg>(&challenge).unwrap(),
+            DaemonMsg::ApproverChallenge {
+                nonce_s: nonce_s.clone()
+            }
+        );
+        assert_eq!(
+            serde_json::from_str::<DaemonMsg>(auth_ok).unwrap(),
+            DaemonMsg::ApproverAuthOk {
+                name: "macbook".into(),
+                fingerprint: "1A2B-3C4D-5E6F-7081-92A3-B4C5-D6E7-F809".into(),
+                notify_only: false,
+                tools: Vec::new(),
+            }
+        );
+        round_trip::<DaemonMsg>(
+            r#"{"type":"approver_auth_ok","name":"phone","fingerprint":"F","notify_only":true,"tools":["gh","wrangler"]}"#,
+        );
+    }
+
+    #[test]
+    fn approval_resolved_without_tool_or_resolved_by_round_trips() {
+        let json = r#"{"type":"approval_resolved","id":"H2N8B4QW","outcome":"cancelled"}"#;
+        round_trip::<DaemonMsg>(json);
+        assert_eq!(
+            serde_json::from_str::<DaemonMsg>(json).unwrap(),
+            DaemonMsg::ApprovalResolved {
+                id: "H2N8B4QW".into(),
+                outcome: ApprovalOutcome::Cancelled,
+                tool: None,
+                resolved_by: None,
+            }
+        );
+        // Timeout carries `tool` but never `resolved_by`.
+        let msg = DaemonMsg::ApprovalResolved {
+            id: "H2N8B4QW".into(),
+            outcome: ApprovalOutcome::Timeout,
+            tool: Some("gh".into()),
+            resolved_by: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&msg).unwrap(),
+            r#"{"type":"approval_resolved","id":"H2N8B4QW","outcome":"timeout","tool":"gh"}"#
+        );
+    }
+
+    #[test]
+    fn approval_resolved_with_tool_and_resolved_by_round_trips() {
+        let json = r#"{"type":"approval_resolved","id":"K7Q2M9XD","outcome":"approved","tool":"gh","resolved_by":"approver:macbook"}"#;
+        round_trip::<DaemonMsg>(json);
+        assert_eq!(
+            serde_json::from_str::<DaemonMsg>(json).unwrap(),
+            DaemonMsg::ApprovalResolved {
+                id: "K7Q2M9XD".into(),
+                outcome: ApprovalOutcome::Approved,
+                tool: Some("gh".into()),
+                resolved_by: Some("approver:macbook".into()),
+            }
+        );
+        round_trip::<DaemonMsg>(
+            r#"{"type":"approval_resolved","id":"K","outcome":"denied","tool":"gh","resolved_by":"admin"}"#,
+        );
+    }
+
+    #[test]
+    fn exec_finished_tool_optional() {
+        let with = r#"{"type":"exec_finished","exec_id":"e-1","code":0,"signal":null,"tool":"gh"}"#;
+        let without = r#"{"type":"exec_finished","exec_id":"e-1","code":null,"signal":9}"#;
+        round_trip::<DaemonMsg>(with);
+        round_trip::<DaemonMsg>(without);
+        assert_eq!(
+            serde_json::from_str::<DaemonMsg>(with).unwrap(),
+            DaemonMsg::ExecFinished {
+                exec_id: "e-1".into(),
+                code: Some(0),
+                signal: None,
+                tool: Some("gh".into()),
+            }
+        );
+        assert_eq!(
+            serde_json::from_str::<DaemonMsg>(without).unwrap(),
+            DaemonMsg::ExecFinished {
+                exec_id: "e-1".into(),
+                code: None,
+                signal: Some(9),
+                tool: None,
+            }
+        );
+    }
+
+    #[test]
+    fn role_approver_parses() {
+        let json = r#"{"type":"hello","proto":1,"role":"approver","client":"pentimento-agent-vault/0.1.0"}"#;
+        round_trip::<ClientMsg>(json);
+        assert_eq!(
+            serde_json::from_str::<ClientMsg>(json).unwrap(),
+            ClientMsg::Hello {
+                proto: PROTO_VERSION,
+                role: Role::Approver,
+                client: "pentimento-agent-vault/0.1.0".into(),
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&Role::Approver).unwrap(),
+            "\"approver\""
+        );
+        assert_eq!(serde_json::to_string(&Role::Agent).unwrap(), "\"agent\"");
+        assert_eq!(serde_json::to_string(&Role::Admin).unwrap(), "\"admin\"");
     }
 }

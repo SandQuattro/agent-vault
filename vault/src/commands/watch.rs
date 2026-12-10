@@ -106,6 +106,24 @@ fn outcome_str(o: ApprovalOutcome) -> &'static str {
     }
 }
 
+/// The `approval <id>: <outcome>` line, with ` (by <resolved_by>)` when the
+/// daemon attributed the decision. Every dynamic part is escaped.
+pub(crate) fn resolved_line(
+    id: &str,
+    outcome: ApprovalOutcome,
+    resolved_by: Option<&str>,
+) -> String {
+    match resolved_by {
+        Some(by) => format!(
+            "approval {}: {} (by {})\n",
+            safe(id),
+            safe(outcome_str(outcome)),
+            safe(by)
+        ),
+        None => format!("approval {}: {}\n", safe(id), safe(outcome_str(outcome))),
+    }
+}
+
 fn print(text: &str) -> PvResult<()> {
     let mut out = std::io::stdout().lock();
     out.write_all(text.as_bytes())?;
@@ -306,12 +324,17 @@ impl Watch {
                 }
                 self.queue.push_back(approval);
             }
-            DaemonMsg::ApprovalResolved { id, outcome } => {
+            DaemonMsg::ApprovalResolved {
+                id,
+                outcome,
+                resolved_by,
+                ..
+            } => {
                 self.queue.retain(|v| v.id != id);
                 if let Some(cur) = self.current.as_mut().filter(|c| c.id == id) {
                     cur.pending = false;
                 }
-                print(&format!("approval {}: {}\n", e(&id), outcome_str(outcome)))?;
+                print(&resolved_line(&id, outcome, resolved_by.as_deref()))?;
             }
             DaemonMsg::ExecStarted { exec_id, tool } => {
                 print(&format!("exec {} started: {}\n", e(&exec_id), e(&tool)))?;
@@ -320,6 +343,7 @@ impl Watch {
                 exec_id,
                 code,
                 signal,
+                ..
             } => {
                 let how = match (code, signal) {
                     (Some(c), _) => format!("code={c}"),
@@ -530,6 +554,37 @@ mod tests {
         let text = format_approval(&v);
         assert!(text.contains("uid=1000\n"), "{text}");
         assert!(!text.contains("None"), "{text}");
+    }
+
+    #[test]
+    fn resolved_line_appends_by_when_present() {
+        assert_eq!(
+            resolved_line("K7Q2M9XD", ApprovalOutcome::Timeout, None),
+            "approval K7Q2M9XD: timeout\n"
+        );
+        assert_eq!(
+            resolved_line("K7Q2M9XD", ApprovalOutcome::Approved, Some("admin")),
+            "approval K7Q2M9XD: approved (by admin)\n"
+        );
+        assert_eq!(
+            resolved_line(
+                "K7Q2M9XD",
+                ApprovalOutcome::Denied,
+                Some("approver:macbook")
+            ),
+            "approval K7Q2M9XD: denied (by approver:macbook)\n"
+        );
+        // Dynamic parts are escaped.
+        let line = resolved_line(
+            "ID\x1b[2J",
+            ApprovalOutcome::Approved,
+            Some("approver:\x1b]0;x\x07\u{202e}"),
+        );
+        assert!(!line.contains('\x1b'), "{line:?}");
+        assert!(!line.contains('\x07'), "{line:?}");
+        assert!(!line.contains('\u{202e}'), "{line:?}");
+        assert!(line.starts_with("approval ID\\x1b[2J: approved (by approver:"));
+        assert!(line.ends_with(")\n"), "{line:?}");
     }
 
     #[test]

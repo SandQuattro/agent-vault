@@ -1,6 +1,6 @@
 //! Operator approval queue: pending `exec` requests awaiting `pvault approve`.
 //!
-//! Every pending entry owns a shared waiter (`Mutex<Option<Resolution>>` +
+//! Every pending entry owns a shared waiter (`Mutex<Option<Decision>>` +
 //! `Condvar`) that the requesting connection blocks on via
 //! [`ApprovalQueue::wait`]. The queue itself publishes the lifecycle events:
 //! [`ApprovalQueue::enqueue`] publishes [`ApprovalEvent::Requested`], and
@@ -10,7 +10,8 @@
 //! Lock order: queue mutex → waiter mutex. Waiter state is only ever written
 //! while the queue mutex is held, and events are sent under the queue mutex so
 //! that [`ApprovalQueue::subscribe`]'s snapshot and its live stream never miss
-//! or duplicate an event.
+//! or duplicate an event. Admin (`watch`) and remote-approver subscribers are
+//! kept in separate lists so approver streams can be revoked on their own.
 
 use std::collections::HashMap;
 use std::io::{self, Read};
@@ -210,6 +211,59 @@ impl Resolution {
     }
 }
 
+/// Who approved or denied an approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedBy {
+    /// An admin socket (`pvault approve` / `deny` / `watch`).
+    Admin,
+    /// A remote approver authenticated on `approver.sock`.
+    Approver { name: String, fingerprint: String },
+}
+
+impl ResolvedBy {
+    /// Wire form for `approval_resolved.resolved_by`: `"admin"` or
+    /// `"approver:<name>"`.
+    pub fn wire(&self) -> String {
+        match self {
+            ResolvedBy::Admin => "admin".to_owned(),
+            ResolvedBy::Approver { name, .. } => format!("approver:{name}"),
+        }
+    }
+
+    /// Audit form for the `approver` field: `"admin"` or
+    /// `"<name>/<fingerprint>"`.
+    pub fn audit(&self) -> String {
+        match self {
+            ResolvedBy::Admin => "admin".to_owned(),
+            ResolvedBy::Approver { name, fingerprint } => format!("{name}/{fingerprint}"),
+        }
+    }
+}
+
+/// Failure returned by [`ApprovalQueue::resolve_if`] and its check closure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolveIfError {
+    NotFound,
+    DigestMismatch { tool: String },
+}
+
+/// What [`ApprovalQueue::wait`] returns: the resolution and, for an approval
+/// or denial, who made it (`None` on timeout or cancel).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decision {
+    pub resolution: Resolution,
+    pub by: Option<ResolvedBy>,
+}
+
+impl Decision {
+    fn unattributed(resolution: Resolution) -> Self {
+        Self {
+            resolution,
+            by: None,
+        }
+    }
+}
+
 /// An `exec` awaiting operator approval.
 #[derive(Debug, Clone)]
 pub struct ApprovalRequest {
@@ -232,20 +286,20 @@ pub struct ApprovalRequest {
 
 #[derive(Debug, Default)]
 struct Waiter {
-    state: Mutex<Option<Resolution>>,
+    state: Mutex<Option<Decision>>,
     cv: Condvar,
 }
 
 impl Waiter {
-    fn state(&self) -> MutexGuard<'_, Option<Resolution>> {
+    fn state(&self) -> MutexGuard<'_, Option<Decision>> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Sets the resolution if none is set yet. Caller holds the queue mutex.
-    fn set(&self, r: Resolution) {
+    /// Sets the decision if none is set yet. Caller holds the queue mutex.
+    fn set(&self, d: Decision) {
         let mut st = self.state();
         if st.is_none() {
-            *st = Some(r);
+            *st = Some(d);
         }
         drop(st);
         self.cv.notify_all();
@@ -271,6 +325,9 @@ pub enum ApprovalEvent {
     Resolved {
         id: String,
         outcome: ApprovalOutcome,
+        tool: String,
+        /// `None` on timeout or cancel.
+        resolved_by: Option<ResolvedBy>,
     },
     ExecStarted {
         exec_id: String,
@@ -280,6 +337,7 @@ pub enum ApprovalEvent {
         exec_id: String,
         code: Option<i32>,
         signal: Option<i32>,
+        tool: String,
     },
     VaultLocked,
 }
@@ -297,6 +355,7 @@ struct Entry {
 struct Inner {
     pending: HashMap<String, Entry>,
     subscribers: Vec<Sender<ApprovalEvent>>,
+    approver_subscribers: Vec<Sender<ApprovalEvent>>,
     last_approved: HashMap<PathBuf, Option<[u8; 32]>>,
     next_seq: u64,
 }
@@ -304,6 +363,8 @@ struct Inner {
 impl Inner {
     fn publish(&mut self, ev: &ApprovalEvent) {
         self.subscribers.retain(|tx| tx.send(ev.clone()).is_ok());
+        self.approver_subscribers
+            .retain(|tx| tx.send(ev.clone()).is_ok());
     }
 
     fn snapshot(&self) -> Vec<ApprovalView> {
@@ -313,14 +374,39 @@ impl Inner {
     }
 
     /// Removes `id` (if pending), resolves its waiter and publishes `Resolved`.
-    fn finish(&mut self, id: &str, r: Resolution) -> Option<Entry> {
+    fn finish(&mut self, id: &str, d: Decision) -> Option<Entry> {
         let entry = self.pending.remove(id)?;
-        entry.waiter.set(r);
-        self.publish(&ApprovalEvent::Resolved {
+        let ev = ApprovalEvent::Resolved {
             id: id.to_string(),
-            outcome: r.outcome(),
-        });
+            outcome: d.resolution.outcome(),
+            tool: entry.view.tool.clone(),
+            resolved_by: d.by.clone(),
+        };
+        entry.waiter.set(d);
+        self.publish(&ev);
         Some(entry)
+    }
+
+    /// Approves or denies pending entry `id` (which must exist), recording
+    /// its config digests as the `changed_since_last_approval` baseline on
+    /// approval.
+    fn decide(&mut self, id: &str, approve: bool, by: ResolvedBy) {
+        let resolution = if approve {
+            Resolution::Approved
+        } else {
+            Resolution::Denied
+        };
+        let decision = Decision {
+            resolution,
+            by: Some(by),
+        };
+        if let Some(entry) = self.finish(id, decision) {
+            if approve {
+                for d in entry.digests {
+                    self.last_approved.insert(d.path, d.digest);
+                }
+            }
+        }
     }
 
     fn cancel_where(&mut self, reason: CancelReason, pred: impl Fn(&Entry) -> bool) {
@@ -332,7 +418,7 @@ impl Inner {
             .collect();
         ids.sort();
         for (_, id) in ids {
-            self.finish(&id, Resolution::Cancelled(reason));
+            self.finish(&id, Decision::unattributed(Resolution::Cancelled(reason)));
         }
     }
 }
@@ -488,13 +574,14 @@ impl ApprovalQueue {
 
     /// Blocks until the ticket is resolved or its deadline passes. On timeout
     /// the entry is removed and `Resolved { outcome: Timeout }` is published.
-    pub fn wait(&self, ticket: &ApprovalTicket) -> Resolution {
+    /// Timeout and cancel give `by: None`.
+    pub fn wait(&self, ticket: &ApprovalTicket) -> Decision {
         let w = &ticket.waiter;
         {
             let mut st = w.state();
             loop {
-                if let Some(r) = *st {
-                    return r;
+                if let Some(d) = &*st {
+                    return d.clone();
                 }
                 let now = Instant::now();
                 if now >= ticket.deadline {
@@ -508,20 +595,22 @@ impl ApprovalQueue {
         }
         let mut inner = self.inner();
         // A resolver that won the race already set the waiter (under this lock).
+        let timeout = Decision::unattributed(Resolution::Timeout);
         if inner.pending.contains_key(&ticket.id) {
-            inner.finish(&ticket.id, Resolution::Timeout);
+            inner.finish(&ticket.id, timeout.clone());
         } else {
-            w.set(Resolution::Timeout);
+            w.set(timeout.clone());
         }
         drop(inner);
-        let r = *w.state();
-        r.unwrap_or(Resolution::Timeout)
+        let d = w.state().clone();
+        d.unwrap_or(timeout)
     }
 
     /// Approves or denies pending approval `id` (`approval_not_found` if it
     /// is not pending). Approval records its config digests as the baseline
-    /// for `changed_since_last_approval`.
-    pub fn resolve(&self, id: &str, approve: bool) -> PvResult<()> {
+    /// for `changed_since_last_approval`. `by` reaches [`Self::wait`] and the
+    /// `Resolved` event.
+    pub fn resolve(&self, id: &str, approve: bool, by: ResolvedBy) -> PvResult<()> {
         let mut inner = self.inner();
         if !inner.pending.contains_key(id) {
             return Err(PvError::new(
@@ -529,24 +618,32 @@ impl ApprovalQueue {
                 format!("no pending approval {}", escape_display(id)),
             ));
         }
-        let r = if approve {
-            Resolution::Approved
-        } else {
-            Resolution::Denied
-        };
-        if let Some(entry) = inner.finish(id, r) {
-            if approve {
-                for d in entry.digests {
-                    inner.last_approved.insert(d.path, d.digest);
-                }
-            }
-        }
+        inner.decide(id, approve, by);
+        Ok(())
+    }
+
+    /// Like [`Self::resolve`], but first runs `check` on the pending entry's
+    /// view under the queue lock, resolving only if it passes. A missing
+    /// entry is `NotFound` without calling `check`; a failed check leaves
+    /// the entry pending. `check` must not do I/O or take other locks.
+    pub fn resolve_if(
+        &self,
+        id: &str,
+        approve: bool,
+        by: ResolvedBy,
+        check: impl FnOnce(&ApprovalView) -> Result<(), ResolveIfError>,
+    ) -> Result<(), ResolveIfError> {
+        let mut inner = self.inner();
+        let entry = inner.pending.get(id).ok_or(ResolveIfError::NotFound)?;
+        check(&entry.view)?;
+        inner.decide(id, approve, by);
         Ok(())
     }
 
     /// Cancels pending approval `id`; a no-op if it is not pending.
     pub fn cancel(&self, id: &str, reason: CancelReason) {
-        self.inner().finish(id, Resolution::Cancelled(reason));
+        self.inner()
+            .finish(id, Decision::unattributed(Resolution::Cancelled(reason)));
     }
 
     /// Cancels every pending approval.
@@ -573,6 +670,20 @@ impl ApprovalQueue {
         self.inner().pending.len()
     }
 
+    /// Pending approvals whose tool is in `tools`; all of them when `tools`
+    /// is empty.
+    pub fn pending_count_for(&self, tools: &[String]) -> usize {
+        let inner = self.inner();
+        if tools.is_empty() {
+            return inner.pending.len();
+        }
+        inner
+            .pending
+            .values()
+            .filter(|e| tools.contains(&e.view.tool))
+            .count()
+    }
+
     /// Atomically snapshots the pending approvals and registers a live event
     /// stream starting right after that snapshot.
     pub fn subscribe(&self) -> (Vec<ApprovalView>, Receiver<ApprovalEvent>) {
@@ -581,6 +692,23 @@ impl ApprovalQueue {
         let (tx, rx) = mpsc::channel();
         inner.subscribers.push(tx);
         (snap, rx)
+    }
+
+    /// [`Self::subscribe`] for a remote approver: the stream is registered
+    /// on the approver list so [`Self::revoke_approver_subscribers`] can end
+    /// it.
+    pub fn subscribe_approver(&self) -> (Vec<ApprovalView>, Receiver<ApprovalEvent>) {
+        let mut inner = self.inner();
+        let snap = inner.snapshot();
+        let (tx, rx) = mpsc::channel();
+        inner.approver_subscribers.push(tx);
+        (snap, rx)
+    }
+
+    /// Drops every approver stream's sender: each receiver drains what was
+    /// already sent, then sees `Disconnected`. Admin streams are untouched.
+    pub fn revoke_approver_subscribers(&self) {
+        self.inner().approver_subscribers.clear();
     }
 
     /// Sends `ev` to every live subscriber, dropping disconnected ones.
@@ -661,7 +789,7 @@ mod tests {
 
     fn outcome_of(ev: ApprovalEvent) -> (String, ApprovalOutcome) {
         match ev {
-            ApprovalEvent::Resolved { id, outcome } => (id, outcome),
+            ApprovalEvent::Resolved { id, outcome, .. } => (id, outcome),
             other => panic!("expected Resolved, got {other:?}"),
         }
     }
@@ -670,7 +798,7 @@ mod tests {
         let mut out = Vec::new();
         loop {
             match rx.try_recv() {
-                Ok(ApprovalEvent::Resolved { id, outcome }) => out.push((id, outcome)),
+                Ok(ApprovalEvent::Resolved { id, outcome, .. }) => out.push((id, outcome)),
                 Ok(_) => {}
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => return out,
             }
@@ -705,7 +833,7 @@ mod tests {
         assert_eq!(e.code, DenyCode::ApprovalQueueFull);
         assert_eq!(q.pending_count(), 3);
         // Freeing a slot admits again.
-        q.resolve(&b1.id, false).unwrap();
+        q.resolve(&b1.id, false, ResolvedBy::Admin).unwrap();
         assert_eq!(q.pending_count(), 2);
         q.enqueue(req("c", &[], LONG), 3, 2).unwrap();
         assert_eq!(q.pending_count(), 3);
@@ -720,7 +848,7 @@ mod tests {
             .unwrap();
         assert!(matches!(rx.try_recv().unwrap(), ApprovalEvent::Requested(v) if v.id == t.id));
         let started = Instant::now();
-        assert_eq!(q.wait(&t), Resolution::Timeout);
+        assert_eq!(q.wait(&t).resolution, Resolution::Timeout);
         assert!(started.elapsed() >= Duration::from_millis(40));
         assert_eq!(q.pending_count(), 0);
         assert_eq!(
@@ -729,10 +857,10 @@ mod tests {
         );
         // Late resolve: not found; waiting again stays Timeout.
         assert_eq!(
-            q.resolve(&t.id, true).unwrap_err().code,
+            q.resolve(&t.id, true, ResolvedBy::Admin).unwrap_err().code,
             ErrorCode::ApprovalNotFound
         );
-        assert_eq!(q.wait(&t), Resolution::Timeout);
+        assert_eq!(q.wait(&t).resolution, Resolution::Timeout);
         assert!(drain_resolved(&rx).is_empty());
     }
 
@@ -753,11 +881,11 @@ mod tests {
             .map(|v| v.id)
             .find(|id| *id != t2.id);
         let id1 = id1.unwrap();
-        q.resolve(&id1, true).unwrap();
-        assert_eq!(h.join().unwrap(), Resolution::Approved);
+        q.resolve(&id1, true, ResolvedBy::Admin).unwrap();
+        assert_eq!(h.join().unwrap().resolution, Resolution::Approved);
 
-        q.resolve(&t2.id, false).unwrap();
-        assert_eq!(q.wait(&t2), Resolution::Denied);
+        q.resolve(&t2.id, false, ResolvedBy::Admin).unwrap();
+        assert_eq!(q.wait(&t2).resolution, Resolution::Denied);
         assert_eq!(q.pending_count(), 0);
 
         assert_eq!(
@@ -768,11 +896,13 @@ mod tests {
             ]
         );
         assert_eq!(
-            q.resolve(&id1, true).unwrap_err().code,
+            q.resolve(&id1, true, ResolvedBy::Admin).unwrap_err().code,
             ErrorCode::ApprovalNotFound
         );
         assert_eq!(
-            q.resolve("ZZZZZZZZ", false).unwrap_err().code,
+            q.resolve("ZZZZZZZZ", false, ResolvedBy::Admin)
+                .unwrap_err()
+                .code,
             ErrorCode::ApprovalNotFound
         );
     }
@@ -786,19 +916,25 @@ mod tests {
         let t3 = q.enqueue(req("b", &[], LONG), 8, 8).unwrap();
 
         q.cancel(&t1.id, CancelReason::Disconnect);
-        assert_eq!(q.wait(&t1), Resolution::Cancelled(CancelReason::Disconnect));
+        assert_eq!(
+            q.wait(&t1).resolution,
+            Resolution::Cancelled(CancelReason::Disconnect)
+        );
         assert_eq!(q.pending_count(), 2);
         // Cancelling an unknown / already-resolved id is a no-op.
         q.cancel(&t1.id, CancelReason::VaultLocked);
-        assert_eq!(q.wait(&t1), Resolution::Cancelled(CancelReason::Disconnect));
+        assert_eq!(
+            q.wait(&t1).resolution,
+            Resolution::Cancelled(CancelReason::Disconnect)
+        );
 
         q.cancel_all(CancelReason::VaultLocked);
         assert_eq!(
-            q.wait(&t2),
+            q.wait(&t2).resolution,
             Resolution::Cancelled(CancelReason::VaultLocked)
         );
         assert_eq!(
-            q.wait(&t3),
+            q.wait(&t3).resolution,
             Resolution::Cancelled(CancelReason::VaultLocked)
         );
         assert_eq!(q.pending_count(), 0);
@@ -806,7 +942,7 @@ mod tests {
         let t4 = q.enqueue(req("a", &["p:abc"], LONG), 8, 8).unwrap();
         q.cancel_matching_scope("global");
         assert_eq!(
-            q.wait(&t4),
+            q.wait(&t4).resolution,
             Resolution::Cancelled(CancelReason::PolicyResigned)
         );
 
@@ -834,7 +970,7 @@ mod tests {
         let tg = q.enqueue(req("s", &["global"], LONG), 8, 8).unwrap();
         q.cancel_matching_scope("p:aaa");
         assert_eq!(
-            q.wait(&ta),
+            q.wait(&ta).resolution,
             Resolution::Cancelled(CancelReason::PolicyResigned)
         );
         let left: HashSet<String> = q.snapshot().into_iter().map(|v| v.id).collect();
@@ -845,7 +981,7 @@ mod tests {
         q.cancel_matching_scope("global");
         assert_eq!(q.pending_count(), 0);
         assert_eq!(
-            q.wait(&tb),
+            q.wait(&tb).resolution,
             Resolution::Cancelled(CancelReason::PolicyResigned)
         );
     }
@@ -870,7 +1006,7 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
-        q.resolve(&t1.id, true).unwrap();
+        q.resolve(&t1.id, true, ResolvedBy::Admin).unwrap();
         assert_eq!(
             outcome_of(rx.try_recv().unwrap()),
             (t1.id.clone(), ApprovalOutcome::Approved)
@@ -883,6 +1019,7 @@ mod tests {
             exec_id: "e1".into(),
             code: Some(0),
             signal: None,
+            tool: "wrangler".into(),
         });
         q.publish(ApprovalEvent::VaultLocked);
         assert!(matches!(
@@ -1061,11 +1198,11 @@ mod tests {
             Some(hex_lower(blake3::hash(b"v1").as_bytes()).as_str())
         );
         // Denial records nothing.
-        q.resolve(&t1.id, false).unwrap();
+        q.resolve(&t1.id, false, ResolvedBy::Admin).unwrap();
         std::fs::write(ws.join("wrangler.toml"), b"v0").unwrap();
         let t = q.enqueue(mk(), 8, 8).unwrap();
         assert!(flags(&q.snapshot()[0]).is_empty());
-        q.resolve(&t.id, true).unwrap(); // approved with v0
+        q.resolve(&t.id, true, ResolvedBy::Admin).unwrap(); // approved with v0
 
         // Same content: no flag.
         let t = q.enqueue(mk(), 8, 8).unwrap();
@@ -1084,7 +1221,7 @@ mod tests {
         ];
         want.sort();
         assert_eq!(got, want);
-        q.resolve(&t.id, true).unwrap();
+        q.resolve(&t.id, true, ResolvedBy::Admin).unwrap();
 
         // Approval of v2 resets the baseline.
         let _t = q.enqueue(mk(), 8, 8).unwrap();
@@ -1150,5 +1287,279 @@ mod tests {
             v.config_digests[0].digest.as_deref(),
             Some("ab".repeat(32).as_str())
         );
+    }
+
+    fn approver(name: &str) -> ResolvedBy {
+        ResolvedBy::Approver {
+            name: name.to_string(),
+            fingerprint: "1A2B-3C4D-5E6F-7081-92A3-B4C5-D6E7-F809".to_string(),
+        }
+    }
+
+    fn req_tool(tool: &str) -> ApprovalRequest {
+        let mut r = req("a", &[], LONG);
+        r.tool = tool.to_string();
+        r
+    }
+
+    #[test]
+    fn resolve_by_reaches_wait_as_decision() {
+        let q = Arc::new(ApprovalQueue::new());
+        let t1 = q.enqueue(req("a", &[], LONG), 8, 8).unwrap();
+        let t2 = q.enqueue(req("a", &[], LONG), 8, 8).unwrap();
+        let t3 = q.enqueue(req("a", &[], LONG), 8, 8).unwrap();
+        let t4 = q
+            .enqueue(req("a", &[], Duration::from_millis(20)), 8, 8)
+            .unwrap();
+
+        let id1 = t1.id.clone();
+        let q2 = Arc::clone(&q);
+        let h = thread::spawn(move || q2.wait(&t1));
+        thread::sleep(Duration::from_millis(20));
+        q.resolve(&id1, true, approver("macbook")).unwrap();
+        assert_eq!(
+            h.join().unwrap(),
+            Decision {
+                resolution: Resolution::Approved,
+                by: Some(approver("macbook")),
+            }
+        );
+
+        q.resolve(&t2.id, false, ResolvedBy::Admin).unwrap();
+        assert_eq!(
+            q.wait(&t2),
+            Decision {
+                resolution: Resolution::Denied,
+                by: Some(ResolvedBy::Admin),
+            }
+        );
+
+        // Cancel and timeout carry no attribution.
+        q.cancel(&t3.id, CancelReason::Disconnect);
+        assert_eq!(
+            q.wait(&t3),
+            Decision {
+                resolution: Resolution::Cancelled(CancelReason::Disconnect),
+                by: None,
+            }
+        );
+        assert_eq!(
+            q.wait(&t4),
+            Decision {
+                resolution: Resolution::Timeout,
+                by: None,
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_if_missing_entry_is_not_found_without_check() {
+        let q = ApprovalQueue::new();
+        let mut called = false;
+        let r = q.resolve_if("ZZZZZZZZ", true, approver("m"), |_| {
+            called = true;
+            Ok(())
+        });
+        assert_eq!(r, Err(ResolveIfError::NotFound));
+        assert!(!called);
+
+        // A resolved entry is gone too.
+        let t = q.enqueue(req("a", &[], LONG), 8, 8).unwrap();
+        q.resolve(&t.id, false, ResolvedBy::Admin).unwrap();
+        let r = q.resolve_if(&t.id, true, approver("m"), |_| {
+            called = true;
+            Ok(())
+        });
+        assert_eq!(r, Err(ResolveIfError::NotFound));
+        assert!(!called);
+    }
+
+    #[test]
+    fn resolve_if_check_failure_leaves_entry_pending() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = canon(tmp.path());
+        std::fs::write(ws.join("wrangler.toml"), b"v1").unwrap();
+        let q = ApprovalQueue::new();
+        let (_, rx) = q.subscribe();
+        let mut r = req_tool("gh");
+        r.config_digests = compute_config_digests(&ws, &ws);
+        let t = q.enqueue(r, 8, 8).unwrap();
+        let _ = rx.try_recv().unwrap(); // Requested
+
+        let mut seen = None;
+        let res = q.resolve_if(&t.id, true, approver("m"), |v| {
+            seen = Some(v.clone());
+            Err(ResolveIfError::DigestMismatch {
+                tool: v.tool.clone(),
+            })
+        });
+        assert_eq!(
+            res,
+            Err(ResolveIfError::DigestMismatch {
+                tool: "gh".to_string()
+            })
+        );
+        assert_eq!(seen.unwrap().id, t.id);
+        assert_eq!(q.pending_count(), 1);
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+
+        // A passing check resolves like `resolve`, including the baseline.
+        q.resolve_if(&t.id, true, approver("m"), |v| {
+            assert_eq!(v.id, t.id);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            q.wait(&t),
+            Decision {
+                resolution: Resolution::Approved,
+                by: Some(approver("m")),
+            }
+        );
+        match rx.try_recv().unwrap() {
+            ApprovalEvent::Resolved {
+                id,
+                outcome,
+                tool,
+                resolved_by,
+            } => {
+                assert_eq!(id, t.id);
+                assert_eq!(outcome, ApprovalOutcome::Approved);
+                assert_eq!(tool, "gh");
+                assert_eq!(resolved_by, Some(approver("m")));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        std::fs::write(ws.join("wrangler.toml"), b"v2").unwrap();
+        let mut r = req_tool("gh");
+        r.config_digests = compute_config_digests(&ws, &ws);
+        q.enqueue(r, 8, 8).unwrap();
+        let flagged: Vec<String> = q.snapshot()[0]
+            .config_digests
+            .iter()
+            .filter(|d| d.changed_since_last_approval)
+            .map(|d| d.path.clone())
+            .collect();
+        assert_eq!(
+            flagged,
+            vec![ws.join("wrangler.toml").to_string_lossy().into_owned()]
+        );
+    }
+
+    #[test]
+    fn revoke_approver_subscribers_drains_then_disconnects_only_approvers() {
+        let q = ApprovalQueue::new();
+        let t = q.enqueue(req("a", &[], LONG), 8, 8).unwrap();
+        let (admin_snap, admin_rx) = q.subscribe();
+        let (snap, appr_rx) = q.subscribe_approver();
+        assert_eq!(snap, admin_snap);
+        assert_eq!(snap.len(), 1);
+
+        q.cancel(&t.id, CancelReason::VaultLocked);
+        q.revoke_approver_subscribers();
+        assert_eq!(
+            outcome_of(appr_rx.try_recv().unwrap()),
+            (t.id.clone(), ApprovalOutcome::Cancelled)
+        );
+        assert!(matches!(
+            appr_rx.try_recv(),
+            Err(TryRecvError::Disconnected)
+        ));
+        assert_eq!(q.inner().approver_subscribers.len(), 0);
+
+        // The admin stream is untouched and keeps receiving later events.
+        assert_eq!(
+            outcome_of(admin_rx.try_recv().unwrap()),
+            (t.id.clone(), ApprovalOutcome::Cancelled)
+        );
+        q.publish(ApprovalEvent::VaultLocked);
+        assert!(matches!(
+            admin_rx.try_recv().unwrap(),
+            ApprovalEvent::VaultLocked
+        ));
+
+        // A new approver subscription after revocation receives events.
+        let (_, appr2) = q.subscribe_approver();
+        q.publish(ApprovalEvent::VaultLocked);
+        assert!(matches!(
+            appr2.try_recv().unwrap(),
+            ApprovalEvent::VaultLocked
+        ));
+        assert!(matches!(
+            admin_rx.try_recv().unwrap(),
+            ApprovalEvent::VaultLocked
+        ));
+    }
+
+    #[test]
+    fn resolved_event_carries_tool() {
+        let q = ApprovalQueue::new();
+        let (_, rx) = q.subscribe();
+        let (_, arx) = q.subscribe_approver();
+        let t1 = q.enqueue(req_tool("gh"), 8, 8).unwrap();
+        let t2 = q
+            .enqueue(
+                {
+                    let mut r = req_tool("wrangler");
+                    r.timeout = Duration::from_millis(10);
+                    r
+                },
+                8,
+                8,
+            )
+            .unwrap();
+        q.resolve(&t1.id, false, ResolvedBy::Admin).unwrap();
+        q.wait(&t2);
+        let resolved = |rx: &Receiver<ApprovalEvent>| -> Vec<(String, String, Option<ResolvedBy>)> {
+            let mut out = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                if let ApprovalEvent::Resolved {
+                    id,
+                    tool,
+                    resolved_by,
+                    ..
+                } = ev
+                {
+                    out.push((id, tool, resolved_by));
+                }
+            }
+            out
+        };
+        let want = vec![
+            (t1.id.clone(), "gh".to_string(), Some(ResolvedBy::Admin)),
+            (t2.id.clone(), "wrangler".to_string(), None),
+        ];
+        assert_eq!(resolved(&rx), want);
+        assert_eq!(resolved(&arx), want);
+    }
+
+    #[test]
+    fn pending_count_for_scopes_by_tool() {
+        let q = ApprovalQueue::new();
+        q.enqueue(req_tool("gh"), 8, 8).unwrap();
+        q.enqueue(req_tool("gh"), 8, 8).unwrap();
+        let w = q.enqueue(req_tool("wrangler"), 8, 8).unwrap();
+        q.enqueue(req_tool("npm"), 8, 8).unwrap();
+        assert_eq!(q.pending_count_for(&[]), 4);
+        assert_eq!(q.pending_count_for(&["gh".to_string()]), 2);
+        assert_eq!(
+            q.pending_count_for(&["gh".to_string(), "wrangler".to_string()]),
+            3
+        );
+        assert_eq!(q.pending_count_for(&["cargo".to_string()]), 0);
+        q.cancel(&w.id, CancelReason::Disconnect);
+        assert_eq!(
+            q.pending_count_for(&["gh".to_string(), "wrangler".to_string()]),
+            2
+        );
+    }
+
+    #[test]
+    fn resolved_by_wire_and_audit_strings() {
+        assert_eq!(ResolvedBy::Admin.wire(), "admin");
+        assert_eq!(ResolvedBy::Admin.audit(), "admin");
+        let b = approver("macbook");
+        assert_eq!(b.wire(), "approver:macbook");
+        assert_eq!(b.audit(), "macbook/1A2B-3C4D-5E6F-7081-92A3-B4C5-D6E7-F809");
     }
 }

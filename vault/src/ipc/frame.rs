@@ -103,6 +103,8 @@ impl fmt::Debug for Frame {
 pub enum SocketKind {
     Agent,
     Admin,
+    /// `approver.sock`: control frames only.
+    Approver,
 }
 
 /// Whether waiting for the first byte of a frame is bounded by the timeout.
@@ -219,31 +221,86 @@ impl FrameReader {
 
     fn read_rest(&mut self, mut len_buf: [u8; 4], deadline: Option<Instant>) -> PvResult<Frame> {
         self.read_exact_by(&mut len_buf[1..], deadline)?;
-        let len = usize::try_from(u32::from_be_bytes(len_buf)).unwrap_or(usize::MAX);
-        if len == 0 {
-            return Err(PvError::new(
-                ErrorCode::ProtocolViolation,
-                "frame length 0 rejected",
-            ));
-        }
-        if len > MAX_FRAME_LEN {
-            return Err(PvError::new(
-                ErrorCode::ProtocolViolation,
-                format!("frame length {len} exceeds {MAX_FRAME_LEN}"),
-            ));
-        }
+        let len = check_frame_len(len_buf)?;
         let mut ty_buf = [0u8; 1];
         self.read_exact_by(&mut ty_buf, deadline)?;
-        let ty = FrameType::from_byte(ty_buf[0]).ok_or_else(|| {
-            PvError::new(
-                ErrorCode::ProtocolViolation,
-                format!("unknown frame type {:#04x}", ty_buf[0]),
-            )
-        })?;
+        let ty = check_frame_type(ty_buf[0])?;
         let mut body = Zeroizing::new(vec![0u8; len - 1]);
         self.read_exact_by(&mut body[..], deadline)?;
         Ok(Frame { ty, body })
     }
+}
+
+/// Decodes and bounds-checks the `len` field (`1..=MAX_FRAME_LEN`).
+fn check_frame_len(len_buf: [u8; 4]) -> PvResult<usize> {
+    let len = usize::try_from(u32::from_be_bytes(len_buf)).unwrap_or(usize::MAX);
+    if len == 0 {
+        return Err(PvError::new(
+            ErrorCode::ProtocolViolation,
+            "frame length 0 rejected",
+        ));
+    }
+    if len > MAX_FRAME_LEN {
+        return Err(PvError::new(
+            ErrorCode::ProtocolViolation,
+            format!("frame length {len} exceeds {MAX_FRAME_LEN}"),
+        ));
+    }
+    Ok(len)
+}
+
+fn check_frame_type(b: u8) -> PvResult<FrameType> {
+    FrameType::from_byte(b).ok_or_else(|| {
+        PvError::new(
+            ErrorCode::ProtocolViolation,
+            format!("unknown frame type {b:#04x}"),
+        )
+    })
+}
+
+/// `read`, retrying on `EINTR`.
+fn read_retrying<R: Read>(r: &mut R, buf: &mut [u8]) -> PvResult<usize> {
+    loop {
+        match r.read(buf) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Fills `buf`; EOF before it is full is a truncated frame.
+fn read_exact_blocking<R: Read>(r: &mut R, mut buf: &mut [u8]) -> PvResult<()> {
+    while !buf.is_empty() {
+        let n = read_retrying(r, buf)?;
+        if n == 0 {
+            return Err(truncated_err());
+        }
+        buf = buf.get_mut(n..).ok_or_else(truncated_err)?;
+    }
+    Ok(())
+}
+
+/// Reads one frame from any blocking reader, with no deadlines (for clients
+/// that hold a long-lived connection, such as remote approvers).
+///
+/// `Ok(None)` on clean EOF before the first header byte. EOF anywhere later
+/// is `protocol_violation` "truncated frame"; `len == 0`,
+/// `len > MAX_FRAME_LEN` and an unknown type are `protocol_violation` too,
+/// all detected before the body is allocated.
+pub fn read_frame_blocking<R: Read>(r: &mut R) -> PvResult<Option<Frame>> {
+    let mut len_buf = [0u8; 4];
+    if read_retrying(r, &mut len_buf[..1])? == 0 {
+        return Ok(None);
+    }
+    read_exact_blocking(r, &mut len_buf[1..])?;
+    let len = check_frame_len(len_buf)?;
+    let mut ty_buf = [0u8; 1];
+    read_exact_blocking(r, &mut ty_buf)?;
+    let ty = check_frame_type(ty_buf[0])?;
+    let mut body = Zeroizing::new(vec![0u8; len - 1]);
+    read_exact_blocking(r, &mut body[..])?;
+    Ok(Some(Frame { ty, body }))
 }
 
 /// Writes one frame. Bodies longer than `MAX_FRAME_LEN - 1` are rejected with
@@ -300,6 +357,7 @@ pub fn parse_control<T: serde::de::DeserializeOwned>(frame: &Frame) -> PvResult<
 ///
 /// Agent sockets: `Control` always, `Stdin`/`StdinEof` only once `started`.
 /// Admin sockets: `Control`, `RootKey`, `SecretIn`, `PolicyBytes`.
+/// Approver sockets: `Control` only.
 /// Anything else is a `protocol_violation`.
 pub fn check_frame_allowed(kind: SocketKind, started: bool, ty: FrameType) -> PvResult<()> {
     let ok = match (kind, ty) {
@@ -320,6 +378,7 @@ pub fn check_frame_allowed(kind: SocketKind, started: bool, ty: FrameType) -> Pv
                 match kind {
                     SocketKind::Agent => "agent",
                     SocketKind::Admin => "admin",
+                    SocketKind::Approver => "approver",
                 },
                 if kind == SocketKind::Agent && !started {
                     " before started"
@@ -597,5 +656,108 @@ mod tests {
         assert_eq!(parse_timeout_ms(Some("0")), None);
         assert_eq!(parse_timeout_ms(Some("-1")), None);
         assert_eq!(parse_timeout_ms(Some("abc")), None);
+    }
+
+    #[test]
+    fn approver_socket_allows_only_control() {
+        for started in [false, true] {
+            for ty in ALL_TYPES {
+                let r = check_frame_allowed(SocketKind::Approver, started, ty);
+                if ty == FrameType::Control {
+                    r.unwrap();
+                } else {
+                    let err = r.unwrap_err();
+                    assert_eq!(err.code, ErrorCode::ProtocolViolation, "{ty:?}");
+                    assert!(err.message.contains("approver socket"), "{err}");
+                }
+            }
+        }
+    }
+
+    fn encoded(ty: FrameType, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_frame(&mut out, ty, body).unwrap();
+        out
+    }
+
+    #[test]
+    fn read_frame_blocking_reads_control_frame() {
+        let mut bytes = encoded(FrameType::Control, br#"{"type":"status"}"#);
+        bytes.extend(encoded(FrameType::Control, br#"{"type":"ok"}"#));
+        let mut r = std::io::Cursor::new(bytes);
+        let f = read_frame_blocking(&mut r).unwrap().unwrap();
+        assert_eq!(f.ty, FrameType::Control);
+        assert_eq!(&f.body[..], br#"{"type":"status"}"#);
+        let f = read_frame_blocking(&mut r).unwrap().unwrap();
+        assert_eq!(&f.body[..], br#"{"type":"ok"}"#);
+        assert!(read_frame_blocking(&mut r).unwrap().is_none());
+
+        // Over a socket, with the writer delivering in pieces.
+        let (mut a, mut b) = UnixStream::pair().unwrap();
+        let frame = encoded(FrameType::Control, br#"{"type":"cancel"}"#);
+        let h = std::thread::spawn(move || {
+            for chunk in frame.chunks(3) {
+                b.write_all(chunk).unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let f = read_frame_blocking(&mut a).unwrap().unwrap();
+        assert_eq!(f.ty, FrameType::Control);
+        assert_eq!(&f.body[..], br#"{"type":"cancel"}"#);
+        h.join().unwrap();
+        assert!(read_frame_blocking(&mut a).unwrap().is_none());
+    }
+
+    #[test]
+    fn read_frame_blocking_clean_eof_is_none() {
+        let mut r = std::io::Cursor::new(Vec::<u8>::new());
+        assert!(read_frame_blocking(&mut r).unwrap().is_none());
+        let (mut a, b) = UnixStream::pair().unwrap();
+        drop(b);
+        assert!(read_frame_blocking(&mut a).unwrap().is_none());
+    }
+
+    #[test]
+    fn read_frame_blocking_rejects_zero_len() {
+        let mut r = std::io::Cursor::new(vec![0u8, 0, 0, 0, 0x01]);
+        let err = read_frame_blocking(&mut r).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ProtocolViolation);
+    }
+
+    #[test]
+    fn read_frame_blocking_rejects_oversize() {
+        let len = u32::try_from(MAX_FRAME_LEN + 1).unwrap().to_be_bytes();
+        let mut r = std::io::Cursor::new(vec![len[0], len[1], len[2], len[3], 0x01]);
+        let err = read_frame_blocking(&mut r).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ProtocolViolation);
+        let mut r = std::io::Cursor::new(vec![0xff, 0xff, 0xff, 0xff, 0x01]);
+        let err = read_frame_blocking(&mut r).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ProtocolViolation);
+        // Exactly MAX_FRAME_LEN is accepted.
+        let body = vec![b'x'; MAX_FRAME_LEN - 1];
+        let mut r = std::io::Cursor::new(encoded(FrameType::Control, &body));
+        let f = read_frame_blocking(&mut r).unwrap().unwrap();
+        assert_eq!(f.body.len(), MAX_FRAME_LEN - 1);
+    }
+
+    #[test]
+    fn read_frame_blocking_rejects_unknown_type() {
+        for b in [0x00u8, 0x06, 0x0f, 0x14, 0xff] {
+            let mut r = std::io::Cursor::new(vec![0, 0, 0, 1, b]);
+            let err = read_frame_blocking(&mut r).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ProtocolViolation, "{b:#04x}");
+        }
+    }
+
+    #[test]
+    fn read_frame_blocking_rejects_truncation() {
+        let full = encoded(FrameType::Control, br#"{"type":"status"}"#);
+        // Every proper non-empty prefix: truncated header, missing type or
+        // short body.
+        for cut in 1..full.len() {
+            let mut r = std::io::Cursor::new(full[..cut].to_vec());
+            let err = read_frame_blocking(&mut r).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ProtocolViolation, "cut at {cut}");
+        }
     }
 }
