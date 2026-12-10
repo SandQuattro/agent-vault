@@ -19,7 +19,7 @@ A local, pure-Rust, post-quantum encrypted secret broker that lets AI coding age
 2. The shim forwards the request over an exec-only Unix socket (`agent.sock`) to the local daemon `pvaultd`.
 3. `pvaultd` verifies the **ML-DSA-87 signed policy** against the signer key held in the decrypted vault body, verifies the tool's **SHA-256 binary hash** (with `O_NOFOLLOW`), and checks argument/endpoint rules.
 4. For allowed commands, `pvaultd` spawns the pinned binary in an isolated ephemeral `HOME`, injects the secret only into that child process's `env`, and runs stdout/stderr through an exact **streaming scrubber** (redacting raw, base64, hex, JSON-escaped, and percent-encoded matches).
-5. Sensitive commands (`pr merge`, `deploy`, `delete`, `api`, mutating SQL) pause and wait for explicit human confirmation via `pvault watch`, `pvault approve <ID>`, or a least-privilege remote approver such as the Telegram bridge (`pvault-tg`).
+5. Sensitive commands (`pr merge`, `deploy`, `delete`, `api`, mutating SQL) pause and wait for explicit human confirmation via `pvault watch`, `pvault approve <ID>`, or a least-privilege remote approver such as the Telegram bridge (`pvault-tg`) or the macOS menu bar app (`PvaultMenuBar.app`).
 6. Every allow, deny, approval, and admin action is recorded in a tamper-evident **BLAKE3 MAC-chained audit log** with periodic **ML-DSA-87 checkpoints**.
 
 ---
@@ -233,6 +233,59 @@ How it behaves:
 
 **Privacy.** Telegram's servers see every card: argv, cwd, workspace and secret names, never secret values. Bot chats are not end-to-end encrypted. Keep sensitive tools off Telegram with `tools`. Treat the bot token as a credential: if it leaks, revoke it in @BotFather (`/revoke`) and update `bot.token`. Enable two-step verification on your Telegram account, because anyone holding it can tap Approve in `approve` mode.
 
+### macOS menu bar app (`PvaultMenuBar.app`)
+
+`macos/` contains a native SwiftUI/AppKit menu bar app (macOS 13+, Xcode 15 / Swift 5.9+) that keeps the ML-DSA-87 approver seed in your Mac's login Keychain and drives a bundled `Contents/MacOS/pvault approver-client --ssh …` over NDJSON. Swift never parses the vault protocol, computes `view_digest`, or signs decisions itself — the bundled Rust `pvault` binary handles SSH relay framing and ML-DSA-87 signing locally on your Mac, and the private seed never touches disk or the remote Linux host.
+
+#### 1. Build on macOS
+
+```bash
+# Optional (recommended once): create a self-signed 'pvault-mac-dev' code-signing
+# identity in login.keychain-db so Keychain ACL and notification permissions
+# survive rebuilds without repeated prompts. On the first codesign run, click
+# "Always Allow" if macOS prompts for access to the signing key.
+bash macos/scripts/create-dev-cert.sh
+
+# Build target/release/pentimento-agent-vault + macos/build/PvaultMenuBar.app
+# (signs with $SIGN_IDENTITY, else 'pvault-mac-dev' if present, else ad-hoc '-')
+bash macos/scripts/build-app.sh
+
+# Launch the menu bar app (or copy macos/build/PvaultMenuBar.app to /Applications)
+open macos/build/PvaultMenuBar.app
+```
+
+#### 2. Configure & register key
+
+1. On first launch the app generates a 32-byte seed in `login.keychain-db` (`com.pentimento.pvault-mac` / `approver-seed`) and opens **Onboarding** with its fingerprint, armored `.ppk`, and a ready-to-copy command.
+2. Open **Settings** and configure:
+   - `sshTarget` — SSH host/alias with non-interactive key auth (`BatchMode=yes`), e.g. `me@devbox`
+   - `remoteBin` — path to `pvault` on the daemon host (default `pvault`, e.g. `~/.pvault/bin/pvault`)
+   - `approverName` — name matching `^[a-z0-9][a-z0-9_-]{0,63}$` (default `macbook`)
+   - Optional: **Require Touch ID to Approve** and **Launch at Login**
+3. Register the shown public key on your daemon host (the Onboarding tab displays the exact snippet):
+
+```bash
+pvault approver add macbook --pubkey - <<'EOF'
+-----BEGIN PENTIMENTO SIGNING PUBLIC KEY-----
+...
+-----END PENTIMENTO SIGNING PUBLIC KEY-----
+EOF
+```
+
+#### 3. Behavior & Touch ID
+
+- **Banners (no blind Approve):** macOS notifications show only the tool, leading subcommand tokens (no flags, env, or secret names), approval ID, `cwd` basename, and remaining time. Action buttons are **Inspect & Approve** (opens the popover directly on that card so you see every signed field before approving) and **Deny** (one-tap deny). In `notify_only` sessions, banner action buttons and popover Approve/Deny buttons are hidden.
+- **Full signed view:** every dynamic field (`exec`, numbered `argv[i]`, `cwd`, `workspace`, `socket`, `peer`, secret *names*, and `config_digests` with `CHANGED` badges) is rendered literally without Markdown parsing. If the daemon truncated any field (`…(+N bytes)`), **Approve** is disabled and you can either **Deny** or approve locally with `pvault approve <ID>`.
+- **Touch ID:** when enabled in Settings, clicking **Approve** requires biometric authentication (`LAContext`, biometrics only — never falls back to the Mac account password; if Touch ID is unavailable, Approve is refused until you disable the setting). **Deny** never requires Touch ID.
+- **Sleep / lock resilience:** wakes trigger an immediate reconnect; if the login Keychain is locked on a background restart, the app pauses without overwriting the key and automatically resumes on screen unlock (`com.apple.screenIsUnlocked`).
+
+#### 4. Limitations
+
+- Built for self-signed / local use: no Apple Developer account, no notarization, and no App Sandbox (the app spawns `ssh` and reads `~/.ssh`).
+- The approver seed lives only in the file-based login Keychain (not iCloud / Data Protection Keychain).
+- While explicit seed and init-line byte buffers are overwritten with zeros (`memset_s`), transient Swift `Data` / `[UInt8]` copies from Security APIs cannot be guaranteed wiped in memory.
+- Keeping the approver key on your Mac raises the bar against prompt-injected agents on the Linux host, but **Mode H is still not a hard boundary** against full same-UID compromise on the daemon host (see `pvault doctor` and Mode C above).
+
 ---
 
 ## Development & Verification
@@ -246,6 +299,9 @@ cargo test -p pentimento-core --all-features
 
 # Run Telegram bridge tests
 cargo test -p pvault-tg
+
+# Run macOS NDJSON decoding & validator tests (on macOS 13+ with Swift 5.9+)
+swift test --package-path macos
 
 # Release-only backup (Argon2id vault/paranoid) & <10ms unlocked write tests
 cargo test -p pentimento-agent-vault --release --features insecure-test-kdf --test backup_cli
