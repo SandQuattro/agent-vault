@@ -19,7 +19,7 @@ A local, pure-Rust, post-quantum encrypted secret broker that lets AI coding age
 2. The shim forwards the request over an exec-only Unix socket (`agent.sock`) to the local daemon `pvaultd`.
 3. `pvaultd` verifies the **ML-DSA-87 signed policy** against the signer key held in the decrypted vault body, verifies the tool's **SHA-256 binary hash** (with `O_NOFOLLOW`), and checks argument/endpoint rules.
 4. For allowed commands, `pvaultd` spawns the pinned binary in an isolated ephemeral `HOME`, injects the secret only into that child process's `env`, and runs stdout/stderr through an exact **streaming scrubber** (redacting raw, base64, hex, JSON-escaped, and percent-encoded matches).
-5. Sensitive commands (`pr merge`, `deploy`, `delete`, `api`, mutating SQL) pause and wait for explicit human confirmation via `pvault watch` or `pvault approve <ID>` (with optional desktop notifications).
+5. Sensitive commands (`pr merge`, `deploy`, `delete`, `api`, mutating SQL) pause and wait for explicit human confirmation via `pvault watch`, `pvault approve <ID>`, or a least-privilege remote approver such as the Telegram bridge (`pvault-tg`).
 6. Every allow, deny, approval, and admin action is recorded in a tamper-evident **BLAKE3 MAC-chained audit log** with periodic **ML-DSA-87 checkpoints**.
 
 ---
@@ -69,7 +69,7 @@ pvault watch
 
 ## Security Architecture
 
-- **Dual-socket separation:** `admin.sock` (peer-verified + mutual BLAKE3 challenge-response over latched `K_auth`, exponential backoff; raw password never crosses the socket) vs. exec-only `agent.sock` (protocol violations audited and dropped).
+- **Three-socket separation:** `admin.sock` (peer-verified + mutual BLAKE3 challenge-response over latched `K_auth`, exponential backoff; raw password never crosses the socket), exec-only `agent.sock` (protocol violations audited and dropped), and least-privilege `approver.sock` (ML-DSA-87 challenge-response + per-decision signed resolutions; cannot unlock, read secrets, or edit policy).
 - **Hardened daemon memory & process:** unlocked keys live in page-aligned `mlock`ed memory zeroized on `lock`/exit; `PR_SET_DUMPABLE=0` / `PT_DENY_ATTACH`, `RLIMIT_CORE=0`, `umask 077`, refuses `LD_*` and active tracers (`TracerPid != 0`).
 - **Signed policies & anti-rollback:** `~/.pvault/policy.toml` and project `.pvault.toml` require valid ML-DSA-87 `.sig` files verified against the in-vault signer key with monotonic counters and registered-project anti-stripping.
 - **Built-in presets:** `gh`, `wrangler`, `aws`, `psql` (enforcing `libpq >= 16`, `PGREQUIREAUTH=scram-sha-256`, `PGSSLMODE=verify-full`, `PGSSLROOTCERT=system`), and `stripe`, plus custom tools and pinned script interpreters (`--interpreter`).
@@ -132,41 +132,82 @@ pvault approver-client --name laptop --ssh me@server --key ~/keys/laptop.psk
 - An older `pvaultd` rejects a policy that has `[[approvers]]` or a timeout above 600 s. It fails closed: every exec is denied. Remove those entries and re-sign before downgrading.
 - An older `pvault audit verify` rejects audit lines that carry the new `approver` field. Verify with the new binary.
 
-### Telegram bridge (pvault-tg)
+### Telegram bridge (`pvault-tg`)
 
 `pvault-tg` posts each pending approval to a private Telegram chat with your bot. In `approve` mode the card has **✅ Approve** / **❌ Deny** buttons. It is a separate crate (`telegram/`) that runs on the daemon host, connects to the local `approver.sock` in-process, and talks to the Bot API over HTTPS. `pvaultd` itself still has no network code.
 
+#### 1. Install & setup
+
 ```bash
-cargo install --path telegram            # installs ~/.cargo/bin/pvault-tg
+# Install ~/.cargo/bin/pvault-tg (this is the path expected by the systemd unit)
+cargo install --path telegram --locked
 
-# 1. Create a bot with @BotFather and note its token. Find your numeric
-#    Telegram user id (for example with @userinfobot), then send your bot /start.
+# If pvaultd was already running from an older build, restart it so approver.sock is bound:
+pvault daemon --stop && pvault unlock
 
-# 2. Config dir (0700), approver key pair and config.toml (0600).
-#    The default mode is notify-only; add --mode approve for buttons,
-#    --encrypted for a password-protected .psk key.
-pvault-tg init --user-id <id>
+# 1. Create a bot with @BotFather and note its token.
+#    Find your *personal* numeric Telegram user ID (e.g. via @userinfobot) —
+#    do NOT use the bot's own ID from the token prefix.
+#    Open a private chat with your new bot and press Start so it can message you.
 
-# 3. Register the approver with the command `init` printed, e.g.
-pvault approver add telegram --pubkey ~/.config/pvault-tg/telegram.ppk --notify-only
+# 2. Create config dir (0700), approver key pair, and config.toml (0600).
+#    Default is --mode notify-only (cards only, no buttons).
+#    Pass --mode approve for ✅ Approve / ❌ Deny buttons, and --encrypted for a .psk key.
+pvault-tg init --user-id <YOUR_PERSONAL_USER_ID> --mode approve
+# (or: pvault-tg init --user-id <YOUR_PERSONAL_USER_ID>   # notify-only)
 
-# 4. Save the bot token (paste it, then Ctrl-D; this keeps it out of shell history),
-#    or set PVAULT_TG_BOT_TOKEN in the service environment instead.
+# 3. Register the approver in the signed policy (matches the command printed by `init`):
+#    With approve buttons (optionally scope to specific tools with --tools gh,glab):
+pvault approver add telegram --pubkey ~/.config/pvault-tg/telegram.ppk
+#    Or watch-only (daemon refuses approve/deny even if the bridge is in approve mode):
+# pvault approver add telegram --pubkey ~/.config/pvault-tg/telegram.ppk --notify-only
+
+# 4. Save the bot token with 0600 permissions (paste token, then Ctrl-D so it stays out of shell history),
+#    or set PVAULT_TG_BOT_TOKEN in the service environment instead:
 (umask 077; cat > ~/.config/pvault-tg/bot.token) && chmod 600 ~/.config/pvault-tg/bot.token
 
-# 5. Check the config, file modes, key, token (getMe) and the daemon
-#    (authenticates once when the vault is unlocked). Exit 0 when all pass.
+# 5. Verify config, file modes, key, bot token (getMe + checks user ID != bot ID), and daemon auth:
 pvault-tg check
+```
 
-# 6. Run it as a user service and keep it running after you log out.
+Expected output from `pvault-tg check`:
+
+```text
+ok config
+ok bot_token
+ok key (fingerprint XXXX-XXXX-...)
+ok telegram (@your_bot)
+ok daemon (authenticated as telegram)
+```
+
+You can do a quick foreground test first with `pvault-tg run` (send `/status` to your bot, trigger an approval-gated tool, then stop with `Ctrl-C`).
+
+#### 2. Run in the background (`systemd --user`)
+
+The unit file [`docs/systemd/pvault-tg.service`](docs/systemd/pvault-tg.service) runs `%h/.cargo/bin/pvault-tg run` with `UMask=0077`, `NoNewPrivileges=yes`, and automatic restart (`Restart=always`, `RestartSec=5`).
+
+```bash
+# Install and enable the user service
 install -Dm644 docs/systemd/pvault-tg.service ~/.config/systemd/user/pvault-tg.service
 systemctl --user daemon-reload
 systemctl --user enable --now pvault-tg
-loginctl enable-linger $USER
-journalctl --user -u pvault-tg -f         # logs never contain the token, key or argv
+
+# Keep the user service running after SSH logout and across reboots (headless servers)
+loginctl enable-linger "$USER"
+
+# Verify it is active and watch logs (logs never contain the token, key, or argv)
+systemctl --user status pvault-tg
+journalctl --user -u pvault-tg -f
 ```
 
-`~/.config/pvault-tg/config.toml` (`$XDG_CONFIG_HOME` is honoured; `--config <PATH>` overrides):
+Common operations:
+- **After editing `config.toml` or `bot.token`:** `pvault-tg check && systemctl --user restart pvault-tg`
+- **After upgrading from source:** `cargo install --path telegram --locked --force && systemctl --user restart pvault-tg`
+- **Stop / disable:** `systemctl --user disable --now pvault-tg`
+
+#### 3. Configuration (`~/.config/pvault-tg/config.toml`)
+
+`$XDG_CONFIG_HOME` is honoured; `--config <PATH>` overrides:
 
 ```toml
 allowed_user_id = 123456789     # the only user (and private chat) the bot answers
@@ -203,12 +244,16 @@ cargo test -p pentimento-agent-vault --features insecure-test-kdf
 # Run core crate tests
 cargo test -p pentimento-core --all-features
 
+# Run Telegram bridge tests
+cargo test -p pvault-tg
+
 # Release-only backup (Argon2id vault/paranoid) & <10ms unlocked write tests
 cargo test -p pentimento-agent-vault --release --features insecure-test-kdf --test backup_cli
 cargo test -p pentimento-agent-vault --release --lib vault::format::tests::unlocked_write_under_10ms
 
 # Lint, format & Zero-C proof
 cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo clippy -p pvault-tg --all-targets -- -D warnings
 cargo fmt --all -- --check
 CC=/bin/false cargo build -p pentimento-agent-vault
 ```
