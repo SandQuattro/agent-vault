@@ -443,6 +443,20 @@ fn check_prefixes(tool: &str, field: &str, prefixes: &[Vec<String>]) -> PvResult
 }
 
 fn validate_tool(name: &str, rule: &ToolRule) -> PvResult<()> {
+    validate_tool_lexical(name, rule)?;
+    if let Ok(canon) = std::fs::canonicalize(&rule.exec) {
+        let cbase = basename(&canon);
+        if is_forbidden_executable(&cbase) {
+            return Err(forbidden_exec_err("exec canonical basename", &cbase));
+        }
+    }
+    Ok(())
+}
+
+/// Every check [`validate_tool`] makes except the filesystem-dependent
+/// canonical `exec` basename check, so a rule can be validated on a host
+/// where its `exec` does not exist (or resolves differently).
+pub(crate) fn validate_tool_lexical(name: &str, rule: &ToolRule) -> PvResult<()> {
     if !is_valid_tool_name(name) {
         return Err(invalid(format!(
             "tool name '{name}' must match ^[a-z0-9][a-z0-9._-]{{0,63}}$"
@@ -465,12 +479,6 @@ fn validate_tool(name: &str, rule: &ToolRule) -> PvResult<()> {
     let base = basename(&rule.exec);
     if is_forbidden_executable(&base) {
         return Err(forbidden_exec_err("exec basename", &base));
-    }
-    if let Ok(canon) = std::fs::canonicalize(&rule.exec) {
-        let cbase = basename(&canon);
-        if is_forbidden_executable(&cbase) {
-            return Err(forbidden_exec_err("exec canonical basename", &cbase));
-        }
     }
     if !is_lower_hex_sha256(&rule.sha256) {
         return Err(invalid(format!(
@@ -1063,6 +1071,42 @@ mod tests {
         assert_eq!(
             code(parse(&f, &tool("mytool", &exec.display().to_string(), ""))),
             ErrorCode::ForbiddenExecutable
+        );
+    }
+
+    #[test]
+    fn validate_tool_lexical_skips_canonical_exec_check() {
+        let f = fx();
+        let dir = f.root.join("lexbin");
+        fs::create_dir_all(&dir).unwrap();
+        let exec = dir.join("mytool");
+        std::os::unix::fs::symlink("/bin/sh", &exec).unwrap();
+        let rule = ToolRule {
+            mode: ExecMode::BrokeredExec,
+            exec: exec.clone(),
+            sha256: SHA.to_owned(),
+            interpreter: None,
+            interpreter_sha256: None,
+            preset: None,
+            home: HomeMode::Isolated,
+            stdin: true,
+            workspaces: Vec::new(),
+            pass_env: Vec::new(),
+            approve_all: false,
+            allow_git_workspace: false,
+            env: BTreeMap::new(),
+            args: ArgRules {
+                allow_prefixes: vec![vec!["x".to_owned()]],
+                ..ArgRules::default()
+            },
+        };
+        validate_tool_lexical("mytool", &rule).unwrap();
+        let err = parse(&f, &tool("mytool", &exec.display().to_string(), "")).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ForbiddenExecutable);
+        assert!(
+            err.message.contains("exec canonical basename"),
+            "{}",
+            err.message
         );
     }
 
