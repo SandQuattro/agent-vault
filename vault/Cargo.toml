@@ -85,3 +85,8 @@ required-features = ["insecure-test-kdf"]
 name = "inbox_cli"
 path = "tests/inbox_cli.rs"
 required-features = ["insecure-test-kdf"]
+
+[[test]]
+name = "approver"
+path = "tests/approver.rs"
+required-features = ["insecure-test-kdf"]

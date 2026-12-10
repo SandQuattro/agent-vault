@@ -19,10 +19,11 @@ use zeroize::Zeroizing;
 
 use super::approval::{ApprovalEvent, ResolvedBy};
 use super::{
-    accepted_policy, audit_event, audit_in_state, audit_protocol_violation, audit_unlocked, key32,
-    lock_ignore_poison, lock_now, lock_state, peer_info, persist_body, rebuild_scrubber,
-    reconcile_named_sockets, session_ttl_cap, validation_context, verify_global_policy,
-    verify_global_policy_pv, DaemonShared, LockReason, UnlockedState, VaultState,
+    accept_global, accepted_policy, audit_event, audit_in_state, audit_protocol_violation,
+    audit_unlocked, key32, lock_ignore_poison, lock_now, lock_state, peer_info, persist_body,
+    rebuild_scrubber, reconcile_named_sockets, session_ttl_cap, validation_context,
+    verify_global_policy, verify_global_policy_pv, DaemonShared, LockReason, UnlockedState,
+    VaultState,
 };
 use crate::audit::{tail_lines, verify_audit, AuditEvent, AuditFields};
 use crate::ipc::frame::{
@@ -111,6 +112,11 @@ impl RateLimiter {
     pub fn record_success(&mut self) {
         self.consecutive_failures = 0;
         self.blocked_until = None;
+    }
+
+    /// End of the current (or last) block window, if any was set.
+    pub fn blocked_until(&self) -> Option<Instant> {
+        self.blocked_until
     }
 }
 
@@ -255,7 +261,7 @@ struct AdminConn<'a> {
 /// `vault_changed_on_disk`, the event is audited and the vault is locked
 /// (zeroizing every key) before the error is returned; `vault_full` is
 /// audited too.
-fn with_unlocked<T>(
+pub(crate) fn with_unlocked<T>(
     shared: &DaemonShared,
     f: impl FnOnce(&mut UnlockedState) -> PvResult<T>,
 ) -> PvResult<T> {
@@ -1078,6 +1084,7 @@ impl AdminConn<'_> {
             policy_cache: Default::default(),
             accepted: BTreeMap::new(),
             scrubber: Arc::new(Scrubber::empty()),
+            unlock_epoch: self.shared.unlock_epoch.fetch_add(1, Ordering::SeqCst) + 1,
         };
         drop(body);
         drop(opened);
@@ -1513,10 +1520,16 @@ fn commit_policy(
     }
     persist_body(shared, st, &body)?;
     st.policy_cache.insert(digest, pending.parsed.clone());
-    st.accepted.insert(scope_str.clone(), digest);
     // Pending approvals were evaluated against the replaced policy: cancel
-    // those depending on this scope (all of them for `global`).
+    // those depending on this scope (all of them for `global`). For
+    // `global` this runs before `accept_global` revokes the approver
+    // streams, so they still receive the cancellations.
     shared.approvals.cancel_matching_scope(&scope_str);
+    if matches!(scope, PolicyScope::Global) {
+        accept_global(shared, st, digest);
+    } else {
+        st.accepted.insert(scope_str.clone(), digest);
+    }
     audit_unlocked(
         shared,
         st,

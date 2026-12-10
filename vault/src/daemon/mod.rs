@@ -3,11 +3,12 @@
 //! Startup order: refuse loader-injection env vars, create the layout, harden
 //! the process, refuse a tracer, take the pidfile lock (the lock fd lives until
 //! the process exits), write the pidfile metadata, and only then recover stale
-//! sockets and bind `admin.sock` / `agent.sock`.
+//! sockets and bind `admin.sock` / `agent.sock` / `approver.sock`.
 
 pub mod admin;
 pub mod agent;
 pub mod approval;
+pub mod approver;
 pub mod exec;
 pub mod notify;
 
@@ -20,7 +21,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -33,7 +34,7 @@ use crate::ipc::proto::{DenyCode, StatusInfo};
 use crate::paths::{check_socket_path_len, ensure_dir_0700, PvPaths};
 use crate::policy::eval::Denial;
 use crate::policy::schema::{
-    parse_global_policy, GlobalPolicy, ValidationContext, MAX_GLOBAL_POLICY_LEN,
+    parse_global_policy, ApproverEntry, GlobalPolicy, ValidationContext, MAX_GLOBAL_POLICY_LEN,
 };
 use crate::policy::sign::{
     check_rollback, pair_digest, read_policy_pair, verify_policy_pair, ParsedPolicy, PolicyCache,
@@ -55,6 +56,8 @@ pub const MAX_CONN_PER_AGENT_SOCKET: usize = 32;
 pub const MAX_AGENT_CONNS: usize = 64;
 /// Maximum concurrent admin connections.
 pub const MAX_ADMIN_CONNS: usize = 16;
+/// Maximum concurrent `approver.sock` connections.
+pub const MAX_APPROVER_CONNS: usize = 16;
 /// Maximum concurrently brokered child processes.
 pub const MAX_CHILDREN: usize = 16;
 /// Environment variables the daemon keeps for itself.
@@ -138,6 +141,9 @@ pub struct UnlockedState {
     /// Output / message scrubber over every stored secret; rebuilt by
     /// [`rebuild_scrubber`] whenever the secret set changes.
     pub scrubber: Arc<Scrubber>,
+    /// [`DaemonShared::unlock_epoch`] of this unlock (never `0`); approver
+    /// sessions and challenges bind to it so none survives lock → unlock.
+    pub unlock_epoch: u64,
 }
 
 impl fmt::Debug for UnlockedState {
@@ -145,6 +151,7 @@ impl fmt::Debug for UnlockedState {
         f.debug_struct("UnlockedState")
             .field("kdf_id", &self.kdf_id)
             .field("generation", &self.generation)
+            .field("unlock_epoch", &self.unlock_epoch)
             .field("last_write_unix", &self.last_write_unix)
             .field("body_len", &self.body.len())
             .field("keys", &format_args!("<redacted>"))
@@ -320,8 +327,37 @@ pub(crate) fn verify_global_policy_pv(
         body.set_counter(SCOPE_GLOBAL, version, digest);
         persist_body(shared, st, &body)?;
     }
-    st.accepted.insert(SCOPE_GLOBAL.to_owned(), digest);
+    accept_global(shared, st, digest);
     Ok(Ok(policy))
+}
+
+/// Records `digest` (whose parsed global policy the caller has already put
+/// in `st.policy_cache`) as the accepted global policy; see
+/// [`accept_global_digest`]. The caller holds `state`.
+pub(crate) fn accept_global(shared: &DaemonShared, st: &mut UnlockedState, digest: [u8; 32]) {
+    let policy = st.policy_cache.get(&digest);
+    let live: &[ApproverEntry] = match policy.as_deref() {
+        Some(ParsedPolicy::Global(gp)) => &gp.approvers,
+        _ => &[],
+    };
+    accept_global_digest(shared, &mut st.accepted, digest, live);
+}
+
+/// Sets `accepted[global] = digest`, prunes the approver rate-limiter
+/// buckets to `live_approvers` (keeping [`approver::UNKNOWN_BUCKET`]) and,
+/// when a different global digest was accepted before, revokes every
+/// approver event stream (admin streams are untouched).
+pub(crate) fn accept_global_digest(
+    shared: &DaemonShared,
+    accepted: &mut BTreeMap<String, [u8; 32]>,
+    digest: [u8; 32],
+    live_approvers: &[ApproverEntry],
+) {
+    let previous = accepted.insert(SCOPE_GLOBAL.to_owned(), digest);
+    lock_ignore_poison(&shared.approver_rate_limiter).prune_to(live_approvers);
+    if previous.is_some_and(|p| p != digest) {
+        shared.approvals.revoke_approver_subscribers();
+    }
 }
 
 /// Verifies on-disk `policy.toml` / `.sig` against the in-vault signing key,
@@ -393,6 +429,7 @@ impl SocketLabel {
 #[derive(Debug, Default)]
 struct ConnCounts {
     admin: usize,
+    approver: usize,
     agent: usize,
     per_socket: HashMap<SocketLabel, usize>,
 }
@@ -426,17 +463,21 @@ struct NamedRegistry {
 
 /// State shared by every daemon thread.
 ///
-/// Lock order: `state` -> `rate_limiter` -> `audit`. Nothing may acquire
-/// `state` (or `rate_limiter`) while holding `audit`. `named` is never held
+/// Lock order: `state` -> (`rate_limiter` | `approver_rate_limiter`) ->
+/// `audit`, and `state` -> `approvals` (a leaf: no other lock is taken under
+/// it). The two rate limiters are never held together. Nothing may acquire
+/// `state` (or a rate limiter) while holding `audit`. `named` is never held
 /// together with `state`: named-socket accept threads (joined under `named`)
-/// lock `state` to audit. `approvals` (its internal mutex) may be taken while
-/// holding `state` and never locks `state` itself; nobody waits on an
-/// approval while holding `state`.
+/// lock `state` to audit. `approvals` (its internal mutex) never locks
+/// `state` itself; nobody waits on an approval while holding `state`.
 pub struct DaemonShared {
     pub paths: PvPaths,
     pub state: Mutex<VaultState>,
     /// Global admin authentication failure backoff.
     pub rate_limiter: Mutex<admin::RateLimiter>,
+    /// Approver authentication & resolve backoff; never touches
+    /// `rate_limiter`.
+    pub approver_rate_limiter: Mutex<approver::ApproverRateLimiter>,
     /// The audit chain writer; `None` if `audit.log` could not be opened.
     pub audit: Mutex<Option<AuditLog>>,
     /// Cleared on the first audit failure; while false every admin op except
@@ -459,6 +500,9 @@ pub struct DaemonShared {
     named: Mutex<NamedRegistry>,
     /// Pending operator approvals and the `watch` event stream.
     pub approvals: approval::ApprovalQueue,
+    /// Incremented on every successful unlock (starts at `0`); see
+    /// [`UnlockedState::unlock_epoch`].
+    pub unlock_epoch: AtomicU64,
 }
 
 impl fmt::Debug for DaemonShared {
@@ -474,24 +518,33 @@ fn lock_ignore_poison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Which socket a [`ConnSlot`] counts against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SlotKind {
+    Admin,
+    Approver,
+    Agent(SocketLabel),
+}
+
 /// RAII connection slot; releases its counters on drop.
 #[derive(Debug)]
 pub(crate) struct ConnSlot {
     shared: Arc<DaemonShared>,
-    agent: Option<SocketLabel>,
+    kind: SlotKind,
 }
 
 impl Drop for ConnSlot {
     fn drop(&mut self) {
         let mut c = lock_ignore_poison(&self.shared.conns);
-        match self.agent.take() {
-            None => c.admin = c.admin.saturating_sub(1),
-            Some(label) => {
+        match &self.kind {
+            SlotKind::Admin => c.admin = c.admin.saturating_sub(1),
+            SlotKind::Approver => c.approver = c.approver.saturating_sub(1),
+            SlotKind::Agent(label) => {
                 c.agent = c.agent.saturating_sub(1);
-                if let Some(n) = c.per_socket.get_mut(&label) {
+                if let Some(n) = c.per_socket.get_mut(label) {
                     *n = n.saturating_sub(1);
                     if *n == 0 {
-                        c.per_socket.remove(&label);
+                        c.per_socket.remove(label);
                     }
                 }
             }
@@ -511,6 +564,7 @@ impl DaemonShared {
             paths,
             state: Mutex::new(VaultState::Locked),
             rate_limiter: Mutex::new(admin::RateLimiter::new()),
+            approver_rate_limiter: Mutex::new(approver::ApproverRateLimiter::new()),
             audit: Mutex::new(audit),
             audit_healthy,
             stop_audited: AtomicBool::new(false),
@@ -524,6 +578,7 @@ impl DaemonShared {
             slots: exec::ChildSlots::new(),
             named: Mutex::new(NamedRegistry::default()),
             approvals: approval::ApprovalQueue::new(),
+            unlock_epoch: AtomicU64::new(0),
         }
     }
 
@@ -560,9 +615,15 @@ impl DaemonShared {
 
     pub fn status_info(&self) -> StatusInfo {
         let state = lock_ignore_poison(&self.state);
-        let daemon_pid = std::process::id();
         let pending_approvals = u32::try_from(self.approvals.pending_count()).unwrap_or(u32::MAX);
-        match &*state {
+        self.status_info_locked(&state, pending_approvals)
+    }
+
+    /// [`Self::status_info`] for a caller already holding `state` (`state`
+    /// is never re-locked) with an explicit pending-approval count.
+    pub fn status_info_locked(&self, state: &VaultState, pending_approvals: u32) -> StatusInfo {
+        let daemon_pid = std::process::id();
+        match state {
             VaultState::Locked => StatusInfo {
                 locked: true,
                 ttl_remaining_secs: None,
@@ -607,7 +668,21 @@ impl DaemonShared {
         c.admin += 1;
         Some(ConnSlot {
             shared: Arc::clone(self),
-            agent: None,
+            kind: SlotKind::Admin,
+        })
+    }
+
+    /// Reserves an `approver.sock` connection slot, or `None` at
+    /// [`MAX_APPROVER_CONNS`].
+    pub(crate) fn try_approver_slot(self: &Arc<Self>) -> Option<ConnSlot> {
+        let mut c = lock_ignore_poison(&self.conns);
+        if c.approver >= MAX_APPROVER_CONNS {
+            return None;
+        }
+        c.approver += 1;
+        Some(ConnSlot {
+            shared: Arc::clone(self),
+            kind: SlotKind::Approver,
         })
     }
 
@@ -623,7 +698,7 @@ impl DaemonShared {
         c.per_socket.insert(label.clone(), on_socket + 1);
         Some(ConnSlot {
             shared: Arc::clone(self),
-            agent: Some(label.clone()),
+            kind: SlotKind::Agent(label.clone()),
         })
     }
 }
@@ -874,10 +949,12 @@ fn remove_if_exists(path: &Path) -> PvResult<()> {
     }
 }
 
-/// Unlinks `admin.sock`, `agent.sock` and every `run/sockets/*/agent.sock`.
+/// Unlinks `admin.sock`, `agent.sock`, `approver.sock` and every
+/// `run/sockets/*/agent.sock`.
 fn remove_stale_sockets(paths: &PvPaths) -> PvResult<()> {
     remove_if_exists(&paths.admin_sock())?;
     remove_if_exists(&paths.agent_sock())?;
+    remove_if_exists(&paths.approver_sock())?;
     let entries = match std::fs::read_dir(paths.sockets_dir()) {
         Ok(e) => e,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -997,24 +1074,30 @@ fn accept_loop<F>(
     }
 }
 
-fn spawn_admin_accept(
+/// Spawns the accept thread `pvaultd-<socket>-accept` of a single-instance
+/// socket (`admin` / `approver`): each connection needs a slot from
+/// `try_slot`, then `handle` serves it on a `pvaultd-<socket>` thread.
+fn spawn_role_accept(
     shared: &Arc<DaemonShared>,
     listener: UnixListener,
+    socket: &'static str,
+    try_slot: fn(&Arc<DaemonShared>) -> Option<ConnSlot>,
+    handle: fn(Arc<DaemonShared>, UnixStream),
 ) -> PvResult<JoinHandle<()>> {
     let shared = Arc::clone(shared);
     Ok(std::thread::Builder::new()
-        .name("pvaultd-admin-accept".into())
+        .name(format!("pvaultd-{socket}-accept"))
         .spawn(move || {
-            accept_loop(shared, listener, "admin", None, |shared, stream| {
-                let Some(slot) = shared.try_admin_slot() else {
+            accept_loop(shared, listener, socket, None, |shared, stream| {
+                let Some(slot) = try_slot(shared) else {
                     return;
                 };
                 let shared = Arc::clone(shared);
                 let _ = std::thread::Builder::new()
-                    .name("pvaultd-admin".into())
+                    .name(format!("pvaultd-{socket}"))
                     .spawn(move || {
                         let _slot = slot;
-                        admin::handle_admin_conn(shared, stream);
+                        handle(shared, stream);
                     });
             })
         })?)
@@ -1184,7 +1267,17 @@ pub fn run_daemon(paths: PvPaths) -> PvResult<()> {
     remove_stale_sockets(&paths)?;
     let admin_path = paths.admin_sock();
     let agent_path = paths.agent_sock();
-    let socket_paths: [PathBuf; 2] = [admin_path.clone(), agent_path.clone()];
+    // `approver.sock` is longer than `agent.sock`: an install whose
+    // `PVAULT_HOME` only just fits keeps working, without remote approvals.
+    let approver_path = paths.approver_sock();
+    let approver_enabled = check_socket_path_len(&approver_path).is_ok();
+    if !approver_enabled {
+        eprintln!("pvaultd: warning: approver.sock path too long; remote approvals disabled");
+    }
+    let mut socket_paths = vec![admin_path.clone(), agent_path.clone()];
+    if approver_enabled {
+        socket_paths.push(approver_path.clone());
+    }
     let cleanup = || {
         for p in &socket_paths {
             let _ = std::fs::remove_file(p);
@@ -1195,14 +1288,34 @@ pub fn run_daemon(paths: PvPaths) -> PvResult<()> {
     let result = (|| -> PvResult<Vec<JoinHandle<()>>> {
         let admin_listener = bind_socket(&admin_path)?;
         let agent_listener = bind_socket(&agent_path)?;
-        let mut threads = Vec::with_capacity(3);
-        threads.push(spawn_admin_accept(&shared, admin_listener)?);
+        let approver_listener = if approver_enabled {
+            Some(bind_socket(&approver_path)?)
+        } else {
+            None
+        };
+        let mut threads = Vec::with_capacity(4);
+        threads.push(spawn_role_accept(
+            &shared,
+            admin_listener,
+            "admin",
+            DaemonShared::try_admin_slot,
+            admin::handle_admin_conn,
+        )?);
         threads.push(spawn_agent_accept(
             &shared,
             agent_listener,
             SocketLabel::Host,
             None,
         )?);
+        if let Some(listener) = approver_listener {
+            threads.push(spawn_role_accept(
+                &shared,
+                listener,
+                "approver",
+                DaemonShared::try_approver_slot,
+                approver::handle_approver_conn,
+            )?);
+        }
         let ttl_shared = Arc::clone(&shared);
         threads.push(
             std::thread::Builder::new()
@@ -1295,6 +1408,92 @@ mod tests {
     }
 
     #[test]
+    fn status_info_locked_matches_status_info() {
+        let s = shared();
+        let pending = u32::try_from(s.approvals.pending_count()).unwrap();
+        let from_locked = {
+            let state = lock_ignore_poison(&s.state);
+            s.status_info_locked(&state, pending)
+        };
+        assert_eq!(from_locked, s.status_info());
+        assert!(from_locked.locked);
+        let state = lock_ignore_poison(&s.state);
+        assert_eq!(s.status_info_locked(&state, 7).pending_approvals, 7);
+        assert_eq!(s.unlock_epoch.load(Ordering::SeqCst), 0);
+    }
+
+    fn approver_entry(name: &str) -> crate::policy::schema::ApproverEntry {
+        crate::policy::schema::ApproverEntry {
+            name: name.to_owned(),
+            pubkey: String::new(),
+            notify_only: false,
+            tools: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn accept_global_revokes_only_on_digest_change() {
+        use std::sync::mpsc::TryRecvError;
+        let s = shared();
+        let mut accepted = BTreeMap::new();
+        let live = [approver_entry("mac")];
+        let (_, admin_rx) = s.approvals.subscribe();
+        let (_, approver_rx) = s.approvals.subscribe_approver();
+
+        // First accept: nothing to revoke.
+        accept_global_digest(&s, &mut accepted, [1; 32], &live);
+        assert_eq!(accepted.get(SCOPE_GLOBAL), Some(&[1; 32]));
+        assert!(matches!(approver_rx.try_recv(), Err(TryRecvError::Empty)));
+
+        // The same digest again (e.g. re-verified on use): still live.
+        accept_global_digest(&s, &mut accepted, [1; 32], &live);
+        assert!(matches!(approver_rx.try_recv(), Err(TryRecvError::Empty)));
+
+        // A new digest revokes approver streams only.
+        accept_global_digest(&s, &mut accepted, [2; 32], &live);
+        assert_eq!(accepted.get(SCOPE_GLOBAL), Some(&[2; 32]));
+        assert!(matches!(
+            approver_rx.try_recv(),
+            Err(TryRecvError::Disconnected)
+        ));
+        assert!(matches!(admin_rx.try_recv(), Err(TryRecvError::Empty)));
+        s.approvals.publish(approval::ApprovalEvent::VaultLocked);
+        assert!(matches!(
+            admin_rx.try_recv(),
+            Ok(approval::ApprovalEvent::VaultLocked)
+        ));
+    }
+
+    #[test]
+    fn accept_global_prunes_removed_approver_buckets() {
+        let s = shared();
+        let now = Instant::now();
+        {
+            let mut rl = lock_ignore_poison(&s.approver_rate_limiter);
+            for bucket in ["mac", "gone", approver::UNKNOWN_BUCKET] {
+                for _ in 0..5 {
+                    rl.record_auth_failure(bucket, now);
+                }
+            }
+            assert_eq!(rl.bucket_count(), 3);
+        }
+        let mut accepted = BTreeMap::new();
+        accept_global_digest(
+            &s,
+            &mut accepted,
+            [1; 32],
+            &[approver_entry("mac"), approver_entry("phone")],
+        );
+        let rl = lock_ignore_poison(&s.approver_rate_limiter);
+        assert_eq!(rl.bucket_count(), 2);
+        assert!(rl.check("mac", now).is_err());
+        assert!(rl.check(approver::UNKNOWN_BUCKET, now).is_err());
+        assert_eq!(rl.check("gone", now), Ok(()));
+        // The admin limiter is untouched.
+        assert_eq!(lock_ignore_poison(&s.rate_limiter).check(now), Ok(()));
+    }
+
+    #[test]
     fn socket_label_strings() {
         assert_eq!(SocketLabel::Host.as_str(), "host");
         assert_eq!(SocketLabel::Named("ci".into()).as_str(), "ci");
@@ -1325,6 +1524,25 @@ mod tests {
         drop(held);
         assert!(s.try_agent_slot(&host).is_some());
         assert!(lock_ignore_poison(&s.conns).per_socket.is_empty());
+    }
+
+    #[test]
+    fn approver_conn_cap_is_16() {
+        assert_eq!(MAX_APPROVER_CONNS, 16);
+        let s = shared();
+        let approvers: Vec<_> = (0..MAX_APPROVER_CONNS)
+            .map(|_| s.try_approver_slot().unwrap())
+            .collect();
+        assert!(s.try_approver_slot().is_none());
+        // Independent of the admin and agent caps.
+        let admin = s.try_admin_slot().unwrap();
+        let agent = s.try_agent_slot(&SocketLabel::Host).unwrap();
+        drop((admin, agent));
+        drop(approvers);
+        assert!(s.try_approver_slot().is_some());
+        let c = lock_ignore_poison(&s.conns);
+        assert_eq!((c.admin, c.agent, c.approver), (0, 0, 0));
+        assert!(c.per_socket.is_empty());
     }
 
     #[test]
