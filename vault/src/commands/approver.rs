@@ -388,7 +388,7 @@ pub fn run_rm(paths: &PvPaths, args: &ApproverRmArgs) -> PvResult<()> {
 }
 
 /// Prints `pvault: <code>: <message>` and exits 1.
-fn die(code: ErrorCode, message: &str) -> ! {
+pub(crate) fn die(code: ErrorCode, message: &str) -> ! {
     eprintln!("pvault: {}: {message}", code.as_str());
     std::process::exit(1)
 }
@@ -446,6 +446,15 @@ pub fn run_stdio(paths: &PvPaths) -> ! {
         ),
         Err(e) => die(ErrorCode::AdminSocketUntrusted, &e.message),
     }
+    relay_stdio(stream)
+}
+
+/// Relays whole `Control` frames stdin → `stream` and `stream` → stdout
+/// (shared by `approver-stdio` and `policy-stdio`, after their own peer
+/// checks). Exits as soon as either direction ends (`0` on clean EOF, `1`
+/// on an error) without waiting for the other, whose blocking read may
+/// never return. Bodies are never parsed or logged.
+pub(crate) fn relay_stdio(stream: UnixStream) -> ! {
     let (mut to_sock, mut from_sock) = match (stream.try_clone(), stream.try_clone()) {
         (Ok(a), Ok(b)) => (a, b),
         (Err(e), _) | (_, Err(e)) => die(ErrorCode::IoError, &format!("cannot clone socket: {e}")),

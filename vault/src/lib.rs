@@ -29,6 +29,7 @@ pub mod commands {
     pub mod init;
     pub mod passwd;
     pub mod policy;
+    pub mod policy_edit;
     pub mod restore;
     pub mod secret;
     pub mod shims;
@@ -54,8 +55,11 @@ pub mod policy {
     pub mod toml_lines;
 }
 pub mod policy_edit {
-    //! Mac policy editor: shared JSON model and session wire contracts.
+    //! Mac policy editor: shared JSON model, session wire contracts, the
+    //! `policy-client` NDJSON protocol and its session client.
+    pub mod client;
     pub mod model;
+    pub mod ndjson;
     pub mod wire;
 }
 pub mod scrub;
@@ -146,6 +150,29 @@ pub fn run(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                     }
                 };
             }
+            if matches!(cli.command, cli::Command::PolicyCheck) {
+                // Needs no `HOME`, vault, daemon or network.
+                return match commands::policy_edit::run_check() {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(err) => {
+                        eprintln!("pvault: {}: {}", err.code.as_str(), err.message);
+                        ExitCode::from(1)
+                    }
+                };
+            }
+            if let cli::Command::PolicyClient(a) = &cli.command {
+                // With `--ssh` it needs no local `HOME` or vault.
+                if a.ssh.is_some() {
+                    return commands::policy_edit::run_client(a, None);
+                }
+                return match PvPaths::resolve() {
+                    Ok(paths) => commands::policy_edit::run_client(a, Some(&paths)),
+                    Err(err) => {
+                        eprintln!("pvault: {}: {}", err.code.as_str(), err.message);
+                        ExitCode::from(1)
+                    }
+                };
+            }
             if let cli::Command::ApproverClient(a) = &cli.command {
                 // With `--ssh` it needs no local `HOME` or vault.
                 if a.ssh.is_some() {
@@ -192,6 +219,7 @@ pub fn run(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                 cli::Command::Inbox { cmd } => commands::inbox::run(&paths, cmd),
                 cli::Command::Approver { cmd } => commands::approver::run(&paths, cmd),
                 cli::Command::ApproverStdio => commands::approver::run_stdio(&paths),
+                cli::Command::PolicyStdio => commands::policy_edit::run_stdio(&paths),
                 cli::Command::AgentEnv(a) => commands::agent::run_agent_env(&paths, a),
                 cli::Command::AgentLaunch(a) => {
                     match commands::agent::run_agent_launch(&paths, a) {
@@ -207,6 +235,14 @@ pub fn run(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                 cli::Command::ApproverClient(_) => Err(PvError::new(
                     ErrorCode::Usage,
                     "approver-client not dispatched",
+                )),
+                cli::Command::PolicyClient(_) => Err(PvError::new(
+                    ErrorCode::Usage,
+                    "policy-client not dispatched",
+                )),
+                cli::Command::PolicyCheck => Err(PvError::new(
+                    ErrorCode::Usage,
+                    "policy-check not dispatched",
                 )),
             });
             match result {
