@@ -2054,3 +2054,324 @@ fn approver_stdio_without_daemon_is_unreachable() {
     assert_eq!(status.code(), Some(1), "{err}");
     assert!(err.starts_with("pvault: daemon_unreachable: "), "{err}");
 }
+
+// ---------------------------------------------------------------------------
+// `pvault approver-client` (T1.25).
+// ---------------------------------------------------------------------------
+
+/// A running `pvault approver-client`: its stdin and a channel of the NDJSON
+/// events it prints.
+struct ClientProc {
+    child: Child,
+    stdin: Option<std::process::ChildStdin>,
+    events: std::sync::mpsc::Receiver<serde_json::Value>,
+}
+
+impl ClientProc {
+    fn spawn(root: &TestRoot, args: &[&std::ffi::OsStr]) -> Self {
+        let mut child = pvault(root)
+            .arg("approver-client")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, events) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                let v: serde_json::Value = serde_json::from_str(&line)
+                    .unwrap_or_else(|e| panic!("stdout line is not JSON ({e}): {line}"));
+                // Compact, one object per line.
+                assert_eq!(
+                    serde_json::to_string(&v).unwrap().len(),
+                    line.len(),
+                    "{line}"
+                );
+                if tx.send(v).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            stdin,
+            events,
+        }
+    }
+
+    fn write_line(&mut self, line: &str) {
+        let w = self.stdin.as_mut().unwrap();
+        w.write_all(line.as_bytes()).unwrap();
+        w.write_all(b"\n").unwrap();
+        w.flush().unwrap();
+    }
+
+    /// Next event matching `pred` (others are skipped).
+    #[track_caller]
+    fn wait_event(&self, pred: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match self.events.recv_timeout(left) {
+                Ok(v) if pred(&v) => return v,
+                Ok(_) => {}
+                Err(e) => panic!("no matching approver-client event: {e}"),
+            }
+        }
+    }
+
+    /// Closes stdin; returns the exit status and stderr.
+    fn finish(mut self) -> (ExitStatus, String) {
+        drop(self.stdin.take());
+        let status = wait_with_timeout(&mut self.child, Duration::from_secs(10))
+            .expect("approver-client did not exit after stdin EOF");
+        let err = child_stderr(&mut self.child);
+        (status, err)
+    }
+}
+
+fn is_state(v: &serde_json::Value, state: &str) -> bool {
+    v["event"] == "state" && v["state"] == state
+}
+
+fn client_approver() -> ApproverSpec {
+    ApproverSpec {
+        name: "t",
+        key: approver_key(0xB7),
+        notify_only: false,
+        tools: vec!["fake"],
+    }
+}
+
+#[test]
+fn approver_client_local_emits_ndjson_lifecycle() {
+    let s = setup_with(&[client_approver()], None);
+    let spec = client_approver();
+    let seed = s.root.side_dir("keys").join("t.seed");
+    std::fs::write(
+        &seed,
+        pentimento_core::encode_signing_seed_armored(&spec.key)
+            .unwrap()
+            .as_bytes(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&seed, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut client = ClientProc::spawn(
+        &s.root,
+        &[
+            "--name".as_ref(),
+            "t".as_ref(),
+            "--key".as_ref(),
+            seed.as_os_str(),
+        ],
+    );
+    let ready = client.wait_event(|v| is_state(v, "ready"));
+    assert_eq!(ready["approver"]["name"], "t");
+    assert_eq!(ready["approver"]["notify_only"], false);
+    assert_eq!(ready["approver"]["tools"], serde_json::json!(["fake"]));
+    assert_eq!(
+        ready["approver"]["fingerprint"],
+        format_fingerprint(&spec.key.public_key().fingerprint())
+    );
+    assert!(ready["ttl_remaining_secs"].is_u64(), "{ready}");
+    let snapshot = client.wait_event(|v| v["event"] != "status");
+    assert_eq!(
+        snapshot,
+        serde_json::json!({"event": "snapshot", "items": []})
+    );
+
+    // An approval-gated exec (what a shim sends) shows up as `requested`.
+    let mut a = raw_exec(&s.root.named_sock(), &["dump"], "/workspace");
+    let (id, _) = expect_pending(&mut a);
+    let requested = client.wait_event(|v| v["event"] == "requested");
+    assert_eq!(requested["approval"]["id"], id.as_str());
+    assert_eq!(requested["approval"]["tool"], "fake");
+
+    client.write_line(&format!("{{\"cmd\":\"approve\",\"id\":\"{id}\"}}"));
+    let mut result = None;
+    let mut resolved = None;
+    while result.is_none() || resolved.is_none() {
+        let v = client.wait_event(|v| v["event"] == "result" || v["event"] == "resolved");
+        if v["event"] == "result" {
+            result = Some(v);
+        } else {
+            resolved = Some(v);
+        }
+    }
+    assert_eq!(
+        result.unwrap(),
+        serde_json::json!({"event": "result", "cmd": "approve", "id": id, "ok": true})
+    );
+    assert_eq!(
+        resolved.unwrap(),
+        serde_json::json!({
+            "event": "resolved", "id": id, "outcome": "approved", "resolved_by": "approver:t"
+        })
+    );
+    assert_eq!(finish_exec(a), Some(0));
+
+    // Unknown ids and garbage lines are answered, not fatal.
+    client.write_line(r#"{"cmd":"deny","id":"ZZZZZZZZ"}"#);
+    let v = client.wait_event(|v| v["event"] == "result");
+    assert_eq!(v["code"], "approval_not_found");
+    client.write_line("not json");
+    let v = client.wait_event(|v| v["event"] == "error");
+    assert_eq!(v["message"], "invalid command");
+
+    let (status, err) = client.finish();
+    assert_eq!(status.code(), Some(0), "{err}");
+}
+
+#[test]
+fn approver_client_init_seed_stdin() {
+    let s = setup_with(&[client_approver()], None);
+    let spec = client_approver();
+
+    // The first line must be `init`.
+    let mut client = ClientProc::spawn(
+        &s.root,
+        &[
+            "--name".as_ref(),
+            "t".as_ref(),
+            "--init-seed-stdin".as_ref(),
+        ],
+    );
+    client.write_line(r#"{"cmd":"approve","id":"K7Q2M9XD"}"#);
+    let v = client.wait_event(|_| true);
+    assert_eq!(
+        v,
+        serde_json::json!({"event": "error", "message": "first command must be init"})
+    );
+    let (status, err) = client.finish();
+    assert_eq!(status.code(), Some(1), "{err}");
+
+    // A malformed seed is fatal too.
+    let mut client = ClientProc::spawn(
+        &s.root,
+        &[
+            "--name".as_ref(),
+            "t".as_ref(),
+            "--init-seed-stdin".as_ref(),
+        ],
+    );
+    client.write_line(r#"{"cmd":"init","seed_hex":"ABCD"}"#);
+    let v = client.wait_event(|_| true);
+    assert_eq!(v["event"], "error");
+    let (status, _) = client.finish();
+    assert_eq!(status.code(), Some(1));
+
+    // A valid seed reaches `ready`; a second `init` is reported and ignored.
+    let seed = spec.key.seed_bytes();
+    let mut client = ClientProc::spawn(
+        &s.root,
+        &[
+            "--name".as_ref(),
+            "t".as_ref(),
+            "--init-seed-stdin".as_ref(),
+        ],
+    );
+    client.write_line(&format!(
+        "{{\"cmd\":\"init\",\"seed_hex\":\"{}\"}}",
+        hex_lower(&seed[..])
+    ));
+    client.wait_event(|v| is_state(v, "ready"));
+    client.write_line(&format!(
+        "{{\"cmd\":\"init\",\"seed_hex\":\"{}\"}}",
+        hex_lower(&seed[..])
+    ));
+    let v = client.wait_event(|v| v["event"] == "error");
+    assert_eq!(v["message"], "init already received");
+    client.write_line(r#"{"cmd":"reconnect"}"#);
+    client.wait_event(|v| is_state(v, "ready"));
+    let (status, err) = client.finish();
+    assert_eq!(status.code(), Some(0), "{err}");
+}
+
+#[test]
+fn approver_client_usage_errors_exit_2() {
+    let root = TestRoot::new();
+    for args in [
+        &["--name", "Bad Name", "--init-seed-stdin"][..],
+        &["--name", "t", "--ssh=-oProxyCommand=x", "--init-seed-stdin"],
+        &[
+            "--name",
+            "t",
+            "--ssh",
+            "box",
+            "--remote-bin",
+            "pvault;id",
+            "--init-seed-stdin",
+        ],
+        // clap-level conflicts.
+        &["--name", "t"],
+        &["--name", "t", "--key", "k", "--init-seed-stdin"],
+        &["--name", "t", "--remote-bin", "pvault", "--init-seed-stdin"],
+        &[
+            "--name",
+            "t",
+            "--key-password-file",
+            "p",
+            "--init-seed-stdin",
+        ],
+    ] {
+        let out = pvault(&root)
+            .arg("approver-client")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+}
+
+#[test]
+fn approver_client_ssh_dispatches_without_home() {
+    // `--ssh` needs no `HOME` / vault: a bad name is still a usage error
+    // (not a path-resolution failure).
+    let out = Command::new(BIN)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .args([
+            "approver-client",
+            "--name",
+            "Bad",
+            "--ssh",
+            "box",
+            "--init-seed-stdin",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Without `--ssh`, path resolution runs first.
+    let out = Command::new(BIN)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .args(["approver-client", "--name", "t", "--init-seed-stdin"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

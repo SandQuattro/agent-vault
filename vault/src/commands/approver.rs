@@ -1,15 +1,17 @@
-//! `pvault approver keygen | pubkey-from-seed | add | list | rm` and the
-//! `pvault approver-stdio` SSH relay.
+//! `pvault approver keygen | pubkey-from-seed | add | list | rm`, the
+//! `pvault approver-stdio` SSH relay and the `pvault approver-client` NDJSON
+//! front-end of the approver engine.
 //!
 //! Key files follow the rules of [`crate::approver::key`]: `.ppk` (`0644`),
 //! `.psk` / `.seed` (`0600`), never overwritten. `add` / `rm` edit
 //! `policy.toml` line-wise (like `pvault tool`) and re-sign it.
 
 use std::ffi::OsString;
-use std::io::{BufRead as _, Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::mpsc;
 
 use pentimento_core::{
@@ -18,12 +20,23 @@ use pentimento_core::{
 };
 use zeroize::Zeroizing;
 
+use crate::approver::engine::{
+    spawn_engine, validate_remote_bin, validate_ssh_target, EngineCmd, EngineConfig, EngineEvent,
+    Transport,
+};
 use crate::approver::key::{
     fingerprint_of, generate_approver_key, parse_seed_hex, read_new_key_password, write_psk_file,
     write_public_key_file, write_seed_file,
 };
+use crate::approver::key::{load_approver_key, KeyLoadOptions};
+use crate::approver::ndjson::{
+    event_line, parse_command, NdjsonCmd, FIRST_COMMAND_MUST_BE_INIT, INIT_ALREADY_RECEIVED,
+    INVALID_COMMAND,
+};
 use crate::approver::wire::is_valid_approver_name;
-use crate::cli::{ApproverAddArgs, ApproverCmd, ApproverKeygenArgs, ApproverRmArgs};
+use crate::cli::{
+    ApproverAddArgs, ApproverClientArgs, ApproverCmd, ApproverKeygenArgs, ApproverRmArgs,
+};
 use crate::commands::tool::{
     authed_client, is_blank_or_comment, load_base, parse_policy, parse_table, scan_lines,
     sign_and_report, toml_str, verified_base,
@@ -465,6 +478,232 @@ pub fn run_stdio(paths: &PvPaths) -> ! {
     let _ = std::io::stdout().flush();
     let _ = stream.shutdown(Shutdown::Both);
     std::process::exit(code)
+}
+
+/// Upper bound on one NDJSON command line.
+const MAX_CMD_LINE: usize = 64 * 1024;
+/// Default `--remote-bin`.
+const DEFAULT_REMOTE_BIN: &str = "pvault";
+
+/// One stdin line of `approver-client`.
+enum CmdLine {
+    /// The line without its `\n` (zeroized on drop: it may hold the seed).
+    Text(Zeroizing<Vec<u8>>),
+    /// Longer than [`MAX_CMD_LINE`]; consumed up to its newline.
+    TooLong,
+}
+
+/// Reads one line; `Ok(None)` at EOF.
+fn read_cmd_line(r: &mut impl BufRead) -> std::io::Result<Option<CmdLine>> {
+    let mut buf = Zeroizing::new(Vec::with_capacity(256));
+    let n = r
+        .by_ref()
+        .take(MAX_CMD_LINE as u64 + 1)
+        .read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+        return Ok(Some(CmdLine::Text(buf)));
+    }
+    if buf.len() <= MAX_CMD_LINE {
+        // Final line without a newline.
+        return Ok(Some(CmdLine::Text(buf)));
+    }
+    loop {
+        let avail = r.fill_buf()?;
+        if avail.is_empty() {
+            break;
+        }
+        if let Some(i) = avail.iter().position(|&b| b == b'\n') {
+            r.consume(i + 1);
+            break;
+        }
+        let len = avail.len();
+        r.consume(len);
+    }
+    Ok(Some(CmdLine::TooLong))
+}
+
+/// Parses a stdin line into a command (`Err` = the `error` event to print).
+#[allow(clippy::result_large_err)]
+fn parse_cmd_line(line: &CmdLine) -> Result<NdjsonCmd, EngineEvent> {
+    match line {
+        CmdLine::Text(bytes) => std::str::from_utf8(bytes)
+            .map_err(|_| EngineEvent::Error {
+                message: INVALID_COMMAND.to_owned(),
+            })
+            .and_then(parse_command),
+        CmdLine::TooLong => Err(EngineEvent::Error {
+            message: INVALID_COMMAND.to_owned(),
+        }),
+    }
+}
+
+/// Prints one NDJSON event line and flushes; `false` if stdout is gone.
+fn print_event(ev: &EngineEvent) -> bool {
+    let line = event_line(ev);
+    let mut out = std::io::stdout().lock();
+    out.write_all(line.as_bytes())
+        .and_then(|()| out.flush())
+        .is_ok()
+}
+
+fn error_event(message: &str) -> EngineEvent {
+    EngineEvent::Error {
+        message: message.to_owned(),
+    }
+}
+
+/// The key from the first stdin line (`--init-seed-stdin`). Failures print
+/// an `error` event and return exit code 1.
+fn key_from_init_line() -> Result<SigningSecretKey, ExitCode> {
+    let first = read_cmd_line(&mut std::io::stdin().lock());
+    let fail = |message: &str| {
+        print_event(&error_event(message));
+        Err(ExitCode::from(1))
+    };
+    let line = match first {
+        Ok(Some(line)) => line,
+        Ok(None) => return fail(FIRST_COMMAND_MUST_BE_INIT),
+        Err(e) => {
+            eprintln!("pvault: io_error: cannot read stdin: {e}");
+            return Err(ExitCode::from(1));
+        }
+    };
+    match parse_cmd_line(&line) {
+        Ok(NdjsonCmd::Init { seed_hex }) => match parse_seed_hex(&seed_hex) {
+            Ok(seed) => Ok(SigningSecretKey::from_seed(
+                SigningAlgorithm::MlDsa87,
+                *seed,
+            )),
+            Err(e) => fail(&e.message),
+        },
+        _ => fail(FIRST_COMMAND_MUST_BE_INIT),
+    }
+}
+
+/// Forwards stdin commands to the engine until EOF, then shuts it down.
+fn stdin_loop(handle: &crate::approver::engine::EngineHandle) {
+    let mut stdin = std::io::stdin().lock();
+    loop {
+        let line = match read_cmd_line(&mut stdin) {
+            Ok(Some(line)) => line,
+            Ok(None) | Err(_) => break,
+        };
+        let cmd = match parse_cmd_line(&line) {
+            Ok(NdjsonCmd::Approve { id }) => EngineCmd::Approve(id),
+            Ok(NdjsonCmd::Deny { id }) => EngineCmd::Deny(id),
+            Ok(NdjsonCmd::Reconnect) => EngineCmd::Reconnect,
+            Ok(NdjsonCmd::Init { .. }) => {
+                print_event(&error_event(INIT_ALREADY_RECEIVED));
+                continue;
+            }
+            Err(ev) => {
+                print_event(&ev);
+                continue;
+            }
+        };
+        if handle.send(cmd).is_err() {
+            return;
+        }
+    }
+    let _ = handle.send(EngineCmd::Shutdown);
+}
+
+/// `pvault approver-client`: runs the approver engine with NDJSON events on
+/// stdout and commands on stdin. `paths` is `None` with `--ssh` (dispatched
+/// before path resolution).
+///
+/// Exit codes: `0` on stdin EOF, `1` on a fatal error (bad key, bad `init`),
+/// `2` on a usage error (invalid name, SSH target or remote binary).
+pub fn run_client(args: &ApproverClientArgs, paths: Option<&PvPaths>) -> ExitCode {
+    let usage = |message: &str| {
+        eprintln!("pvault: usage: {message}");
+        ExitCode::from(2)
+    };
+    let fatal = |e: &PvError| {
+        eprintln!("pvault: {}: {}", e.code.as_str(), e.message);
+        ExitCode::from(1)
+    };
+    if !is_valid_approver_name(&args.name) {
+        return usage(&format!(
+            "approver name '{}' must match ^[a-z0-9][a-z0-9_-]{{0,63}}$",
+            tty::escape_display(&args.name)
+        ));
+    }
+    let transport = match (&args.ssh, paths) {
+        (Some(target), _) => {
+            let remote_bin = args
+                .remote_bin
+                .clone()
+                .unwrap_or_else(|| DEFAULT_REMOTE_BIN.to_owned());
+            if let Err(e) =
+                validate_ssh_target(target).and_then(|()| validate_remote_bin(&remote_bin))
+            {
+                return usage(&e.message);
+            }
+            Transport::Ssh {
+                target: target.clone(),
+                remote_bin,
+            }
+        }
+        (None, Some(paths)) => match std::env::current_exe() {
+            Ok(exe) => Transport::Local {
+                paths: paths.clone(),
+                expected_daemon_exe: Some(exe),
+            },
+            Err(e) => {
+                return fatal(&PvError::new(
+                    ErrorCode::IoError,
+                    format!("cannot locate own executable: {e}"),
+                ))
+            }
+        },
+        (None, None) => return usage("approver-client without --ssh needs PVAULT_HOME"),
+    };
+    let key = match &args.key {
+        Some(path) => {
+            let opts = KeyLoadOptions::from_env(args.key_password_file.clone(), true);
+            match load_approver_key(path, &opts) {
+                Ok(key) => key,
+                Err(e) => return fatal(&e),
+            }
+        }
+        None => match key_from_init_line() {
+            Ok(key) => key,
+            Err(code) => return code,
+        },
+    };
+    let cfg = EngineConfig {
+        name: args.name.clone(),
+        transport,
+    };
+    let (handle, events) = match spawn_engine(cfg, key) {
+        Ok(engine) => engine,
+        Err(e) if e.code == ErrorCode::Usage => return usage(&e.message),
+        Err(e) => return fatal(&e),
+    };
+    let stdin_handle = handle.clone();
+    if let Err(e) = std::thread::Builder::new()
+        .name("pvault-client-stdin".into())
+        .spawn(move || stdin_loop(&stdin_handle))
+    {
+        let _ = handle.send(EngineCmd::Shutdown);
+        return fatal(&PvError::new(
+            ErrorCode::IoError,
+            format!("cannot spawn thread: {e}"),
+        ));
+    }
+    // Ends once the engine stops (after stdin EOF sends `Shutdown`).
+    for ev in events {
+        if !print_event(&ev) {
+            let _ = handle.send(EngineCmd::Shutdown);
+            return ExitCode::from(1);
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 /// `pvault approver ...` entry point (after path resolution).

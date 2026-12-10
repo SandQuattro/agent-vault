@@ -39,7 +39,7 @@ export PATH="$HOME/.pvault/bin:$PATH"
 # 3. Unlock the vault (auto-starts pvaultd; default TTL 8h)
 pvault unlock --ttl 4h
 
-# 4. Run 17 security & hygiene checks
+# 4. Run 18 security & hygiene checks
 pvault doctor
 
 # 5. Store a secret (hidden TTY prompt, or pipe with --stdin)
@@ -83,6 +83,54 @@ pvault watch
 
 - **Mode H (host, same UID):** prevents accidental secret exposure in `.env`, agent `env`, and transcripts, and gates risky commands. It is **not** a hard security boundary against a prompt-injected agent with shell access running under your own UID. `pvault doctor` states this upfront.
 - **Mode C (container / sandbox):** configure `[[agent_sockets]]` in `~/.pvault/policy.toml` and mount **only** `~/.pvault/run/sockets/<name>:/run/pvault` into the container. The agent cannot reach `admin.sock`, `vault.pv`, host `/proc`, or files outside the mapped workspace.
+
+---
+
+## Remote approvals
+
+Approvals no longer need the master password on the daemon host. `pvaultd` listens on a third Unix socket, `~/.pvault/run/approver.sock` (mode `0600`, same-UID peers only, no network port). An **approver** is an ML-DSA-87 key listed under `[[approvers]]` in the signed global policy. On that socket it can only `status`, list and watch pending approvals, and sign approve/deny decisions. It cannot unlock, lock or stop the daemon, read secrets, or change policy. Each decision signature covers the approval id, both session nonces and a digest of the exact details shown, so it cannot be replayed or attached to different details. Re-signing the policy closes every approver stream at once, and locking the vault ends them too. The audit log and `pvault watch` record who resolved each approval (`by approver:<name>`).
+
+```bash
+# Key pair: <prefix>.ppk (public, 0644) + <prefix>.psk (password-encrypted, 0600),
+# or <prefix>.seed (raw, 0600) with --no-password for headless clients.
+pvault approver keygen --out ~/keys/laptop
+
+# Register it (re-signs policy.toml). --notify-only: may watch, never resolve.
+# --tools gh,glab: sees and resolves only those tools.
+pvault approver add laptop --pubkey ~/keys/laptop.ppk --tools gh
+pvault approver list          # name, fingerprint, notify_only, tools (* = all)
+pvault approver rm laptop
+
+# Public key from a raw 64-hex seed on stdin (needs no vault or daemon)
+pvault approver pubkey-from-seed < seed.hex > laptop.ppk
+```
+
+`pvault approver-client` runs the reusable approver engine and speaks NDJSON: one event per stdout line (`state`, `status`, `snapshot`, `requested`, `resolved`, `result`, `error`) and one command per stdin line (`{"cmd":"approve","id":"K7Q2M9XD"}`, `deny`, `reconnect`). It reconnects with backoff, polls while the vault is locked, and refuses to approve details the daemon had to truncate (deny still works). It exits `0` when stdin closes.
+
+```bash
+# On the daemon host
+pvault approver-client --name laptop --key ~/keys/laptop.seed
+
+# From another machine: the engine runs locally and reaches the server through
+# `ssh -T -o BatchMode=yes … <host> pvault approver-stdio`, a frame relay that never
+# parses or logs message bodies. The key never leaves this machine.
+pvault approver-client --name laptop --ssh me@server --key ~/keys/laptop.psk
+# --remote-bin <path> if pvault is not on the remote PATH; --init-seed-stdin reads the
+# key as the first stdin line {"cmd":"init","seed_hex":"<64 hex>"} instead of --key.
+```
+
+**Where to keep approver keys.** `pvault doctor` warns about any approver with `notify_only = false` and no `tools` list.
+
+| Deployment | Key stored on the daemon host (e.g. a chat bot bridge) | Key kept off-host (e.g. a laptop over `--ssh`) |
+|---|---|---|
+| Mode H (default) | watch only: policy `notify_only = true` (a same-UID agent can read the key and approve itself) | approve |
+| Mode C | approve, scoped with `tools` | approve |
+
+**Approval timeout.** The default `approval_timeout_secs` is now **180 s** (was 60 s), and the allowed range is `5..=1800`. A policy that omits the setting gets 180 s after upgrading.
+
+**Downgrades.**
+- An older `pvaultd` rejects a policy that has `[[approvers]]` or a timeout above 600 s. It fails closed: every exec is denied. Remove those entries and re-sign before downgrading.
+- An older `pvault audit verify` rejects audit lines that carry the new `approver` field. Verify with the new binary.
 
 ---
 

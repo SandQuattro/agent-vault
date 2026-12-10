@@ -9,7 +9,9 @@ compile_error!("pentimento-agent-vault supports only unix targets (Linux, macOS)
 
 pub mod approver {
     //! Remote approver protocol shared by the daemon and approver clients.
+    pub mod engine;
     pub mod key;
+    pub mod ndjson;
     pub mod wire;
 }
 pub mod audit;
@@ -137,6 +139,19 @@ pub fn run(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                     }
                 };
             }
+            if let cli::Command::ApproverClient(a) = &cli.command {
+                // With `--ssh` it needs no local `HOME` or vault.
+                if a.ssh.is_some() {
+                    return commands::approver::run_client(a, None);
+                }
+                return match PvPaths::resolve() {
+                    Ok(paths) => commands::approver::run_client(a, Some(&paths)),
+                    Err(err) => {
+                        eprintln!("pvault: {}: {}", err.code.as_str(), err.message);
+                        ExitCode::from(1)
+                    }
+                };
+            }
             if matches!(cli.command, cli::Command::Doctor) {
                 return match PvPaths::resolve().and_then(|paths| commands::doctor::run(&paths)) {
                     Ok(code) => code,
@@ -182,6 +197,10 @@ pub fn run(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                 cli::Command::Doctor => {
                     Err(PvError::new(ErrorCode::Usage, "doctor not dispatched"))
                 }
+                cli::Command::ApproverClient(_) => Err(PvError::new(
+                    ErrorCode::Usage,
+                    "approver-client not dispatched",
+                )),
             });
             match result {
                 Ok(()) => ExitCode::SUCCESS,

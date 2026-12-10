@@ -98,7 +98,8 @@ pub enum Command {
         cmd: InboxCmd,
     },
     /// Audit the local setup (file modes, daemon binary, shims, tool pins,
-    /// KDF, signer, manifests, audit generations). Exits 1 on any failure.
+    /// KDF, signer, manifests, audit generations, approvers). Exits 1 on any
+    /// failure.
     Doctor,
     /// Manage remote approver keys and the `[[approvers]]` of the signed
     /// global policy.
@@ -109,6 +110,46 @@ pub enum Command {
     /// Relay whole control frames between stdin/stdout and `approver.sock`
     /// (the remote end of `approver-client --ssh`).
     ApproverStdio,
+    /// Run the approver engine: NDJSON events on stdout, commands on stdin
+    /// (used by the macOS menu bar app and for scripting).
+    ApproverClient(ApproverClientArgs),
+}
+
+/// Arguments for `pvault approver-client`.
+#[derive(Debug, clap::Args)]
+pub struct ApproverClientArgs {
+    /// Approver name (`^[a-z0-9][a-z0-9_-]{0,63}$`).
+    #[arg(long)]
+    pub name: String,
+    /// Reach the daemon through `ssh <TARGET> <REMOTE_BIN> approver-stdio`
+    /// instead of the local `approver.sock`.
+    #[arg(long, value_name = "TARGET")]
+    pub ssh: Option<String>,
+    /// `pvault` on the SSH host (default `pvault`).
+    #[arg(long, requires = "ssh", value_name = "PATH")]
+    pub remote_bin: Option<String>,
+    /// Approver key file (`.seed` or `.psk`).
+    #[arg(
+        long,
+        conflicts_with = "init_seed_stdin",
+        required_unless_present = "init_seed_stdin",
+        value_name = "PATH"
+    )]
+    pub key: Option<PathBuf>,
+    /// File holding the `.psk` password.
+    // `conflicts_with` too: clap drops `requires` when the required `--key`
+    // itself conflicts with a present `--init-seed-stdin`.
+    #[arg(
+        long,
+        requires = "key",
+        conflicts_with = "init_seed_stdin",
+        value_name = "PATH"
+    )]
+    pub key_password_file: Option<PathBuf>,
+    /// Read the key as the first stdin line:
+    /// `{"cmd":"init","seed_hex":"<64 lowercase hex>"}`.
+    #[arg(long)]
+    pub init_seed_stdin: bool,
 }
 
 /// `pvault approver` subcommands.
@@ -1134,5 +1175,73 @@ mod tests {
         ));
         assert!(parse(&["pvault", "approver-stdio", "x"]).is_err());
         assert!(parse(&["pvault", "approver"]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_approver_client() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args).map(|c| c.command);
+        let Command::ApproverClient(a) = parse(&[
+            "pvault",
+            "approver-client",
+            "--name",
+            "mac",
+            "--key",
+            "k.seed",
+        ])
+        .unwrap() else {
+            panic!("expected approver-client")
+        };
+        assert_eq!(a.name, "mac");
+        assert_eq!(a.key, Some(PathBuf::from("k.seed")));
+        assert!(a.ssh.is_none() && a.remote_bin.is_none() && a.key_password_file.is_none());
+        assert!(!a.init_seed_stdin);
+        let Command::ApproverClient(a) = parse(&[
+            "pvault",
+            "approver-client",
+            "--name",
+            "mac",
+            "--ssh",
+            "me@box",
+            "--remote-bin",
+            "/opt/pvault",
+            "--init-seed-stdin",
+        ])
+        .unwrap() else {
+            panic!("expected approver-client")
+        };
+        assert_eq!(a.ssh.as_deref(), Some("me@box"));
+        assert_eq!(a.remote_bin.as_deref(), Some("/opt/pvault"));
+        assert!(a.init_seed_stdin && a.key.is_none());
+        let Command::ApproverClient(a) = parse(&[
+            "pvault",
+            "approver-client",
+            "--name",
+            "mac",
+            "--key",
+            "k.psk",
+            "--key-password-file",
+            "pw",
+        ])
+        .unwrap() else {
+            panic!("expected approver-client")
+        };
+        assert_eq!(a.key_password_file, Some(PathBuf::from("pw")));
+        for bad in [
+            &["--name", "mac"][..],
+            &["--key", "k"],
+            &["--name", "mac", "--key", "k", "--init-seed-stdin"],
+            &["--name", "mac", "--remote-bin", "x", "--key", "k"],
+            &[
+                "--name",
+                "mac",
+                "--key-password-file",
+                "p",
+                "--init-seed-stdin",
+            ],
+        ] {
+            let mut args = vec!["pvault", "approver-client"];
+            args.extend_from_slice(bad);
+            assert!(parse(&args).is_err(), "{bad:?}");
+        }
     }
 }

@@ -130,6 +130,7 @@ pub fn collect_checks(ctx: &DoctorContext) -> Vec<Check> {
         check_signer_fingerprint(ctx),
         check_project_manifests(ctx),
         check_audit_generation(&ctx.paths),
+        check_approvers(ctx),
     ]
 }
 
@@ -376,6 +377,7 @@ fn check_file_modes(paths: &PvPaths) -> Check {
         paths.audit_log(),
         paths.admin_sock(),
         paths.agent_sock(),
+        paths.approver_sock(),
         paths.pidfile(),
     ];
     // Named Mode C socket directories and their sockets.
@@ -478,6 +480,40 @@ fn with_policy(
         Some(p) => f(name, p),
         None => check(CheckLevel::Warn, name, "skipped: no readable policy.toml"),
     }
+}
+
+/// `[[approvers]]` able to approve every tool (`notify_only = false`, empty
+/// `tools`) are a Mode H risk: an agent that reads such a key file can
+/// approve its own requests.
+fn check_approvers(ctx: &DoctorContext) -> Check {
+    with_policy("approvers", ctx.policy.as_ref(), |name, policy| {
+        let unscoped: Vec<String> = policy
+            .approvers
+            .iter()
+            .filter(|a| !a.notify_only && a.tools.is_empty())
+            .map(|a| esc(&a.name))
+            .collect();
+        if unscoped.is_empty() {
+            check(
+                CheckLevel::Ok,
+                name,
+                format!(
+                    "{} approver(s); none can approve every tool",
+                    policy.approvers.len()
+                ),
+            )
+        } else {
+            check(
+                CheckLevel::Warn,
+                name,
+                format!(
+                    "approver(s) that can approve every tool: {}; in Mode H prefer \
+                     notify_only = true or a tools list (see README: Remote approvals)",
+                    unscoped.join(", ")
+                ),
+            )
+        }
+    })
 }
 
 /// `exec` and the optional `interpreter` of every tool.
@@ -960,7 +996,7 @@ mod tests {
     use crate::audit::{AuditEvent, AuditFields, AuditLog, MacKey};
     use crate::ipc::proto::StatusInfo;
     use crate::policy::presets::PresetName;
-    use crate::policy::schema::{ArgRules, ExecMode, HomeMode, ToolRule};
+    use crate::policy::schema::{ApproverEntry, ArgRules, ExecMode, HomeMode, ToolRule};
     use crate::vault::store::MlockState;
     use pentimento_core::{
         encode_signing_public_key_armored, format_fingerprint, SigningAlgorithm, SigningSecretKey,
@@ -1414,6 +1450,7 @@ mod tests {
                 "signer_fingerprint",
                 "project_manifests",
                 "audit_generation",
+                "approvers",
             ]
         );
         let c = find(&collect_checks(&ctx), "project_manifests").clone();
@@ -1466,5 +1503,87 @@ mod tests {
             find(&collect_checks(&ctx), "daemon_binary").level,
             CheckLevel::Ok
         );
+    }
+
+    fn approver(name: &str, notify_only: bool, tools: &[&str]) -> ApproverEntry {
+        ApproverEntry {
+            name: name.into(),
+            pubkey: String::new(),
+            notify_only,
+            tools: tools.iter().map(|t| (*t).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn approvers_check_skipped_without_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = ctx_at(&tmp.path().join("pv"));
+        let c = find(&collect_checks(&ctx), "approvers").clone();
+        assert_eq!(c.level, CheckLevel::Warn, "{c:?}");
+        assert_eq!(c.detail, "skipped: no readable policy.toml");
+    }
+
+    #[test]
+    fn approvers_check_ok_for_scoped_or_notify_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = ctx_at(&tmp.path().join("pv"));
+        ctx.policy = Some(policy(vec![]));
+        let c = find(&collect_checks(&ctx), "approvers").clone();
+        assert_eq!(c.level, CheckLevel::Ok, "{c:?}");
+        assert_eq!(c.detail, "0 approver(s); none can approve every tool");
+
+        let mut p = policy(vec![]);
+        p.approvers = vec![
+            approver("tg", true, &[]),
+            approver("mac", false, &["gh"]),
+            approver("phone", true, &["gh", "glab"]),
+        ];
+        ctx.policy = Some(p);
+        let c = find(&collect_checks(&ctx), "approvers").clone();
+        assert_eq!(c.level, CheckLevel::Ok, "{c:?}");
+        assert_eq!(c.detail, "3 approver(s); none can approve every tool");
+    }
+
+    #[test]
+    fn approvers_check_warns_for_unscoped_approvers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = ctx_at(&tmp.path().join("pv"));
+        let mut p = policy(vec![]);
+        p.approvers = vec![
+            approver("mac", false, &[]),
+            approver("tg", true, &[]),
+            approver("phone", false, &["gh"]),
+            approver("laptop", false, &[]),
+        ];
+        ctx.policy = Some(p);
+        let c = find(&collect_checks(&ctx), "approvers").clone();
+        assert_eq!(c.level, CheckLevel::Warn, "{c:?}");
+        assert!(c.detail.contains("mac, laptop"), "{c:?}");
+        assert!(
+            !c.detail.contains("tg") && !c.detail.contains("phone"),
+            "{c:?}"
+        );
+        assert!(
+            c.detail.contains(
+                "in Mode H prefer notify_only = true or a tools list (see README: Remote approvals)"
+            ),
+            "{c:?}"
+        );
+        assert!(!c.detail.contains('\n'));
+    }
+
+    #[test]
+    fn file_modes_includes_approver_sock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = ctx_at(&tmp.path().join("pv"));
+        ctx.paths.ensure_layout().unwrap();
+        let sock = ctx.paths.approver_sock();
+        write_mode(&sock, b"", 0o600);
+        let c = find(&collect_checks(&ctx), "file_modes").clone();
+        assert_eq!(c.level, CheckLevel::Ok, "{c:?}");
+        chmod(&sock, 0o666);
+        let c = find(&collect_checks(&ctx), "file_modes").clone();
+        assert_eq!(c.level, CheckLevel::Fail, "{c:?}");
+        assert!(c.detail.contains("approver.sock"), "{c:?}");
     }
 }
