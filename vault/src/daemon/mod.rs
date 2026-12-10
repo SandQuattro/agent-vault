@@ -277,6 +277,20 @@ pub(crate) fn verify_global_policy_pv(
     shared: &DaemonShared,
     st: &mut UnlockedState,
 ) -> PvResult<Result<Arc<GlobalPolicy>, Denial>> {
+    Ok(verify_global_policy_pv_with_bytes(shared, st)?.map(|(gp, _, _)| gp))
+}
+
+/// A verified global policy with a copy of its `policy.toml` bytes and its
+/// pair digest.
+pub(crate) type VerifiedGlobalPolicy = (Arc<GlobalPolicy>, Vec<u8>, [u8; 32]);
+
+/// [`verify_global_policy_pv`] that also returns a copy of the verified
+/// `policy.toml` bytes and the pair digest, both from its single
+/// [`read_policy_pair`].
+pub(crate) fn verify_global_policy_pv_with_bytes(
+    shared: &DaemonShared,
+    st: &mut UnlockedState,
+) -> PvResult<Result<VerifiedGlobalPolicy, Denial>> {
     let invalid = |msg: String| denial(DenyCode::PolicySignatureInvalid, msg);
     let paths = &shared.paths;
     let pair = match read_policy_pair(
@@ -328,7 +342,7 @@ pub(crate) fn verify_global_policy_pv(
         persist_body(shared, st, &body)?;
     }
     accept_global(shared, st, digest);
-    Ok(Ok(policy))
+    Ok(Ok((policy, file_bytes.to_vec(), digest)))
 }
 
 /// Records `digest` (whose parsed global policy the caller has already put

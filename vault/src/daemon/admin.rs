@@ -135,7 +135,7 @@ fn err(code: ErrorCode, message: &str) -> PvError {
 }
 
 /// `admin_auth` fields: `decision` plus, when denied, the failure `code`.
-fn auth_fields(denied_code: Option<ErrorCode>) -> AuditFields {
+pub(crate) fn auth_fields(denied_code: Option<ErrorCode>) -> AuditFields {
     AuditFields {
         decision: Some(
             if denied_code.is_some() {
@@ -158,17 +158,23 @@ fn secret_fields(name: &str) -> AuditFields {
     }
 }
 
-/// `workspace: <scope>` (plus `code`) for policy events.
-fn policy_fields(scope: &str, code: Option<&str>) -> AuditFields {
+/// `workspace: <scope>` (plus `code`) for policy events; `socket` names the
+/// session a change came from (`None` for CLI / admin callers).
+pub(crate) fn policy_fields(
+    scope: &str,
+    code: Option<&str>,
+    source_socket: Option<&str>,
+) -> AuditFields {
     AuditFields {
         workspace: Some(scope.to_owned()),
         code: code.map(str::to_owned),
+        socket: source_socket.map(str::to_owned),
         ..AuditFields::default()
     }
 }
 
 /// The [`ErrorCode`] with the same wire string as a deny code.
-fn deny_error_code(code: DenyCode) -> ErrorCode {
+pub(crate) fn deny_error_code(code: DenyCode) -> ErrorCode {
     ErrorCode::ALL
         .iter()
         .copied()
@@ -176,7 +182,7 @@ fn deny_error_code(code: DenyCode) -> ErrorCode {
         .unwrap_or(ErrorCode::PolicyInvalid)
 }
 
-fn denial_err(d: Denial) -> PvError {
+pub(crate) fn denial_err(d: Denial) -> PvError {
     PvError::new(deny_error_code(d.code), d.message)
 }
 
@@ -201,12 +207,16 @@ fn status_view(s: InboxStatus) -> InboxStatusView {
 
 /// A candidate held between `policy_sign` and `policy_commit` on one admin
 /// connection.
-struct PendingPolicySign {
+pub(crate) struct PendingPolicySign {
     scope: PolicyScope,
-    candidate_bytes: Vec<u8>,
-    candidate_digest: [u8; 32],
-    version: u64,
+    pub(crate) candidate_bytes: Vec<u8>,
+    pub(crate) candidate_digest: [u8; 32],
+    pub(crate) version: u64,
     parsed: ParsedPolicy,
+    /// `accepted[scope]` when the candidate was previewed.
+    base_accepted_digest: Option<[u8; 32]>,
+    /// The scope's stored counter when the candidate was previewed.
+    base_counter: u64,
 }
 
 /// Serves one admin connection. Every error closes the connection.
@@ -242,15 +252,15 @@ fn is_approver_msg(msg: &ClientMsg) -> bool {
 }
 
 /// Whether the connection stays open after a request.
-enum Flow {
+pub(crate) enum Flow {
     Continue,
     Close,
 }
 
-struct AdminConn<'a> {
-    shared: &'a Arc<DaemonShared>,
+pub(crate) struct AdminConn<'a> {
+    pub(crate) shared: &'a Arc<DaemonShared>,
     reader: FrameReader,
-    authenticated: bool,
+    pub(crate) authenticated: bool,
     pending_challenge: Option<[u8; 32]>,
     pending_sign: Option<PendingPolicySign>,
 }
@@ -414,15 +424,15 @@ impl AdminConn<'_> {
         Ok(RootKey::from_bytes(*root))
     }
 
-    fn rate_check(&self) -> Result<(), u64> {
+    pub(crate) fn rate_check(&self) -> Result<(), u64> {
         lock_ignore_poison(&self.shared.rate_limiter).check(Instant::now())
     }
 
-    fn record_failure(&self) {
+    pub(crate) fn record_failure(&self) {
         lock_ignore_poison(&self.shared.rate_limiter).record_failure(Instant::now());
     }
 
-    fn record_success(&self) {
+    pub(crate) fn record_success(&self) {
         lock_ignore_poison(&self.shared.rate_limiter).record_success();
     }
 
@@ -888,7 +898,7 @@ impl AdminConn<'_> {
     }
 
     /// Audits a rate-limited attempt and replies `rate_limited`.
-    fn rate_limited(&self, w: &mut UnixStream, retry_after_secs: u64) -> PvResult<Flow> {
+    pub(crate) fn rate_limited(&self, w: &mut UnixStream, retry_after_secs: u64) -> PvResult<Flow> {
         audit_event(
             self.shared,
             AuditEvent::AdminAuth,
@@ -1130,7 +1140,7 @@ impl AdminConn<'_> {
                         self.shared,
                         st,
                         AuditEvent::PolicyReject,
-                        &policy_fields(SCOPE_GLOBAL, Some(d.code.as_str())),
+                        &policy_fields(SCOPE_GLOBAL, Some(d.code.as_str()), None),
                     )?;
                     None
                 }
@@ -1307,6 +1317,12 @@ impl AdminConn<'_> {
         let shared = self.shared;
         let pending = self.pending_for(digest)?;
         let sig_text = with_unlocked(shared, |st| {
+            check_pending_base(st, pending).map_err(|e| {
+                conflict_message(
+                    e,
+                    "the policy changed since this candidate was previewed; re-run the command",
+                )
+            })?;
             sign_policy(
                 &st.signing_key,
                 &pending.scope,
@@ -1325,7 +1341,16 @@ impl AdminConn<'_> {
     fn policy_commit(&mut self, w: &mut UnixStream, digest: &str) -> PvResult<Flow> {
         let shared = self.shared;
         let pending = self.pending_for(digest)?;
-        let global = with_unlocked(shared, |st| commit_policy(shared, st, pending))?;
+        let global = with_unlocked(shared, |st| {
+            check_pending_base(st, pending).map_err(|e| {
+                conflict_message(
+                    e,
+                    "the policy changed before this commit was recorded; \
+                     run pvault policy verify (and sign again if it fails)",
+                )
+            })?;
+            commit_policy(shared, st, pending, None)
+        })?;
         self.pending_sign = None;
         // `state` is released: rebind the named sockets for the new global
         // policy. The commit itself already succeeded, so a socket that
@@ -1370,7 +1395,7 @@ impl AdminConn<'_> {
                 shared,
                 st,
                 AuditEvent::PolicyUnpin,
-                &policy_fields(&scope_str, None),
+                &policy_fields(&scope_str, None, None),
             )
         })?;
         write_control(w, &DaemonMsg::Ok)?;
@@ -1392,7 +1417,7 @@ fn require_global(
 }
 
 /// Validates a `policy_sign` candidate and builds its preview.
-fn prepare_policy_sign(
+pub(crate) fn prepare_policy_sign(
     shared: &DaemonShared,
     st: &mut UnlockedState,
     scope: PolicyScope,
@@ -1435,6 +1460,7 @@ fn prepare_policy_sign(
             format!("candidate version {version} is not newer than the committed version {stored}"),
         ));
     }
+    let base_accepted_digest = st.accepted.get(&scope_str).copied();
     let baseline = accepted_policy(st, &scope_str);
     let (summary, diff) = match (&parsed, baseline.as_deref()) {
         (ParsedPolicy::Global(new), old) => {
@@ -1477,19 +1503,50 @@ fn prepare_policy_sign(
             candidate_digest,
             version,
             parsed,
+            base_accepted_digest,
+            base_counter: stored,
         },
         preview,
     ))
+}
+
+/// `policy_conflict` unless the scope's accepted digest and stored counter
+/// still equal those recorded when `pending` was previewed (`None → Some`
+/// counts as a change). The caller holds `state`.
+pub(crate) fn check_pending_base(st: &UnlockedState, pending: &PendingPolicySign) -> PvResult<()> {
+    let scope_str = pending.scope.as_scope_string();
+    let stored = VaultBody::decode(st.body.as_slice())?
+        .counter(&scope_str)
+        .map_or(0, |c| c.version);
+    if st.accepted.get(&scope_str).copied() != pending.base_accepted_digest
+        || stored != pending.base_counter
+    {
+        return Err(err(
+            ErrorCode::PolicyConflict,
+            "the policy changed since this candidate was previewed",
+        ));
+    }
+    Ok(())
+}
+
+/// Replaces the message of a `policy_conflict` error, keeping other errors.
+fn conflict_message(e: PvError, message: &str) -> PvError {
+    if e.code == ErrorCode::PolicyConflict {
+        err(ErrorCode::PolicyConflict, message)
+    } else {
+        e
+    }
 }
 
 /// Verifies the on-disk pair written for `pending`, advances its counter,
 /// accepts it and audits `policy_sign`. Returns the new policy for a
 /// `global` commit (for [`reconcile_named_sockets`] once `state` is
 /// released).
-fn commit_policy(
+pub(crate) fn commit_policy(
     shared: &DaemonShared,
     st: &mut UnlockedState,
     pending: &PendingPolicySign,
+    source_socket: Option<&str>,
 ) -> PvResult<Option<Arc<GlobalPolicy>>> {
     let scope = &pending.scope;
     let scope_str = scope.as_scope_string();
@@ -1534,7 +1591,7 @@ fn commit_policy(
         shared,
         st,
         AuditEvent::PolicySign,
-        &policy_fields(&scope_str, None),
+        &policy_fields(&scope_str, None, source_socket),
     )?;
     Ok(match &pending.parsed {
         ParsedPolicy::Global(gp) => Some(Arc::new(gp.clone())),
