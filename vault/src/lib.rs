@@ -46,10 +46,16 @@ pub mod ipc {
 pub mod paths;
 pub mod policy {
     //! Signed policy, compiled-in presets and evaluation.
+    pub mod edit;
     pub mod eval;
     pub mod presets;
     pub mod schema;
     pub mod sign;
+    pub mod toml_lines;
+}
+pub mod policy_edit {
+    //! Mac policy editor: shared JSON model.
+    pub mod model;
 }
 pub mod scrub;
 pub mod shim;
