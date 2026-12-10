@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use crate::policy::presets::PresetName;
 use crate::policy::schema::HomeMode;
+use crate::policy_edit::wire::KdfPin;
 use crate::vault::backup::RestoreKdf;
 use crate::vault::format::KdfId;
 
@@ -113,6 +114,36 @@ pub enum Command {
     /// Run the approver engine: NDJSON events on stdout, commands on stdin
     /// (used by the macOS menu bar app and for scripting).
     ApproverClient(ApproverClientArgs),
+    /// Relay whole control frames between stdin/stdout and admin.sock for a
+    /// scoped policy-edit session (the remote end of policy-client --ssh).
+    PolicyStdio,
+    /// Edit policy rules over a MAC-protected policy-edit session: NDJSON
+    /// commands on stdin, events on stdout (used by the macOS Rules window).
+    PolicyClient(PolicyClientArgs),
+    /// Evaluate one tool's effective rules and an optional argv offline
+    /// (JSON on stdin; advisory).
+    PolicyCheck,
+}
+
+/// Arguments for `pvault policy-client`.
+#[derive(Debug, clap::Args)]
+pub struct PolicyClientArgs {
+    /// Reach the daemon through `ssh <TARGET> <REMOTE_BIN> policy-stdio`
+    /// instead of the local `admin.sock`.
+    #[arg(long, value_name = "TARGET")]
+    pub ssh: Option<String>,
+    /// `pvault` on the SSH host (default `pvault`).
+    #[arg(long, requires = "ssh", value_name = "PATH")]
+    pub remote_bin: Option<String>,
+    /// Expected vault KDF parameters (`<32 lowercase hex salt>:<kdf id>`),
+    /// checked before any key derivation.
+    #[arg(long, value_name = "SALT_HEX:KDF_ID", value_parser = parse_kdf_pin_arg)]
+    pub kdf_pin: Option<KdfPin>,
+}
+
+/// Parses `--kdf-pin` (see [`crate::policy_edit::wire::parse_kdf_pin`]).
+pub fn parse_kdf_pin_arg(s: &str) -> Result<KdfPin, String> {
+    crate::policy_edit::wire::parse_kdf_pin(s).map_err(|e| e.message)
 }
 
 /// Arguments for `pvault approver-client`.
@@ -1243,5 +1274,68 @@ mod tests {
             args.extend_from_slice(bad);
             assert!(parse(&args).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn cli_parses_policy_stdio_and_check() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args).map(|c| c.command);
+        assert!(matches!(
+            parse(&["pvault", "policy-stdio"]).unwrap(),
+            Command::PolicyStdio
+        ));
+        assert!(matches!(
+            parse(&["pvault", "policy-check"]).unwrap(),
+            Command::PolicyCheck
+        ));
+        assert!(parse(&["pvault", "policy-stdio", "x"]).is_err());
+        assert!(parse(&["pvault", "policy-check", "x"]).is_err());
+        assert!(parse(&["pvault", "policy-check", "--ssh", "box"]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_policy_client() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args).map(|c| c.command);
+        let Command::PolicyClient(a) = parse(&["pvault", "policy-client"]).unwrap() else {
+            panic!("expected policy-client")
+        };
+        assert!(a.ssh.is_none() && a.remote_bin.is_none() && a.kdf_pin.is_none());
+
+        let salt = "0123456789abcdeffedcba9876543210";
+        let pin = format!("{salt}:2");
+        let Command::PolicyClient(a) = parse(&[
+            "pvault",
+            "policy-client",
+            "--ssh",
+            "me@box",
+            "--remote-bin",
+            "/opt/pvault",
+            "--kdf-pin",
+            &pin,
+        ])
+        .unwrap() else {
+            panic!("expected policy-client")
+        };
+        assert_eq!(a.ssh.as_deref(), Some("me@box"));
+        assert_eq!(a.remote_bin.as_deref(), Some("/opt/pvault"));
+        let got = a.kdf_pin.unwrap();
+        assert_eq!(got.kdf_id, 2);
+        assert_eq!(got.to_string(), pin);
+
+        let bad_pins = [
+            format!("{salt}:3"),
+            format!("{}:1", salt.to_uppercase()),
+            salt.to_owned(),
+            "zz:1".to_owned(),
+        ];
+        for bad in &bad_pins {
+            assert!(
+                parse(&["pvault", "policy-client", "--kdf-pin", bad]).is_err(),
+                "{bad}"
+            );
+        }
+        let err = parse(&["pvault", "policy-client", "--kdf-pin", "x:1"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(parse(&["pvault", "policy-client", "--remote-bin", "/opt/pvault"]).is_err());
+        assert!(parse(&["pvault", "policy-client", "extra"]).is_err());
     }
 }

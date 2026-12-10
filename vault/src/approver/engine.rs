@@ -360,8 +360,9 @@ pub fn spawn_engine(
     spawn_engine_with(connector, cfg.name, key, EngineTiming::production())
 }
 
-/// `ssh` arguments for `ssh … -- <target> <remote_bin> approver-stdio`.
-pub(crate) fn ssh_args(target: &str, remote_bin: &str) -> Vec<String> {
+/// `ssh` arguments for `ssh … -- <target> <remote_bin> <subcommand>`
+/// (`approver-stdio` or `policy-stdio`).
+pub(crate) fn ssh_args(target: &str, remote_bin: &str, subcommand: &str) -> Vec<String> {
     [
         "-T",
         "-o",
@@ -375,7 +376,7 @@ pub(crate) fn ssh_args(target: &str, remote_bin: &str) -> Vec<String> {
         "--",
         target,
         remote_bin,
-        "approver-stdio",
+        subcommand,
     ]
     .into_iter()
     .map(str::to_owned)
@@ -634,7 +635,7 @@ struct SshConnector {
     remote_bin: String,
 }
 
-fn ssh_program() -> &'static str {
+pub(crate) fn ssh_program() -> &'static str {
     if Path::new("/usr/bin/ssh").exists() {
         "/usr/bin/ssh"
     } else {
@@ -645,7 +646,7 @@ fn ssh_program() -> &'static str {
 impl Connector for SshConnector {
     fn connect(&mut self) -> PvResult<Box<dyn EngineConn>> {
         let mut child = Command::new(ssh_program())
-            .args(ssh_args(&self.target, &self.remote_bin))
+            .args(ssh_args(&self.target, &self.remote_bin, "approver-stdio"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -2189,27 +2190,33 @@ mod tests {
 
     #[test]
     fn ssh_args_exact() {
+        let prefix = [
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=15",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=2",
+            "--",
+            "me@box",
+            "pvault",
+        ];
+        for sub in ["approver-stdio", "policy-stdio"] {
+            let args = ssh_args("me@box", "pvault", sub);
+            assert_eq!(args.len(), 13);
+            assert_eq!(args[..12], prefix);
+            assert_eq!(args[12], sub);
+        }
         assert_eq!(
-            ssh_args("me@box", "pvault"),
-            [
-                "-T",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=15",
-                "-o",
-                "ServerAliveInterval=15",
-                "-o",
-                "ServerAliveCountMax=2",
-                "--",
-                "me@box",
-                "pvault",
-                "approver-stdio",
-            ]
+            ssh_args("box", "~/.pvault/bin/pvault", "approver-stdio")[10..],
+            ["box", "~/.pvault/bin/pvault", "approver-stdio"]
         );
         assert_eq!(
-            ssh_args("box", "~/.pvault/bin/pvault")[10..],
-            ["box", "~/.pvault/bin/pvault", "approver-stdio"]
+            ssh_args("box", "~/.pvault/bin/pvault", "policy-stdio")[10..],
+            ["box", "~/.pvault/bin/pvault", "policy-stdio"]
         );
     }
 
