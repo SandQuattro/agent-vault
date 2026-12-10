@@ -58,6 +58,35 @@ struct SettingsView: View {
 
                 Divider()
 
+                Text("Notifications")
+                    .font(.headline)
+
+                Text(verbatim: model.notificationStatus)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 8) {
+                    Button("Test Toast") {
+                        model.sendTestNotification()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button("Request Permission") {
+                        model.requestNotificationPermission()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button("System Settings\u{2026}") {
+                        model.openSystemNotificationSettings()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                Divider()
+
                 Text("Approver Key")
                     .font(.headline)
 

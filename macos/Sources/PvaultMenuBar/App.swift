@@ -30,6 +30,7 @@ final class AppModel: ObservableObject {
     @Published var focusedApprovalId: String?
     @Published var touchIDErrorByApprovalId: [String: String] = [:]
     @Published var copiedBanner: String?
+    @Published var notificationStatus: String = "Checking\u{2026}"
 
     var onOpenPopover: (() -> Void)?
     var onStatusAppearanceChanged: (() -> Void)?
@@ -89,6 +90,16 @@ final class AppModel: ObservableObject {
             guard let self else { return Set() }
             return Set(self.engine.pending.keys)
         }
+        notifications.onDiagnostic = { [weak self] msg in
+            Task { @MainActor [weak self] in
+                self?.engine.appendDiagnostic(msg)
+            }
+        }
+        notifications.onStatusChanged = { [weak self] status in
+            Task { @MainActor [weak self] in
+                self?.notificationStatus = status
+            }
+        }
         notifications.onReview = { [weak self] id in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -144,7 +155,23 @@ final class AppModel: ObservableObject {
 
     func startup() {
         notifications.requestPermission()
+        notifications.refreshStatus()
         loadKeyAndStartEngine(userInteractionAllowed: false, openOnboardingIfNew: true)
+    }
+
+    func requestNotificationPermission() {
+        NSApp.activate(ignoringOtherApps: true)
+        notifications.requestPermission()
+    }
+
+    func sendTestNotification() {
+        notifications.postTestNotification()
+    }
+
+    func openSystemNotificationSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     func retryKeyLoad() {
@@ -459,6 +486,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func showPopover() {
         guard let button = statusItem?.button else { return }
+        model?.notifications.refreshStatus()
         if !popover.isShown {
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         }

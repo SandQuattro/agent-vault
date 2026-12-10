@@ -457,6 +457,10 @@ final class EngineController: ObservableObject {
         }
     }
 
+    func appendDiagnostic(_ line: String) {
+        appendStderr(line)
+    }
+
     private func appendStderr(_ line: String) {
         stderrTail.append(line)
         if stderrTail.count > Self.maxStderrLines {
