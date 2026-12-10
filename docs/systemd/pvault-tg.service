@@ -1,0 +1,16 @@
+[Unit]
+Description=pvault Telegram approval bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=%h/.cargo/bin/pvault-tg run
+Restart=always
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+# Optional, only for an encrypted .psk key; the file holds PVAULT_APPROVER_KEY_PASSWORD=... and is mode 0600.
+# EnvironmentFile=%h/.config/pvault-tg/env
+
+[Install]
+WantedBy=default.target

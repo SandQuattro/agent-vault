@@ -6,18 +6,37 @@
 
 use std::io::Write as _;
 use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand, ValueEnum};
-use pentimento_agent_vault::approver::key::{
-    fingerprint_of, generate_approver_key, read_new_key_password, write_psk_file,
-    write_public_key_file, write_seed_file,
+use pentimento_agent_vault::approver::engine::{
+    spawn_engine, EngineCmd, EngineConfig, EngineEvent, Transport, HANDSHAKE_TIMEOUT_SECS,
 };
+use pentimento_agent_vault::approver::key::{
+    fingerprint_of, generate_approver_key, load_approver_key, read_new_key_password,
+    write_psk_file, write_public_key_file, write_seed_file, KeyLoadOptions,
+};
+use pentimento_agent_vault::approver::ndjson::EngineState;
 use pentimento_agent_vault::approver::wire::is_valid_approver_name;
+use pentimento_agent_vault::paths::PvPaths;
+use pentimento_agent_vault::shim::verify_daemon_peer;
 use pentimento_agent_vault::{ErrorCode, PvError, PvResult};
 use pentimento_core::crypto::symmetric::KdfProfile;
-use pvault_tg::config::{default_config_path, write_initial_config, Config, Mode};
+use pentimento_core::SigningSecretKey;
+use pvault_tg::bridge::{
+    drain_stale_updates, real_sleeper, run_coordinator, spawn_outbound_worker, spawn_poller,
+    BridgeSettings, Coordinator, CoordinatorMsg, OutboundQueue,
+};
+use pvault_tg::config::{
+    default_config_path, load_bot_token, load_config, write_initial_config, Config, Mode,
+    BOT_TOKEN_ENV,
+};
+use pvault_tg::telegram::{HttpTelegram, TelegramApi};
+use zeroize::Zeroizing;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -34,6 +53,17 @@ struct Cli {
 enum Command {
     /// Create the config dir, an approver key pair and `config.toml`.
     Init(InitArgs),
+    /// Check the config, key, bot token, Telegram and the daemon.
+    Check(ConfigArgs),
+    /// Run the bridge until terminated.
+    Run(ConfigArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct ConfigArgs {
+    /// Config file path (default: `$XDG_CONFIG_HOME/pvault-tg/config.toml`).
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -213,6 +243,204 @@ fn run_init(args: &InitArgs) -> PvResult<()> {
     Ok(())
 }
 
+fn load_key(cfg: &Config) -> PvResult<SigningSecretKey> {
+    load_approver_key(
+        &cfg.key_file,
+        &KeyLoadOptions::from_env(cfg.key_password_file.clone(), false),
+    )
+}
+
+fn env_token() -> Option<String> {
+    std::env::var(BOT_TOKEN_ENV).ok()
+}
+
+/// Prints one `ok <name>[ (detail)]` / `FAIL <name>: <reason>` line and
+/// returns the value on success.
+fn report<T>(name: &str, r: Result<(T, Option<String>), String>) -> Option<T> {
+    let line = match &r {
+        Ok((_, None)) => format!("ok {name}"),
+        Ok((_, Some(detail))) => format!("ok {name} ({detail})"),
+        Err(reason) => format!("FAIL {name}: {reason}"),
+    };
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+    r.ok().map(|(v, _)| v)
+}
+
+fn pv_reason(e: &PvError) -> String {
+    format!("{}: {}", e.code.as_str(), e.message)
+}
+
+/// `pvault-tg check`: one line per check, in order; `false` if any failed.
+fn run_check(args: &ConfigArgs) -> bool {
+    let cfg = report(
+        "config",
+        config_path(args.config.as_deref())
+            .and_then(|p| load_config(&p))
+            .map(|c| (c, None))
+            .map_err(|e| pv_reason(&e)),
+    );
+    let Some(cfg) = cfg else {
+        return false;
+    };
+    let token = report(
+        "bot_token",
+        load_bot_token(&cfg, env_token())
+            .map(|t| (t, None))
+            .map_err(|e| pv_reason(&e)),
+    );
+    let key = report(
+        "key",
+        load_key(&cfg)
+            .map(|k| {
+                let fp = fingerprint_of(&k.public_key());
+                (k, Some(format!("fingerprint {fp}")))
+            })
+            .map_err(|e| pv_reason(&e)),
+    );
+    let telegram = report(
+        "telegram",
+        match token {
+            Some(token) => HttpTelegram::new(token)
+                .get_me()
+                .map(|me| {
+                    let name = me
+                        .username
+                        .map_or_else(|| format!("id {}", me.id), |u| format!("@{u}"));
+                    ((), Some(name))
+                })
+                .map_err(|e| e.to_string()),
+            None => Err("skipped: no bot token".to_owned()),
+        },
+    );
+    let daemon = report(
+        "daemon",
+        match key {
+            Some(key) => check_daemon(&cfg, key).map(|d| ((), Some(d))),
+            None => Err("skipped: no approver key".to_owned()),
+        },
+    );
+    telegram.is_some() && daemon.is_some()
+}
+
+/// Connects to `approver.sock` (checking the daemon peer), then lets the
+/// engine probe and, when unlocked, authenticate once.
+fn check_daemon(cfg: &Config, key: SigningSecretKey) -> Result<String, String> {
+    let paths = PvPaths::resolve().map_err(|e| pv_reason(&e))?;
+    let sock = paths.approver_sock();
+    let stream = UnixStream::connect(&sock)
+        .map_err(|e| format!("cannot connect to {}: {e}", sock.display()))?;
+    verify_daemon_peer(&stream, &paths, None).map_err(|e| pv_reason(&e))?;
+    drop(stream);
+    let (engine, events) = spawn_engine(
+        EngineConfig {
+            name: cfg.approver_name.clone(),
+            transport: Transport::Local {
+                paths,
+                expected_daemon_exe: None,
+            },
+        },
+        key,
+    )
+    .map_err(|e| pv_reason(&e))?;
+    let deadline = Instant::now() + Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
+    let outcome = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match events.recv_timeout(left) {
+            Ok(EngineEvent::State(EngineState::Locked)) => break Ok("locked".to_owned()),
+            Ok(EngineEvent::State(EngineState::Ready { approver, .. })) => {
+                break Ok(format!(
+                    "authenticated as {}{}",
+                    approver.name,
+                    if approver.notify_only {
+                        ", notify-only"
+                    } else {
+                        ""
+                    }
+                ))
+            }
+            Ok(EngineEvent::State(
+                EngineState::Disconnected { reason, .. } | EngineState::AuthFailed { reason, .. },
+            )) => break Err(reason),
+            Ok(_) => {}
+            Err(_) => {
+                break Err(format!(
+                    "no answer from the daemon within {HANDSHAKE_TIMEOUT_SECS} s"
+                ))
+            }
+        }
+    };
+    let _ = engine.send(EngineCmd::Shutdown);
+    outcome
+}
+
+/// `pvault-tg run`: wires the engine, the Telegram poller, the outbound
+/// worker and the coordinator; returns only on a startup error.
+fn run_bridge(args: &ConfigArgs) -> PvResult<()> {
+    let cfg = load_config(&config_path(args.config.as_deref())?)?;
+    let token: Zeroizing<String> = load_bot_token(&cfg, env_token())?;
+    let key = load_key(&cfg)?;
+    let paths = PvPaths::resolve()?;
+    let api: Arc<dyn TelegramApi> = Arc::new(HttpTelegram::new(token));
+    let sleeper = real_sleeper();
+    eprintln!("pvault-tg: draining stale Telegram updates");
+    let offset = drain_stale_updates(&*api, &sleeper);
+
+    let (engine, events) = spawn_engine(
+        EngineConfig {
+            name: cfg.approver_name.clone(),
+            transport: Transport::Local {
+                paths,
+                expected_daemon_exe: None,
+            },
+        },
+        key,
+    )?;
+    let (tx, rx) = mpsc::channel();
+    let engine_tx = tx.clone();
+    std::thread::Builder::new()
+        .name("pvault-tg-engine-events".to_owned())
+        .spawn(move || {
+            for ev in events {
+                if engine_tx.send(CoordinatorMsg::Engine(ev)).is_err() {
+                    return;
+                }
+            }
+        })?;
+    let queue = OutboundQueue::new();
+    spawn_outbound_worker(
+        queue.clone(),
+        Arc::clone(&api),
+        cfg.allowed_user_id,
+        tx.clone(),
+        sleeper.clone(),
+    );
+    spawn_poller(api, offset, tx, sleeper);
+    let coord = Coordinator::new(
+        BridgeSettings {
+            allowed_user_id: cfg.allowed_user_id,
+            mode: cfg.mode,
+            notify_lock_events: cfg.notify_lock_events,
+        },
+        engine,
+        queue,
+    );
+    eprintln!(
+        "pvault-tg: running as approver {} (mode {})",
+        cfg.approver_name,
+        match cfg.mode {
+            Mode::Approve => "approve",
+            Mode::NotifyOnly => "notify-only",
+        }
+    );
+    run_coordinator(coord, rx);
+    Err(PvError::new(
+        ErrorCode::IoError,
+        "the bridge stopped unexpectedly",
+    ))
+}
+
 fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -227,6 +455,14 @@ fn main() -> ExitCode {
     };
     let result = match &cli.command {
         Command::Init(args) => run_init(args),
+        Command::Check(args) => {
+            return if run_check(args) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            };
+        }
+        Command::Run(args) => run_bridge(args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

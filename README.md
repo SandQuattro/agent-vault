@@ -132,6 +132,66 @@ pvault approver-client --name laptop --ssh me@server --key ~/keys/laptop.psk
 - An older `pvaultd` rejects a policy that has `[[approvers]]` or a timeout above 600 s. It fails closed: every exec is denied. Remove those entries and re-sign before downgrading.
 - An older `pvault audit verify` rejects audit lines that carry the new `approver` field. Verify with the new binary.
 
+### Telegram bridge (pvault-tg)
+
+`pvault-tg` posts each pending approval to a private Telegram chat with your bot. In `approve` mode the card has **✅ Approve** / **❌ Deny** buttons. It is a separate crate (`telegram/`) that runs on the daemon host, connects to the local `approver.sock` in-process, and talks to the Bot API over HTTPS. `pvaultd` itself still has no network code.
+
+```bash
+cargo install --path telegram            # installs ~/.cargo/bin/pvault-tg
+
+# 1. Create a bot with @BotFather and note its token. Find your numeric
+#    Telegram user id (for example with @userinfobot), then send your bot /start.
+
+# 2. Config dir (0700), approver key pair and config.toml (0600).
+#    The default mode is notify-only; add --mode approve for buttons,
+#    --encrypted for a password-protected .psk key.
+pvault-tg init --user-id <id>
+
+# 3. Register the approver with the command `init` printed, e.g.
+pvault approver add telegram --pubkey ~/.config/pvault-tg/telegram.ppk --notify-only
+
+# 4. Save the bot token (paste it, then Ctrl-D; this keeps it out of shell history),
+#    or set PVAULT_TG_BOT_TOKEN in the service environment instead.
+(umask 077; cat > ~/.config/pvault-tg/bot.token) && chmod 600 ~/.config/pvault-tg/bot.token
+
+# 5. Check the config, file modes, key, token (getMe) and the daemon
+#    (authenticates once when the vault is unlocked). Exit 0 when all pass.
+pvault-tg check
+
+# 6. Run it as a user service and keep it running after you log out.
+install -Dm644 docs/systemd/pvault-tg.service ~/.config/systemd/user/pvault-tg.service
+systemctl --user daemon-reload
+systemctl --user enable --now pvault-tg
+loginctl enable-linger $USER
+journalctl --user -u pvault-tg -f         # logs never contain the token, key or argv
+```
+
+`~/.config/pvault-tg/config.toml` (`$XDG_CONFIG_HOME` is honoured; `--config <PATH>` overrides):
+
+```toml
+allowed_user_id = 123456789     # the only user (and private chat) the bot answers
+approver_name = "telegram"
+key_file = "/home/me/.config/pvault-tg/telegram.seed"     # .seed or .psk
+# key_password_file = "/home/me/.config/pvault-tg/key.pass"  # only for a .psk
+bot_token_file = "/home/me/.config/pvault-tg/bot.token"   # unless PVAULT_TG_BOT_TOKEN is set
+mode = "notify-only"            # or "approve"
+notify_lock_events = false      # post 🔒 vault locked / 🔓 vault unlocked
+```
+
+The config, `.seed`, password file and token file must be regular files (not symlinks), owned by you, with no group or other permissions. For a `.psk`, `pvault-tg run` reads the password from `key_password_file` or `PVAULT_APPROVER_KEY_PASSWORD` (the unit's commented `EnvironmentFile=` line) and never prompts.
+
+How it behaves:
+- Updates from any other user, or from a group chat, are dropped without a reply. Updates queued while the bridge was down are discarded at startup, so old buttons never act late.
+- Each card shows every detail the decision signs: tool, exec, each argv token, cwd, workspace, socket, peer, matched rule, secret *names* and config digests. A card the daemon truncated, or one too long for Telegram, offers **Deny** only. Approve those locally with `pvault approve <ID>`.
+- A tap is refused, and a fresh card is sent, if the message text, formatting or buttons no longer match what the bridge sent (for example after edits made with a stolen bot token). Every tap is answered once: `✅ approved`, `❌ denied`, `⚠️ not pending`, or `⏳ sent` if the daemon has not answered within 10 s.
+- When an approval is resolved anywhere (Telegram, `pvault watch`, timeout, vault lock), every message for it is edited to the final status and its buttons are removed.
+- Chat commands: `/status` (engine state, vault TTL, pending count, approver, effective mode), `/pending` (re-send every open card), `/start` (help).
+- If the config says `approve` but the policy entry is `notify_only = true`, the bridge acts as notify-only and logs a warning.
+
+**Which mode.** In Mode H (agents run as your UID on this host) an agent can read the bridge's key and approve itself. Use `mode = "notify-only"` there and register the approver with `--notify-only` (`notify_only = true`); the daemon enforces it whatever the bridge does. In Mode C (agents in containers without access to the host files), use `mode = "approve"` and limit it with `--tools`, e.g. `pvault approver add telegram --pubkey … --tools gh`.
+
+**Privacy.** Telegram's servers see every card: argv, cwd, workspace and secret names, never secret values. Bot chats are not end-to-end encrypted. Keep sensitive tools off Telegram with `tools`. Treat the bot token as a credential: if it leaks, revoke it in @BotFather (`/revoke`) and update `bot.token`. Enable two-step verification on your Telegram account, because anyone holding it can tap Approve in `approve` mode.
+
 ---
 
 ## Development & Verification
