@@ -18,6 +18,7 @@ final class AppSettings: ObservableObject {
         static let approverName = "approverName"
         static let requireTouchID = "requireTouchID"
         static let launchAtLogin = "launchAtLogin"
+        static let policyKdfPins = "policyKdfPins"
     }
 
     private let defaults: UserDefaults
@@ -58,6 +59,13 @@ final class AppSettings: ObservableObject {
         }
     }
 
+    /// Trust-on-first-use KDF pins for the Rules window: `[sshTarget: "<salt_hex>:<kdf_id>"]`.
+    @Published var policyKdfPins: [String: String] {
+        didSet {
+            defaults.set(policyKdfPins, forKey: Keys.policyKdfPins)
+        }
+    }
+
     @Published var launchAtLogin: Bool {
         didSet {
             defaults.set(launchAtLogin, forKey: Keys.launchAtLogin)
@@ -74,6 +82,7 @@ final class AppSettings: ObservableObject {
         self.remoteBin = defaults.string(forKey: Keys.remoteBin) ?? "pvault"
         self.approverName = defaults.string(forKey: Keys.approverName) ?? "macbook"
         self.requireTouchID = defaults.bool(forKey: Keys.requireTouchID)
+        self.policyKdfPins = (defaults.dictionary(forKey: Keys.policyKdfPins) as? [String: String]) ?? [:]
         let storedLaunch = defaults.bool(forKey: Keys.launchAtLogin)
         self.launchAtLogin = storedLaunch
         if Bundle.main.bundleURL.pathExtension == "app" {
@@ -99,6 +108,18 @@ final class AppSettings: ObservableObject {
             remoteBin: remoteBin,
             approverName: approverName
         )
+    }
+
+    func kdfPin(for target: String) -> String? {
+        policyKdfPins[target]
+    }
+
+    func setKdfPin(_ pin: String, for target: String) {
+        policyKdfPins[target] = pin
+    }
+
+    func forgetKdfPins() {
+        policyKdfPins = [:]
     }
 
     private func applyLaunchAtLogin(_ enabled: Bool) {

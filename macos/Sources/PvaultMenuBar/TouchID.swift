@@ -19,13 +19,27 @@ enum TouchIDError: Error, Equatable, Sendable {
     }
 }
 
-/// Optional biometric gate before sending an `approve` command.
-/// Never falls back to the account password; Deny never requires Touch ID.
+/// Optional biometric gate before sending an `approve` command, reading, previewing or
+/// signing vault policy. Never falls back to the account password; Deny never requires
+/// Touch ID.
 enum TouchIDGate {
     static let unavailableMessage = "Touch ID unavailable — disable the setting to approve"
+    static let rulesUnavailableMessage = "Touch ID unavailable — disable the setting to edit rules"
+
+    /// Whether biometric authentication can be evaluated right now.
+    static func canEvaluateBiometrics() -> Bool {
+        let context = LAContext()
+        var evalError: NSError?
+        return context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &evalError)
+    }
 
     @MainActor
     static func authorize(tool: String, id: String) async -> Result<Void, TouchIDError> {
+        await authorize(reason: "Approve \(tool) \(id)", unavailableMessage: unavailableMessage)
+    }
+
+    @MainActor
+    static func authorize(reason: String, unavailableMessage: String) async -> Result<Void, TouchIDError> {
         // Required in an LSUIElement=true menu bar app so the biometric sheet surfaces.
         NSApp.activate(ignoringOtherApps: true)
 
@@ -37,7 +51,6 @@ enum TouchIDGate {
             return .failure(.unavailable(unavailableMessage))
         }
 
-        let reason = "Approve \(tool) \(id)"
         do {
             let ok = try await context.evaluatePolicy(
                 .deviceOwnerAuthenticationWithBiometrics,
@@ -59,5 +72,24 @@ enum TouchIDGate {
         } catch {
             return .failure(.failed(error.localizedDescription))
         }
+    }
+}
+
+/// Touch ID for the Rules window (injectable for tests).
+protocol TouchIDAuthorizing {
+    @MainActor func canEvaluateBiometrics() -> Bool
+    @MainActor func authorize(reason: String) async -> Result<Void, TouchIDError>
+}
+
+/// The system `LocalAuthentication` gate with the rules-specific unavailable message.
+struct SystemTouchID: TouchIDAuthorizing {
+    @MainActor
+    func canEvaluateBiometrics() -> Bool {
+        TouchIDGate.canEvaluateBiometrics()
+    }
+
+    @MainActor
+    func authorize(reason: String) async -> Result<Void, TouchIDError> {
+        await TouchIDGate.authorize(reason: reason, unavailableMessage: TouchIDGate.rulesUnavailableMessage)
     }
 }
