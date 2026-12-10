@@ -7,6 +7,10 @@
 #[cfg(not(unix))]
 compile_error!("pentimento-agent-vault supports only unix targets (Linux, macOS)");
 
+pub mod approver {
+    //! Remote approver protocol shared by the daemon and approver clients.
+    pub mod wire;
+}
 pub mod audit;
 pub mod cli;
 pub mod commands {

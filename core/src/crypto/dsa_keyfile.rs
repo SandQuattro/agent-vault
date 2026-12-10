@@ -9,6 +9,10 @@
 //!   `magic("PNDK") || version(1) || alg(0x02 | 0x03) || kdf_id(1) || fingerprint(16) || salt(16) || nonce(24) || ciphertext(48)`
 //!   where `ciphertext = XChaCha20-Poly1305(k_keyfile, nonce, AAD = bytes[0..63], plaintext = seed[32])`
 //!   wrapped in `-----BEGIN PENTIMENTO ENCRYPTED SIGNING KEY-----` / `-----END PENTIMENTO ENCRYPTED SIGNING KEY-----`.
+//! - Raw (unencrypted) ML-DSA-87 approver seed (`PNRS`, 37 bytes):
+//!   `magic("PNRS") || version(0x01) || seed(32)`
+//!   wrapped in `-----BEGIN PENTIMENTO APPROVER SEED-----` / `-----END PENTIMENTO APPROVER SEED-----`.
+//!   Protected only by filesystem permissions; callers own the file-mode checks.
 
 #![cfg(feature = "pq-dsa")]
 
@@ -16,7 +20,8 @@ use rand_core::TryCryptoRng;
 use zeroize::Zeroizing;
 
 use crate::crypto::armor::{
-    decode_armored, encode_armored, kdf_id_from_profile, kdf_profile_from_id,
+    decode_armored, decode_armored_secret, encode_armored, encode_armored_secret,
+    kdf_id_from_profile, kdf_profile_from_id,
 };
 use crate::crypto::pqc::{
     SigningAlgorithm, SigningPublicKey, SigningSecretKey, FINGERPRINT_LEN, ML_DSA_SEED_LEN,
@@ -32,6 +37,14 @@ const END_SIGNING_PUBLIC_KEY: &str = "-----END PENTIMENTO SIGNING PUBLIC KEY----
 
 const BEGIN_SIGNING_SECRET_KEY: &str = "-----BEGIN PENTIMENTO ENCRYPTED SIGNING KEY-----";
 const END_SIGNING_SECRET_KEY: &str = "-----END PENTIMENTO ENCRYPTED SIGNING KEY-----";
+
+const BEGIN_APPROVER_SEED: &str = "-----BEGIN PENTIMENTO APPROVER SEED-----";
+const END_APPROVER_SEED: &str = "-----END PENTIMENTO APPROVER SEED-----";
+
+const SEED_MAGIC: [u8; 4] = *b"PNRS";
+const SEED_VERSION: u8 = 0x01;
+const SEED_HEADER_LEN: usize = 5;
+const SEED_FILE_LEN: usize = SEED_HEADER_LEN + ML_DSA_SEED_LEN; // 37
 
 const PUBLIC_KEY_MAGIC: [u8; 4] = *b"PNVK";
 const SECRET_KEY_MAGIC: [u8; 4] = *b"PNDK";
@@ -298,6 +311,77 @@ pub fn decode_signing_secret_key_armored(
     }
 
     Ok(sk)
+}
+
+/// ASCII-armors the raw seed of an ML-DSA-87 signing key into an unencrypted `PNRS` approver
+/// seed file. Only [`SigningAlgorithm::MlDsa87`] keys are accepted.
+pub fn encode_signing_seed_armored(sk: &SigningSecretKey) -> CoreResult<Zeroizing<String>> {
+    if sk.algorithm() != SigningAlgorithm::MlDsa87 {
+        return Err(CoreError::InvalidKeyFile(
+            "approver seed files support only ML-DSA-87 signing keys".into(),
+        ));
+    }
+
+    let mut raw = Zeroizing::new([0u8; SEED_FILE_LEN]);
+    raw[0..4].copy_from_slice(&SEED_MAGIC);
+    raw[4] = SEED_VERSION;
+    raw[SEED_HEADER_LEN..].copy_from_slice(sk.seed_bytes());
+
+    Ok(encode_armored_secret(
+        BEGIN_APPROVER_SEED,
+        END_APPROVER_SEED,
+        &raw[..],
+    ))
+}
+
+/// Decodes and validates an unencrypted ASCII-armored `PNRS` approver seed file into an
+/// ML-DSA-87 signing secret key.
+pub fn decode_signing_seed_armored(armored: &str) -> CoreResult<SigningSecretKey> {
+    if armored.len() > MAX_ARMORED_DSA_KEY_BYTES {
+        return Err(CoreError::InvalidKeyFile(format!(
+            "armored approver seed exceeds maximum size of {MAX_ARMORED_DSA_KEY_BYTES} bytes"
+        )));
+    }
+
+    let raw = decode_armored_secret(
+        armored,
+        BEGIN_APPROVER_SEED,
+        END_APPROVER_SEED,
+        MAX_ARMORED_DSA_KEY_BYTES,
+    )
+    .map_err(CoreError::InvalidKeyFile)?;
+
+    if raw.len() < SEED_HEADER_LEN {
+        return Err(CoreError::InvalidKeyFile(
+            "approver seed binary payload is truncated".into(),
+        ));
+    }
+    if raw[0..4] != SEED_MAGIC {
+        return Err(CoreError::InvalidKeyFile(
+            "invalid approver seed magic bytes".into(),
+        ));
+    }
+    let version = raw[4];
+    if version != SEED_VERSION {
+        return Err(CoreError::InvalidKeyFile(format!(
+            "unsupported approver seed version: {version}"
+        )));
+    }
+    if raw.len() != SEED_FILE_LEN {
+        return Err(CoreError::InvalidKeyFile(format!(
+            "unexpected approver seed binary length: expected {SEED_FILE_LEN}, got {}",
+            raw.len()
+        )));
+    }
+
+    let mut seed = Zeroizing::new([0u8; ML_DSA_SEED_LEN]);
+    seed.copy_from_slice(&raw[SEED_HEADER_LEN..]);
+    drop(raw);
+
+    Ok(SigningSecretKey::from_seed(
+        SigningAlgorithm::MlDsa87,
+        *seed,
+    ))
 }
 
 #[cfg(test)]
@@ -693,6 +777,128 @@ mod tests {
         assert!(matches!(
             SigningPublicKey::from_bytes(SigningAlgorithm::MlDsa87, &[0u8; 10]),
             Err(CoreError::PqcError(_))
+        ));
+    }
+    const BEGIN_SEED: &str = "-----BEGIN PENTIMENTO APPROVER SEED-----";
+    const END_SEED: &str = "-----END PENTIMENTO APPROVER SEED-----";
+
+    fn seed_test_key() -> SigningSecretKey {
+        let mut rng = DeterministicTestRng::new(b"pentimento-approver-seed-codec");
+        SigningSecretKey::generate(SigningAlgorithm::MlDsa87, &mut rng).expect("keygen")
+    }
+
+    fn seed_raw(magic: &[u8], version: u8, seed_len: usize) -> Vec<u8> {
+        let mut raw = magic.to_vec();
+        raw.push(version);
+        raw.extend((0..seed_len).map(|i| i as u8));
+        raw
+    }
+
+    fn assert_invalid_key_file(res: CoreResult<SigningSecretKey>) {
+        assert!(
+            matches!(res, Err(CoreError::InvalidKeyFile(_))),
+            "expected InvalidKeyFile"
+        );
+    }
+
+    #[test]
+    fn seed_round_trip_preserves_seed_and_public_key() {
+        let sk = seed_test_key();
+        let armored = encode_signing_seed_armored(&sk).expect("encode seed");
+        let decoded = decode_signing_seed_armored(&armored).expect("decode seed");
+        assert_eq!(decoded.algorithm(), SigningAlgorithm::MlDsa87);
+        assert_eq!(decoded.seed_bytes(), sk.seed_bytes());
+        assert_eq!(decoded.public_key(), sk.public_key());
+        // CRLF and surrounding whitespace accepted.
+        let crlf = format!("\n{}  ", armored.replace('\n', "\r\n"));
+        let decoded = decode_signing_seed_armored(&crlf).expect("decode crlf seed");
+        assert_eq!(decoded.seed_bytes(), sk.seed_bytes());
+    }
+
+    #[test]
+    fn seed_armor_markers_and_raw_layout() {
+        let sk = seed_test_key();
+        let armored = encode_signing_seed_armored(&sk).expect("encode seed");
+        assert!(armored.starts_with(&format!("{BEGIN_SEED}\n")));
+        assert!(armored.ends_with(&format!("{END_SEED}\n")));
+        let raw = unwrap_pem_raw(&armored, BEGIN_SEED, END_SEED);
+        assert_eq!(raw.len(), 37);
+        assert_eq!(&raw[0..5], b"PNRS\x01");
+        assert_eq!(&raw[5..], sk.seed_bytes());
+        assert_eq!(armored.as_str(), wrap_pem(BEGIN_SEED, END_SEED, &raw));
+    }
+
+    #[test]
+    fn seed_rejects_wrong_magic() {
+        for magic in [b"PNRT", b"PNDK", b"pnrs"] {
+            let armored = wrap_pem(BEGIN_SEED, END_SEED, &seed_raw(magic, 1, 32));
+            assert_invalid_key_file(decode_signing_seed_armored(&armored));
+        }
+    }
+
+    #[test]
+    fn seed_rejects_version_2() {
+        for version in [0u8, 2, 0xFF] {
+            let armored = wrap_pem(BEGIN_SEED, END_SEED, &seed_raw(b"PNRS", version, 32));
+            assert_invalid_key_file(decode_signing_seed_armored(&armored));
+        }
+    }
+
+    #[test]
+    fn seed_rejects_len_36_and_38() {
+        for seed_len in [0usize, 31, 33] {
+            let raw = seed_raw(b"PNRS", 1, seed_len);
+            assert_ne!(raw.len(), 37);
+            let armored = wrap_pem(BEGIN_SEED, END_SEED, &raw);
+            assert_invalid_key_file(decode_signing_seed_armored(&armored));
+        }
+        // Truncated header.
+        let armored = wrap_pem(BEGIN_SEED, END_SEED, b"PNR");
+        assert_invalid_key_file(decode_signing_seed_armored(&armored));
+        // Control: the well-formed 37-byte layout decodes.
+        let armored = wrap_pem(BEGIN_SEED, END_SEED, &seed_raw(b"PNRS", 1, 32));
+        assert!(decode_signing_seed_armored(&armored).is_ok());
+    }
+
+    #[test]
+    fn seed_rejects_wrong_markers() {
+        let raw = seed_raw(b"PNRS", 1, 32);
+        for (begin, end) in [
+            (
+                "-----BEGIN PENTIMENTO ENCRYPTED SIGNING KEY-----",
+                "-----END PENTIMENTO ENCRYPTED SIGNING KEY-----",
+            ),
+            (BEGIN_SEED, "-----END PENTIMENTO SIGNING PUBLIC KEY-----"),
+            ("-----BEGIN PENTIMENTO SIGNING PUBLIC KEY-----", END_SEED),
+        ] {
+            let armored = wrap_pem(begin, end, &raw);
+            assert_invalid_key_file(decode_signing_seed_armored(&armored));
+        }
+    }
+
+    #[test]
+    fn seed_rejects_oversize_input() {
+        let sk = seed_test_key();
+        let armored = encode_signing_seed_armored(&sk).expect("encode seed");
+        let padded = format!(
+            "{}{}",
+            armored.as_str(),
+            "\n".repeat(MAX_ARMORED_DSA_KEY_BYTES + 1 - armored.len())
+        );
+        assert_eq!(padded.len(), MAX_ARMORED_DSA_KEY_BYTES + 1);
+        assert_invalid_key_file(decode_signing_seed_armored(&padded));
+        // Exactly at the limit (trailing whitespace) is still accepted.
+        let at_limit = &padded[..MAX_ARMORED_DSA_KEY_BYTES];
+        assert!(decode_signing_seed_armored(at_limit).is_ok());
+    }
+
+    #[test]
+    fn seed_encode_rejects_ml_dsa_65() {
+        let mut rng = DeterministicTestRng::new(b"pentimento-approver-seed-mldsa65");
+        let sk = SigningSecretKey::generate(SigningAlgorithm::MlDsa65, &mut rng).expect("keygen");
+        assert!(matches!(
+            encode_signing_seed_armored(&sk),
+            Err(CoreError::InvalidKeyFile(_))
         ));
     }
 }

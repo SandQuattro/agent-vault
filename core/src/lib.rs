@@ -17,7 +17,8 @@ pub use error::{CoreError, CoreResult};
 #[cfg(feature = "pq-dsa")]
 pub use crypto::dsa_keyfile::{
     decode_signing_public_key_armored, decode_signing_secret_key_armored,
-    encode_signing_public_key_armored, encode_signing_secret_key_armored,
+    decode_signing_seed_armored, encode_signing_public_key_armored,
+    encode_signing_secret_key_armored, encode_signing_seed_armored,
     inspect_signing_secret_key_armored, SigningSecretKeyInfo, MAX_ARMORED_DSA_KEY_BYTES,
 };
 #[cfg(any(feature = "pq-kem", feature = "pq-dsa"))]
