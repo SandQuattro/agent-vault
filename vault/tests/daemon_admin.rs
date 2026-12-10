@@ -331,8 +331,12 @@ fn agent_flood_hits_cap_without_starving_admin() {
     std::thread::sleep(Duration::from_millis(500));
     let mut closed = 0;
     for mut s in &conns {
-        s.set_read_timeout(Some(Duration::from_millis(100)))
-            .unwrap();
+        // macOS rejects setsockopt with EINVAL once the daemon closed the socket.
+        if let Err(e) = s.set_read_timeout(Some(Duration::from_millis(100))) {
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}");
+            closed += 1;
+            continue;
+        }
         let mut b = [0u8; 1];
         match s.read(&mut b) {
             Ok(0) => closed += 1,
@@ -1082,7 +1086,11 @@ impl FakeListener {
                 }
             };
             s.set_nonblocking(false).unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            // macOS rejects setsockopt with EINVAL once the peer closed the
+            // socket; `read_to_end` then returns the buffered bytes at once.
+            if let Err(e) = s.set_read_timeout(Some(Duration::from_secs(20))) {
+                assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}");
+            }
             let mut buf = Vec::new();
             let _ = s.read_to_end(&mut buf);
             Some(buf.len())

@@ -130,6 +130,20 @@ fn truncated_err() -> PvError {
     PvError::new(ErrorCode::ProtocolViolation, "truncated frame")
 }
 
+/// [`UnixStream::set_read_timeout`] that also works after the peer closed.
+///
+/// On macOS `setsockopt` fails with `EINVAL` once both directions of a socket
+/// are shut down, which happens as soon as the peer closes a Unix socket. The
+/// receive side is then closed for good, so `read` cannot block: it returns
+/// the buffered bytes and then EOF. The timeout is not needed in that state.
+fn set_read_timeout(stream: &UnixStream, timeout: Option<Duration>) -> io::Result<()> {
+    match stream.set_read_timeout(timeout) {
+        #[cfg(target_os = "macos")]
+        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+        other => other,
+    }
+}
+
 impl FrameReader {
     /// A reader using [`io_timeout`].
     pub fn new(stream: UnixStream) -> Self {
@@ -164,7 +178,7 @@ impl FrameReader {
                 }
                 None => None,
             };
-            self.stream.set_read_timeout(to)?;
+            set_read_timeout(&self.stream, to)?;
             match self.stream.read(buf) {
                 Ok(n) => return Ok(n),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -215,7 +229,7 @@ impl FrameReader {
             Err(e) => Err(e),
         };
         // Leave the socket in the blocking idle state between frames.
-        self.stream.set_read_timeout(None)?;
+        set_read_timeout(&self.stream, None)?;
         result
     }
 
@@ -641,6 +655,20 @@ mod tests {
             );
             assert!(err.message.contains("truncated frame"), "{err}");
         }
+    }
+
+    #[test]
+    fn frame_buffered_before_peer_close_is_read_then_eof() {
+        // The peer writes a whole frame and closes before the reader starts:
+        // the buffered frame is still delivered, then a clean EOF follows.
+        let (a, mut b) = UnixStream::pair().unwrap();
+        write_frame(&mut b, FrameType::Control, b"{}").unwrap();
+        drop(b);
+        let mut r = FrameReader::with_timeout(a, Duration::from_secs(5));
+        let f = r.read_frame(IdlePolicy::Deadline).unwrap().unwrap();
+        assert_eq!(f.ty, FrameType::Control);
+        assert_eq!(&f.body[..], b"{}");
+        assert!(r.read_frame(IdlePolicy::Deadline).unwrap().is_none());
     }
 
     #[test]
