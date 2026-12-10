@@ -9,6 +9,7 @@ compile_error!("pentimento-agent-vault supports only unix targets (Linux, macOS)
 
 pub mod approver {
     //! Remote approver protocol shared by the daemon and approver clients.
+    pub mod key;
     pub mod wire;
 }
 pub mod audit;
@@ -17,6 +18,7 @@ pub mod commands {
     //! Subcommand implementations.
     pub mod agent;
     pub mod approve;
+    pub mod approver;
     pub mod audit;
     pub mod backup;
     pub mod daemon;
@@ -120,6 +122,21 @@ pub fn run(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
             if let cli::Command::Shim(a) = cli.command {
                 return shim::run_shim(&a.tool, a.args);
             }
+            if matches!(
+                cli.command,
+                cli::Command::Approver {
+                    cmd: cli::ApproverCmd::PubkeyFromSeed
+                }
+            ) {
+                // Needs no `HOME`, vault or daemon.
+                return match commands::approver::run_pubkey_from_seed() {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(err) => {
+                        eprintln!("pvault: {}: {}", err.code.as_str(), err.message);
+                        ExitCode::from(1)
+                    }
+                };
+            }
             if matches!(cli.command, cli::Command::Doctor) {
                 return match PvPaths::resolve().and_then(|paths| commands::doctor::run(&paths)) {
                     Ok(code) => code,
@@ -151,6 +168,8 @@ pub fn run(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                 cli::Command::BackupKeygen(a) => commands::backup::run_backup_keygen(&paths, a),
                 cli::Command::Restore(a) => commands::restore::run(&paths, a),
                 cli::Command::Inbox { cmd } => commands::inbox::run(&paths, cmd),
+                cli::Command::Approver { cmd } => commands::approver::run(&paths, cmd),
+                cli::Command::ApproverStdio => commands::approver::run_stdio(&paths),
                 cli::Command::AgentEnv(a) => commands::agent::run_agent_env(&paths, a),
                 cli::Command::AgentLaunch(a) => {
                     match commands::agent::run_agent_launch(&paths, a) {

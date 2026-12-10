@@ -184,7 +184,7 @@ impl ToolSpec {
 // ---------------------------------------------------------------------------
 
 /// A TOML basic string (every control character and DEL escaped).
-fn toml_str(s: &str) -> String {
+pub(crate) fn toml_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -323,12 +323,12 @@ enum MultiLine {
 }
 
 /// One physical line (including its `\n`).
-struct Line<'a> {
-    text: &'a str,
+pub(crate) struct Line<'a> {
+    pub(crate) text: &'a str,
     /// Starts outside any multi-line string / array / inline table.
-    top: bool,
+    pub(crate) top: bool,
     /// Table header key path, for header lines.
-    header: Option<Vec<String>>,
+    pub(crate) header: Option<Vec<String>>,
 }
 
 const TRIPLE_DQ: &[u8] = b"\"\"\"";
@@ -475,7 +475,7 @@ fn parse_header(trimmed: &str) -> Option<Vec<String>> {
     (tail.is_empty() || tail.starts_with('#')).then_some(keys)
 }
 
-fn scan_lines(text: &str) -> PvResult<Vec<Line<'_>>> {
+pub(crate) fn scan_lines(text: &str) -> PvResult<Vec<Line<'_>>> {
     let mut ml = MultiLine::None;
     let mut depth: i64 = 0;
     let mut lines = Vec::new();
@@ -506,7 +506,7 @@ fn is_tool_table(path: &[String], name: &str) -> bool {
     path.len() >= 2 && path[0] == "tools" && path[1] == name
 }
 
-fn parse_table(text: &str) -> PvResult<toml::Table> {
+pub(crate) fn parse_table(text: &str) -> PvResult<toml::Table> {
     toml::from_str(text).map_err(|e| invalid(format!("policy.toml: {e}")))
 }
 
@@ -520,7 +520,7 @@ fn is_lower_hex_sha256(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn is_blank_or_comment(line: &Line<'_>) -> bool {
+pub(crate) fn is_blank_or_comment(line: &Line<'_>) -> bool {
     let t = line.text.trim();
     line.top && (t.is_empty() || t.starts_with('#'))
 }
@@ -743,7 +743,7 @@ pub fn check_libpq_version(psql_exec: &Path, min_major: u32) -> PvResult<u32> {
 
 /// Verifies the daemon, prompts for the vault password on `/dev/tty`, then
 /// returns a freshly connected, authenticated client.
-fn authed_client(paths: &PvPaths) -> PvResult<AdminClient> {
+pub(crate) fn authed_client(paths: &PvPaths) -> PvResult<AdminClient> {
     // Peer check (and stale-binary refusal) before the password prompt.
     drop(shim::connect_trusted(paths)?);
     let password = tty::prompt_hidden("Password: ")?;
@@ -759,7 +759,10 @@ fn utf8_text(bytes: &[u8]) -> PvResult<String> {
 
 /// `Ok(text)` when the on-disk `policy.toml` is exactly the pair the daemon
 /// verified; `Err(reason)` otherwise.
-fn verified_base(client: &mut AdminClient, paths: &PvPaths) -> PvResult<Result<String, String>> {
+pub(crate) fn verified_base(
+    client: &mut AdminClient,
+    paths: &PvPaths,
+) -> PvResult<Result<String, String>> {
     let DaemonMsg::PolicyVerifyReply {
         ok,
         code,
@@ -799,7 +802,11 @@ fn verified_base(client: &mut AdminClient, paths: &PvPaths) -> PvResult<Result<S
 }
 
 /// Base text for `add` / `rm` / `rehash`.
-fn load_base(client: &mut AdminClient, paths: &PvPaths, rebase_unsigned: bool) -> PvResult<String> {
+pub(crate) fn load_base(
+    client: &mut AdminClient,
+    paths: &PvPaths,
+    rebase_unsigned: bool,
+) -> PvResult<String> {
     match verified_base(client, paths)? {
         Ok(text) => Ok(text),
         Err(reason) if !rebase_unsigned => Err(PvError::new(
@@ -818,11 +825,11 @@ fn load_base(client: &mut AdminClient, paths: &PvPaths, rebase_unsigned: bool) -
     }
 }
 
-fn parse_policy(text: &str) -> PvResult<GlobalPolicy> {
+pub(crate) fn parse_policy(text: &str) -> PvResult<GlobalPolicy> {
     toml::from_str(text).map_err(|e| invalid(format!("policy.toml: {e}")))
 }
 
-fn sign_and_report(
+pub(crate) fn sign_and_report(
     client: &mut AdminClient,
     paths: &PvPaths,
     text: &str,

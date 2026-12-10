@@ -100,6 +100,82 @@ pub enum Command {
     /// Audit the local setup (file modes, daemon binary, shims, tool pins,
     /// KDF, signer, manifests, audit generations). Exits 1 on any failure.
     Doctor,
+    /// Manage remote approver keys and the `[[approvers]]` of the signed
+    /// global policy.
+    Approver {
+        #[command(subcommand)]
+        cmd: ApproverCmd,
+    },
+    /// Relay whole control frames between stdin/stdout and `approver.sock`
+    /// (the remote end of `approver-client --ssh`).
+    ApproverStdio,
+}
+
+/// `pvault approver` subcommands.
+#[derive(Debug, clap::Subcommand)]
+pub enum ApproverCmd {
+    /// Generate an ML-DSA-87 approver key: `<PREFIX>.ppk` (0644) and the
+    /// password-encrypted `<PREFIX>.psk` (0600), or `<PREFIX>.seed` (0600)
+    /// with `--no-password`.
+    Keygen(ApproverKeygenArgs),
+    /// Read 64 lowercase hex seed characters from stdin; print the `.ppk`
+    /// on stdout and its fingerprint on stderr (no vault or daemon needed).
+    PubkeyFromSeed,
+    /// Add an `[[approvers]]` entry to `policy.toml`, then sign it.
+    Add(ApproverAddArgs),
+    /// List the approvers of the verified global policy.
+    List,
+    /// Remove an approver's `[[approvers]]` table, then sign the policy.
+    Rm(ApproverRmArgs),
+}
+
+/// Arguments for `pvault approver add`.
+#[derive(Debug, clap::Args)]
+pub struct ApproverAddArgs {
+    /// Approver name (`^[a-z0-9][a-z0-9_-]{0,63}$`).
+    pub name: String,
+    /// The approver's ML-DSA-87 `.ppk` file, or `-` for stdin.
+    #[arg(long, value_name = "PATH|-")]
+    pub pubkey: String,
+    /// The approver may list and watch approvals but never resolve them.
+    #[arg(long)]
+    pub notify_only: bool,
+    /// Comma-separated tools this approver is limited to (default: all).
+    #[arg(long, value_delimiter = ',')]
+    pub tools: Vec<String>,
+    /// Use an unsigned / tampered on-disk `policy.toml` as the base.
+    #[arg(long)]
+    pub rebase_unsigned: bool,
+}
+
+/// Arguments for `pvault approver rm`.
+#[derive(Debug, clap::Args)]
+pub struct ApproverRmArgs {
+    /// Approver name.
+    pub name: String,
+    /// Use an unsigned / tampered on-disk `policy.toml` as the base.
+    #[arg(long)]
+    pub rebase_unsigned: bool,
+}
+
+/// Arguments for `pvault approver keygen`.
+#[derive(Debug, clap::Args)]
+pub struct ApproverKeygenArgs {
+    /// Output prefix: writes `<PREFIX>.ppk` and `<PREFIX>.psk` (or `.seed`).
+    #[arg(long)]
+    pub out: PathBuf,
+    /// Write an unencrypted `<PREFIX>.seed` instead of a `.psk`.
+    #[arg(long, conflicts_with_all = ["password_stdin", "kdf", "weak_password"])]
+    pub no_password: bool,
+    /// Argon2id profile protecting the `.psk`: `vault` or `paranoid`.
+    #[arg(long, default_value = "vault", value_parser = parse_kdf)]
+    pub kdf: KdfId,
+    /// Accept a key password below the strength policy.
+    #[arg(long)]
+    pub weak_password: bool,
+    /// Read the key password as a single line from stdin.
+    #[arg(long)]
+    pub password_stdin: bool,
 }
 
 /// `pvault inbox` subcommands.
@@ -968,5 +1044,95 @@ mod tests {
             Command::Tool { cmd: ToolCmd::List }
         ));
         assert!(parse(&["pvault", "tool"]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_approver_commands() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args).map(|c| c.command);
+        let Command::Approver {
+            cmd: ApproverCmd::Keygen(a),
+        } = parse(&["pvault", "approver", "keygen", "--out", "/tmp/k"]).unwrap()
+        else {
+            panic!("expected approver keygen")
+        };
+        assert_eq!(a.out, PathBuf::from("/tmp/k"));
+        assert_eq!(a.kdf, KdfId::Vault);
+        assert!(!a.no_password && !a.weak_password && !a.password_stdin);
+        assert!(parse(&[
+            "pvault",
+            "approver",
+            "keygen",
+            "--out",
+            "k",
+            "--no-password"
+        ])
+        .is_ok());
+        for extra in [
+            &["--password-stdin"][..],
+            &["--weak-password"],
+            &["--kdf", "paranoid"],
+        ] {
+            let mut args = vec![
+                "pvault",
+                "approver",
+                "keygen",
+                "--out",
+                "k",
+                "--no-password",
+            ];
+            args.extend_from_slice(extra);
+            assert!(parse(&args).is_err(), "{extra:?}");
+        }
+        assert!(parse(&["pvault", "approver", "keygen"]).is_err());
+        assert!(matches!(
+            parse(&["pvault", "approver", "pubkey-from-seed"]).unwrap(),
+            Command::Approver {
+                cmd: ApproverCmd::PubkeyFromSeed
+            }
+        ));
+
+        let Command::Approver {
+            cmd: ApproverCmd::Add(a),
+        } = parse(&[
+            "pvault",
+            "approver",
+            "add",
+            "mac",
+            "--pubkey",
+            "-",
+            "--notify-only",
+            "--tools",
+            "gh,glab",
+            "--rebase-unsigned",
+        ])
+        .unwrap()
+        else {
+            panic!("expected approver add")
+        };
+        assert_eq!(a.name, "mac");
+        assert_eq!(a.pubkey, "-");
+        assert!(a.notify_only && a.rebase_unsigned);
+        assert_eq!(a.tools, ["gh", "glab"]);
+        assert!(parse(&["pvault", "approver", "add", "mac"]).is_err());
+        assert!(matches!(
+            parse(&["pvault", "approver", "list"]).unwrap(),
+            Command::Approver {
+                cmd: ApproverCmd::List
+            }
+        ));
+        let Command::Approver {
+            cmd: ApproverCmd::Rm(a),
+        } = parse(&["pvault", "approver", "rm", "mac"]).unwrap()
+        else {
+            panic!("expected approver rm")
+        };
+        assert_eq!(a.name, "mac");
+        assert!(!a.rebase_unsigned);
+        assert!(matches!(
+            parse(&["pvault", "approver-stdio"]).unwrap(),
+            Command::ApproverStdio
+        ));
+        assert!(parse(&["pvault", "approver-stdio", "x"]).is_err());
+        assert!(parse(&["pvault", "approver"]).is_err());
     }
 }

@@ -17,7 +17,8 @@ use pentimento_agent_vault::approver::wire::{
 };
 use pentimento_agent_vault::fs_io;
 use pentimento_agent_vault::ipc::frame::{
-    parse_control, write_control, write_frame, FrameReader, FrameType, IdlePolicy,
+    parse_control, read_frame_blocking, write_control, write_frame, FrameReader, FrameType,
+    IdlePolicy,
 };
 use pentimento_agent_vault::ipc::proto::{
     ApprovalView, ClientMsg, DaemonMsg, ExecMode, ExecRequest, Role,
@@ -30,6 +31,7 @@ use pentimento_agent_vault::vault::format::{
 use pentimento_agent_vault::vault::store::VaultBody;
 use pentimento_agent_vault::{hex_decode, hex_lower, ErrorCode};
 use pentimento_core::{
+    decode_signing_public_key_armored, decode_signing_seed_armored,
     encode_signing_public_key_armored, format_fingerprint, SigningAlgorithm, SigningSecretKey,
 };
 
@@ -1713,4 +1715,342 @@ fn resolve_inline_while_streaming_keeps_fifo() {
         // `status` inline still answers in order.
         assert_eq!(approver_status(&mut c).pending_approvals, 0);
     }
+}
+
+// ---------------------------------------------------------------------------
+// `pvault approver keygen` / `pubkey-from-seed` (T1.20).
+// ---------------------------------------------------------------------------
+
+fn file_mode(p: &Path) -> u32 {
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
+
+#[test]
+fn keygen_no_password_writes_modes_and_refuses_overwrite() {
+    let root = TestRoot::new();
+    let dir = root.side_dir("keys");
+    let prefix = dir.join("mac");
+    let keygen = |prefix: &Path| {
+        pvault(&root)
+            .args(["approver", "keygen", "--no-password", "--out"])
+            .arg(prefix)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let out = keygen(&prefix);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "keygen failed: {stderr}");
+    let ppk = dir.join("mac.ppk");
+    let seed = dir.join("mac.seed");
+    assert_eq!(file_mode(&ppk), 0o644);
+    assert_eq!(file_mode(&seed), 0o600);
+    assert!(!dir.join("mac.psk").exists());
+    assert!(
+        stderr.contains(&format!(
+            "pvault: warning: {} is an unencrypted key; anyone who can read it can approve",
+            seed.display()
+        )),
+        "{stderr}"
+    );
+    let sk = decode_signing_seed_armored(&std::fs::read_to_string(&seed).unwrap()).unwrap();
+    let vk = decode_signing_public_key_armored(&std::fs::read_to_string(&ppk).unwrap()).unwrap();
+    assert_eq!(vk, sk.public_key());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let fp = format_fingerprint(&vk.fingerprint());
+    assert!(
+        stdout.lines().any(|l| l == format!("fingerprint: {fp}")),
+        "{stdout}"
+    );
+
+    // A second run fails and leaves both files untouched.
+    let before = (std::fs::read(&ppk).unwrap(), std::fs::read(&seed).unwrap());
+    let out = keygen(&prefix);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("already exists"));
+    assert_eq!(
+        (std::fs::read(&ppk).unwrap(), std::fs::read(&seed).unwrap()),
+        before
+    );
+
+    // An existing secret file alone blocks the `.ppk` too.
+    std::fs::write(dir.join("solo.seed"), b"x").unwrap();
+    let out = keygen(&dir.join("solo"));
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!dir.join("solo.ppk").exists());
+    assert_eq!(std::fs::read(dir.join("solo.seed")).unwrap(), b"x");
+
+    // `--no-password` conflicts with the password flags (usage, exit 2).
+    for extra in ["--password-stdin", "--weak-password"] {
+        let out = pvault(&root)
+            .args(["approver", "keygen", "--no-password", extra, "--out"])
+            .arg(dir.join("c"))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{extra}");
+    }
+    assert!(!dir.join("c.ppk").exists());
+}
+
+#[test]
+fn keygen_psk_with_password_stdin_loads() {
+    use pentimento_agent_vault::approver::key::{load_approver_key, KeyLoadOptions};
+    let root = TestRoot::new();
+    let dir = root.side_dir("keys");
+    let mut child = pvault(&root)
+        .args([
+            "approver",
+            "keygen",
+            "--kdf",
+            "fast-test",
+            "--weak-password",
+            "--password-stdin",
+            "--out",
+        ])
+        .arg(dir.join("tg"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"key pw\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(!stderr.contains("unencrypted"), "{stderr}");
+    let psk = dir.join("tg.psk");
+    assert_eq!(file_mode(&psk), 0o600);
+    assert_eq!(file_mode(&dir.join("tg.ppk")), 0o644);
+    assert!(!dir.join("tg.seed").exists());
+    let opts = KeyLoadOptions {
+        password_file: None,
+        env_password: Some(zeroize::Zeroizing::new("key pw".to_owned())),
+        allow_tty_prompt: false,
+    };
+    let sk = load_approver_key(&psk, &opts).unwrap();
+    let vk =
+        decode_signing_public_key_armored(&std::fs::read_to_string(dir.join("tg.ppk")).unwrap())
+            .unwrap();
+    assert_eq!(sk.public_key(), vk);
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains(&format!(
+        "fingerprint: {}",
+        format_fingerprint(&vk.fingerprint())
+    )));
+}
+
+/// `pvault approver pubkey-from-seed` with only `PATH` in the environment.
+fn pubkey_from_seed(input: &[u8]) -> std::process::Output {
+    let mut child = Command::new(BIN)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .args(["approver", "pubkey-from-seed"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn pubkey_from_seed_prints_ppk_and_fingerprint() {
+    let seed = [0x5Cu8; 32];
+    let out = pubkey_from_seed(format!("{}\n", hex_lower(&seed)).as_bytes());
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{stderr}");
+    let want = SigningSecretKey::from_seed(SigningAlgorithm::MlDsa87, seed).public_key();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(decode_signing_public_key_armored(&stdout).unwrap(), want);
+    assert_eq!(stdout, encode_signing_public_key_armored(&want));
+    assert_eq!(
+        stderr.trim_end(),
+        format!("fingerprint: {}", format_fingerprint(&want.fingerprint()))
+    );
+
+    // Without the trailing newline too.
+    let out = pubkey_from_seed(hex_lower(&seed).as_bytes());
+    assert!(out.status.success());
+
+    for bad in [
+        hex_lower(&seed).to_uppercase() + "\n",
+        hex_lower(&seed)[..63].to_owned() + "\n",
+        hex_lower(&seed) + " \n",
+        String::new(),
+    ] {
+        let out = pubkey_from_seed(bad.as_bytes());
+        assert_eq!(out.status.code(), Some(1), "{bad:?}");
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("pvault: invalid_request: expected 64 lowercase hex characters"),
+            "{stderr}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `pvault approver-stdio` relay (T1.22).
+// ---------------------------------------------------------------------------
+
+/// Reads one control message from any blocking reader.
+#[track_caller]
+fn recv_over<R: Read>(r: &mut R) -> DaemonMsg {
+    let frame = read_frame_blocking(r)
+        .unwrap()
+        .expect("eof before a control frame");
+    parse_control(&frame).unwrap()
+}
+
+/// hello → auth → subscribe over arbitrary pipes; returns the session
+/// nonces and the initial snapshot.
+#[track_caller]
+fn approver_session_over<R: Read, W: Write>(
+    r: &mut R,
+    w: &mut W,
+    name: &str,
+    key: &SigningSecretKey,
+) -> (AuthNonces, Vec<ApprovalView>) {
+    write_control(w, &hello_msg(Role::Approver)).unwrap();
+    match recv_over(r) {
+        DaemonMsg::HelloOk { proto: 1 } => {}
+        other => panic!("expected hello_ok, got {other:?}"),
+    }
+    write_control(w, &ClientMsg::ApproverAuthInit { name: name.into() }).unwrap();
+    let nonce_s = match recv_over(r) {
+        DaemonMsg::ApproverChallenge { nonce_s } => hex_decode::<32>(&nonce_s).unwrap(),
+        other => panic!("expected approver_challenge, got {other:?}"),
+    };
+    let nonce_c = rand_nonce();
+    let sig = key
+        .sign(
+            &auth_message(name, &nonce_s, &nonce_c),
+            APPROVER_AUTH_CTX.as_bytes(),
+            &mut getrandom::SysRng,
+        )
+        .unwrap();
+    write_control(
+        w,
+        &ClientMsg::ApproverAuthResponse {
+            nonce_c: hex_lower(&nonce_c),
+            signature: encode_signature_b64(&sig),
+        },
+    )
+    .unwrap();
+    match recv_over(r) {
+        DaemonMsg::ApproverAuthOk { name: got, .. } => assert_eq!(got, name),
+        other => panic!("expected approver_auth_ok, got {other:?}"),
+    }
+    write_control(w, &ClientMsg::Subscribe).unwrap();
+    let items = match recv_over(r) {
+        DaemonMsg::ApprovalsReply { items } => items,
+        other => panic!("expected approvals_reply, got {other:?}"),
+    };
+    (AuthNonces { nonce_s, nonce_c }, items)
+}
+
+fn spawn_stdio(root: &TestRoot) -> Child {
+    pvault(root)
+        .arg("approver-stdio")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+fn child_stderr(child: &mut Child) -> String {
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    err
+}
+
+#[test]
+fn approver_stdio_relays_full_session() {
+    let mut s = setup_with(&[mac_approver()], None);
+    let (a, id) = pend(&mut s, "fake", 1);
+    let mut child = spawn_stdio(&s.root);
+    let mut w = child.stdin.take().unwrap();
+    let mut r = child.stdout.take().unwrap();
+    let spec = mac_approver();
+    let (n, snapshot) = approver_session_over(&mut r, &mut w, spec.name, &spec.key);
+    assert_eq!(snapshot.len(), 1);
+    let view = snapshot.into_iter().next().unwrap();
+    assert_eq!(view.id, id);
+    write_control(&mut w, &resolve_req(&n, &spec.key, &view, true)).unwrap();
+    assert!(matches!(recv_over(&mut r), DaemonMsg::Ok));
+    match recv_over(&mut r) {
+        DaemonMsg::ApprovalResolved {
+            id: got,
+            resolved_by,
+            ..
+        } => {
+            assert_eq!(got, id);
+            assert_eq!(resolved_by.as_deref(), Some("approver:mac"));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert_eq!(finish_exec(a), Some(0));
+    // Closing stdin ends the relay cleanly.
+    drop(w);
+    let status = wait_with_timeout(&mut child, Duration::from_secs(5)).expect("relay hung");
+    let err = child_stderr(&mut child);
+    assert_eq!(status.code(), Some(0), "{err}");
+}
+
+#[test]
+fn approver_stdio_exits_when_daemon_closes() {
+    let s = setup_with(&[mac_approver()], None);
+    let mut child = spawn_stdio(&s.root);
+    let mut w = child.stdin.take().unwrap();
+    let mut r = child.stdout.take().unwrap();
+    let spec = mac_approver();
+    let (_, snapshot) = approver_session_over(&mut r, &mut w, spec.name, &spec.key);
+    assert!(snapshot.is_empty());
+    // Locking ends the stream; stdin stays open throughout.
+    lock(&s.root);
+    assert!(matches!(recv_over(&mut r), DaemonMsg::VaultLocked));
+    let status = wait_with_timeout(&mut child, Duration::from_secs(5))
+        .expect("relay did not exit after the daemon closed approver.sock");
+    let err = child_stderr(&mut child);
+    assert_eq!(status.code(), Some(0), "{err}");
+    assert!(read_frame_blocking(&mut r).unwrap().is_none());
+    drop(w);
+}
+
+#[test]
+fn approver_stdio_rejects_non_control_frame() {
+    let s = setup_with(&[mac_approver()], None);
+    let mut child = spawn_stdio(&s.root);
+    let mut w = child.stdin.take().unwrap();
+    write_frame(&mut w, FrameType::SecretIn, b"not forwarded").unwrap();
+    let status = wait_with_timeout(&mut child, Duration::from_secs(5)).expect("relay hung");
+    let err = child_stderr(&mut child);
+    assert_eq!(status.code(), Some(1), "{err}");
+    assert!(err.contains("pvault: protocol_violation: "), "{err}");
+    assert!(!err.contains("not forwarded"), "{err}");
+    let mut out = Vec::new();
+    child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+    assert!(out.is_empty());
+    // The daemon never saw the frame.
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(approver_violations(&s.root).is_empty());
+    drop(w);
+}
+
+#[test]
+fn approver_stdio_without_daemon_is_unreachable() {
+    let root = TestRoot::new();
+    init_fast(&root);
+    let mut child = spawn_stdio(&root);
+    let status = wait_with_timeout(&mut child, Duration::from_secs(5)).expect("relay hung");
+    let err = child_stderr(&mut child);
+    assert_eq!(status.code(), Some(1), "{err}");
+    assert!(err.starts_with("pvault: daemon_unreachable: "), "{err}");
 }
