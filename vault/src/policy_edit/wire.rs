@@ -73,7 +73,7 @@ pub fn reply_mac(k_sess: &[u8; 32], seq: u64, body: &[u8]) -> [u8; 32] {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PeRequest {
-    Read,
+    Read {},
     Preview {
         base_pair_digest: String,
         candidate_b64: String,
@@ -81,7 +81,7 @@ pub enum PeRequest {
     Commit {
         digest: String,
     },
-    Ping,
+    Ping {},
 }
 
 /// A policy-edit reply body (`{"op": …}`).
@@ -108,7 +108,7 @@ pub enum PeReply {
         version: u64,
         pair_digest: String,
     },
-    Pong,
+    Pong {},
     Error {
         code: ErrorCode,
         message: String,
@@ -368,7 +368,7 @@ mod tests {
 
         // A sealed request does not open as a reply, and vice versa.
         let ClientMsg::PolicyEdit { seq, body_b64, mac } =
-            seal_request(&k, 1, &PeRequest::Ping).unwrap()
+            seal_request(&k, 1, &PeRequest::Ping {}).unwrap()
         else {
             panic!("not a policy_edit");
         };
@@ -377,7 +377,7 @@ mod tests {
             ErrorCode::ProtocolViolation
         );
         let DaemonMsg::PolicyEditReply { seq, body_b64, mac } =
-            seal_reply(&k, 1, &PeReply::Pong).unwrap()
+            seal_reply(&k, 1, &PeReply::Pong {}).unwrap()
         else {
             panic!("not a policy_edit_reply");
         };
@@ -576,12 +576,15 @@ mod tests {
             r#"{}"#.to_owned(),
             r#"{"op":"commit"}"#.to_owned(),
             format!(r#"{{"op":"commit","digest":"{digest}","extra":1}}"#),
+            r#"{"op":"read","extra":1}"#.to_owned(),
+            r#"{"op":"ping","extra":1}"#.to_owned(),
             r#"{"op":"Read"}"#.to_owned(),
         ] {
             assert!(serde_json::from_str::<PeRequest>(&bad).is_err(), "{bad}");
         }
         for bad in [
             r#"{"op":"commit","version":8}"#,
+            r#"{"op":"pong","extra":1}"#,
             r#"{"op":"error","code":"not_a_code","message":""}"#,
         ] {
             assert!(serde_json::from_str::<PeReply>(bad).is_err(), "{bad}");

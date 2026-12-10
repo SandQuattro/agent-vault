@@ -11,6 +11,7 @@ pub mod approval;
 pub mod approver;
 pub mod exec;
 pub mod notify;
+pub mod policy_edit;
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
