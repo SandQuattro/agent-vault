@@ -1008,4 +1008,537 @@ final class VaultControlTests: XCTestCase {
         XCTAssertTrue(h.confirmer.confirmations.isEmpty)
         XCTAssertNil(h.model.panel)
     }
+
+    // MARK: - AuditViewerModel
+
+    private func makeAuditHarness(requireTouchID: Bool = false) -> AuditHarness {
+        let a = AuditHarness(requireTouchID: requireTouchID)
+        let name = a.vault.suiteName
+        addTeardownBlock {
+            UserDefaults().removePersistentDomain(forName: name)
+        }
+        return a
+    }
+
+    func testAuditWarmOpenLoadsAfterTouchID() async {
+        let a = makeAuditHarness(requireTouchID: true)
+        a.vault.warmCache()
+
+        a.model.windowOpened()
+        XCTAssertEqual(a.model.phase, .authorizing(.load))
+        XCTAssertFalse(a.model.needsPassword)
+        XCTAssertTrue(a.model.isBusy)
+        XCTAssertTrue(a.vault.runners.runners.isEmpty)
+        await a.vault.settle()
+        XCTAssertEqual(a.vault.touchID.reasons, ["Read audit log on alice@vault-host"])
+        guard let runner = a.vault.runners.last else {
+            return XCTFail("no helper spawned")
+        }
+        XCTAssertEqual(runner.arguments, VaultHarness.baseArguments())
+        XCTAssertEqual(runner.firstLine, VaultHarness.sessionInitLine())
+        XCTAssertEqual(runner.cacheWarmAtStart, true)
+        XCTAssertEqual(a.model.phase, .loading)
+
+        runner.emit(.kdf(salt: VaultHarness.saltA, kdfId: 2, locked: false))
+        XCTAssertTrue(runner.commands.isEmpty)
+        runner.emit(.ready(.session))
+        XCTAssertEqual(runner.commands, [.auditTail(500)])
+        runner.emit(.auditTail(AuditHarness.tail))
+        XCTAssertEqual(a.model.tail, AuditHarness.tail)
+        XCTAssertEqual(a.model.rows.count, 3)
+        XCTAssertEqual(a.model.rows.first?.record?.tool, "gh")
+        XCTAssertEqual(a.model.rows.dropFirst().first?.record?.outcome, "denied")
+        XCTAssertNil(a.model.rows.last?.record)
+        XCTAssertTrue(runner.stdinClosed)
+        runner.exit(status: 0)
+        XCTAssertEqual(a.model.phase, .idle)
+        XCTAssertNil(a.model.errorMessage)
+        XCTAssertNil(a.model.lockedBanner)
+        XCTAssertNil(a.model.verify)
+
+        // Facets and filters.
+        XCTAssertEqual(a.model.facets.events, ["ctl_auth", "exec_start"])
+        XCTAssertEqual(a.model.facets.tools, ["gh"])
+        a.model.filter.tool = "gh"
+        XCTAssertEqual(a.model.visibleRows.map(\.id), [0])
+        a.model.filter = AuditFilter(search: "SEQ\":3")
+        XCTAssertEqual(a.model.visibleRows.map(\.id), [2])
+
+        // Reopening an open window does nothing.
+        a.model.windowOpened()
+        await a.vault.settle()
+        XCTAssertEqual(a.vault.runners.runners.count, 1)
+        XCTAssertEqual(a.vault.touchID.reasons.count, 1)
+
+        // The Lines picker applies to the next Refresh.
+        a.model.lineCount = 1000
+        a.model.refresh()
+        await a.vault.settle()
+        guard let second = a.vault.runners.last, second !== runner else {
+            return XCTFail("no refresh helper")
+        }
+        second.emit(.ready(.session))
+        XCTAssertEqual(second.commands, [.auditTail(1000)])
+    }
+
+    func testAuditColdOpenAsksForPassword() {
+        let a = makeAuditHarness()
+
+        a.model.windowOpened()
+        XCTAssertTrue(a.model.needsPassword)
+        XCTAssertEqual(a.model.phase, .awaitingPassword(.load))
+        XCTAssertTrue(a.vault.runners.runners.isEmpty)
+
+        // An empty password is refused.
+        a.model.submitPassword(a.vault.buffer(""))
+        XCTAssertEqual(a.model.errorMessage, "Enter the vault password")
+        XCTAssertTrue(a.model.needsPassword)
+        XCTAssertFalse(a.vault.cache.isWarm)
+
+        // Cancel closes the sheet and starts nothing.
+        a.model.cancelPassword()
+        XCTAssertFalse(a.model.needsPassword)
+        XCTAssertEqual(a.model.phase, .idle)
+        XCTAssertTrue(a.vault.runners.runners.isEmpty)
+
+        // Refresh asks again; the typed password is cached and the load runs.
+        a.model.refresh()
+        XCTAssertEqual(a.model.phase, .awaitingPassword(.load))
+        XCTAssertTrue(a.model.needsPassword)
+        a.model.submitPassword(a.vault.buffer())
+        XCTAssertFalse(a.model.needsPassword)
+        XCTAssertTrue(a.vault.cache.isWarm)
+        XCTAssertNil(a.model.errorMessage)
+        guard let runner = a.vault.runners.last else {
+            return XCTFail("no helper spawned")
+        }
+        XCTAssertEqual(runner.firstLine, VaultHarness.sessionInitLine())
+        XCTAssertEqual(a.model.phase, .loading)
+        runner.emit(.ready(.session))
+        XCTAssertEqual(runner.commands, [.auditTail(500)])
+    }
+
+    func testAuditVerifyChain() async {
+        let a = makeAuditHarness(requireTouchID: true)
+        a.vault.warmCache()
+
+        a.model.verifyChain()
+        XCTAssertEqual(a.model.phase, .authorizing(.verify))
+        await a.vault.settle()
+        XCTAssertEqual(a.vault.touchID.reasons, ["Verify audit chain on alice@vault-host"])
+        guard let runner = a.vault.runners.last else {
+            return XCTFail("no helper spawned")
+        }
+        XCTAssertEqual(runner.firstLine, VaultHarness.sessionInitLine())
+        XCTAssertEqual(a.model.phase, .verifying)
+
+        // Busy: Refresh and Verify Chain are ignored.
+        a.model.refresh()
+        a.model.verifyChain()
+        await a.vault.settle()
+        XCTAssertEqual(a.vault.runners.runners.count, 1)
+
+        runner.emit(.ready(.session))
+        XCTAssertEqual(runner.commands, [.auditVerify])
+        XCTAssertNil(a.model.verifiedAt)
+        a.vault.clock.advance(30)
+        runner.emit(.auditVerify(AuditHarness.verified))
+        XCTAssertEqual(a.model.verify, AuditHarness.verified)
+        XCTAssertEqual(a.model.verifiedAt, a.vault.clock.now)
+        XCTAssertTrue(runner.stdinClosed)
+        runner.exit(status: 0)
+        XCTAssertEqual(a.model.phase, .idle)
+        XCTAssertNil(a.model.errorMessage)
+        XCTAssertTrue(a.model.rows.isEmpty)
+
+        // A failed Touch ID starts nothing and keeps the password.
+        a.vault.touchID.result = .failure(.cancelled)
+        a.model.verifyChain()
+        await a.vault.settle()
+        XCTAssertEqual(a.vault.runners.runners.count, 1)
+        XCTAssertEqual(a.model.phase, .idle)
+        XCTAssertEqual(a.model.errorMessage, "Touch ID cancelled")
+        XCTAssertTrue(a.vault.cache.isWarm)
+
+        // Touch ID required but unavailable: refused before any prompt.
+        a.vault.touchID.available = false
+        a.vault.cache.wipe(.forgetPassword)
+        a.model.windowOpened()
+        XCTAssertEqual(a.model.errorMessage, TouchIDGate.controlUnavailableMessage)
+        XCTAssertFalse(a.model.needsPassword)
+        XCTAssertEqual(a.model.phase, .idle)
+    }
+
+    func testAuditVaultLockedBannerAndUnlockCallsVaultControl() {
+        let a = makeAuditHarness()
+        a.vault.warmCache()
+        a.model.windowOpened()
+        guard let runner = a.vault.runners.last else {
+            return XCTFail("no helper spawned")
+        }
+        runner.emit(.kdf(salt: VaultHarness.saltA, kdfId: 2, locked: true))
+        runner.emit(.error(CtlClientErrorInfo(code: "vault_locked", message: "vault is locked")))
+        XCTAssertEqual(a.model.lockedBanner, "Vault is locked on alice@vault-host")
+        XCTAssertNil(a.model.errorMessage)
+        runner.exit(status: 1)
+        XCTAssertEqual(a.model.phase, .idle)
+        XCTAssertNil(a.model.errorMessage)
+        XCTAssertTrue(a.vault.cache.isWarm)
+        XCTAssertTrue(a.vault.wipeReasons.isEmpty)
+
+        // Unlock… hands over to the popover vault control (warm: ROOT confirmation).
+        a.model.requestUnlock()
+        XCTAssertEqual(a.unlocks.count, 1)
+        XCTAssertEqual(
+            a.vault.confirmer.confirmations.last?.messageText,
+            "Unlock vault on alice@vault-host using the cached password?"
+        )
+        guard let unlock = a.vault.runners.last, unlock !== runner else {
+            return XCTFail("vault control did not start an unlock")
+        }
+        XCTAssertEqual(unlock.firstLine, VaultHarness.unlockLine(ttl: VaultControlModel.defaultUnlockTTL))
+        XCTAssertEqual(a.vault.model.phase, .unlocking)
+
+        // The next Refresh clears the banner.
+        a.model.refresh()
+        XCTAssertNil(a.model.lockedBanner)
+        XCTAssertEqual(a.model.phase, .loading)
+    }
+
+    func testAuditUnavailableMessage() {
+        let a = makeAuditHarness()
+        a.vault.warmCache()
+        a.model.windowOpened()
+        guard let runner = a.vault.runners.last else {
+            return XCTFail("no helper spawned")
+        }
+        runner.emit(.ready(.session))
+        runner.emit(.error(CtlClientErrorInfo(code: "audit_unavailable", message: "audit log unhealthy")))
+        XCTAssertEqual(a.model.errorMessage, "Audit log unavailable on alice@vault-host; run `pvault doctor` there")
+        XCTAssertNil(a.model.lockedBanner)
+        runner.exit(status: 1)
+        XCTAssertEqual(a.model.phase, .idle)
+        XCTAssertTrue(a.vault.cache.isWarm)
+
+        // Other codes use the vault-control table.
+        a.model.refresh()
+        a.vault.runners.last?.emit(.error(CtlClientErrorInfo(code: "daemon_stale_binary", message: "stale")))
+        XCTAssertEqual(a.model.errorMessage, "Restart pvaultd on alice@vault-host: it is running an older build")
+        a.vault.runners.last?.exit(status: 1)
+
+        // An exit without a final event.
+        a.model.refresh()
+        XCTAssertNil(a.model.errorMessage)
+        a.vault.runners.last?.exit(status: 1, stderr: "boom\u{202E}")
+        XCTAssertEqual(a.model.errorMessage, "pvault ctl-client ended unexpectedly: boom\\u{202e}")
+        XCTAssertEqual(a.model.phase, .idle)
+    }
+
+    func testAuditWipeKeepsEntriesWindowCloseClears() {
+        let a = makeAuditHarness()
+        guard a.openAndLoad() != nil else {
+            return XCTFail("no helper spawned")
+        }
+        a.model.verifyChain()
+        a.vault.runners.last?.emit(.ready(.session))
+        a.vault.runners.last?.emit(.auditVerify(AuditHarness.verified))
+        a.vault.runners.last?.exit(status: 0)
+        XCTAssertEqual(a.model.rows.count, 3)
+        XCTAssertNotNil(a.model.verify)
+
+        // A wipe (popover Lock) stops the running helper and keeps the entries.
+        a.model.refresh()
+        guard let running = a.vault.runners.last else {
+            return XCTFail("no helper spawned")
+        }
+        XCTAssertEqual(a.model.phase, .loading)
+        a.vault.cache.wipe(.vaultLocked)
+        XCTAssertTrue(running.terminated)
+        XCTAssertEqual(a.model.rows.count, 3)
+        XCTAssertEqual(a.model.tail, AuditHarness.tail)
+        XCTAssertEqual(a.model.verify, AuditHarness.verified)
+        XCTAssertNotNil(a.model.verifiedAt)
+        XCTAssertTrue(a.model.needsPassword)
+        XCTAssertEqual(a.model.phase, .awaitingPassword(.load))
+        // Late events of the stopped helper are ignored.
+        running.emit(.ready(.session))
+        XCTAssertTrue(running.commands.isEmpty)
+
+        // Closing the window clears everything.
+        a.model.windowClosed()
+        XCTAssertTrue(a.model.rows.isEmpty)
+        XCTAssertTrue(a.model.visibleRows.isEmpty)
+        XCTAssertNil(a.model.tail)
+        XCTAssertNil(a.model.verify)
+        XCTAssertNil(a.model.verifiedAt)
+        XCTAssertNil(a.model.errorMessage)
+        XCTAssertNil(a.model.lockedBanner)
+        XCTAssertNil(a.model.kdfMismatch)
+        XCTAssertFalse(a.model.needsPassword)
+        XCTAssertEqual(a.model.phase, .idle)
+
+        // A wipe while the window is closed does not ask for the password.
+        a.vault.warmCache()
+        a.vault.cache.wipe(.sleep)
+        XCTAssertFalse(a.model.needsPassword)
+        XCTAssertEqual(a.model.phase, .idle)
+
+        // Reopening asks again (cold).
+        a.model.windowOpened()
+        XCTAssertTrue(a.model.needsPassword)
+        XCTAssertEqual(a.model.phase, .awaitingPassword(.load))
+    }
+
+    func testColdCacheHostChangeClearsAuditEntries() {
+        let a = makeAuditHarness()
+        guard a.openAndLoad() != nil else {
+            return XCTFail("no helper spawned")
+        }
+        a.vault.cache.wipe(.forgetPassword)
+        a.model.cancelPassword()
+        XCTAssertFalse(a.vault.cache.isWarm)
+        XCTAssertEqual(a.model.rows.count, 3)
+
+        a.vault.settings.sshTarget = VaultHarness.otherHost
+        XCTAssertTrue(a.model.rows.isEmpty)
+        XCTAssertNil(a.model.tail)
+        XCTAssertNil(a.model.verify)
+        XCTAssertFalse(a.model.needsPassword)
+        XCTAssertEqual(a.model.phase, .idle)
+        XCTAssertEqual(a.vault.wipeReasons, [.forgetPassword])
+
+        // A remote binary change also clears and stops the running helper.
+        a.vault.warmCache()
+        a.model.refresh()
+        guard let running = a.vault.runners.last else {
+            return XCTFail("no helper spawned")
+        }
+        XCTAssertEqual(running.arguments, VaultHarness.baseArguments(host: VaultHarness.otherHost))
+        running.emit(.ready(.session))
+        running.emit(.auditTail(AuditHarness.tail))
+        running.exit(status: 0)
+        XCTAssertEqual(a.model.rows.count, 3)
+        a.model.refresh()
+        guard let second = a.vault.runners.last, second !== running else {
+            return XCTFail("no helper spawned")
+        }
+        a.vault.settings.remoteBin = "/opt/pvault/bin/pvault"
+        XCTAssertTrue(second.terminated)
+        XCTAssertTrue(a.model.rows.isEmpty)
+        XCTAssertEqual(a.model.phase, .idle)
+    }
+
+    func testAuditKdfMismatchTrustAndRetry() {
+        let a = makeAuditHarness()
+        let pinned = VaultHarness.saltA + ":2"
+        let observed = VaultHarness.saltB + ":2"
+        a.vault.settings.setKdfPin(pinned, for: VaultHarness.host)
+        a.vault.warmCache()
+
+        a.model.windowOpened()
+        guard let first = a.vault.runners.last else {
+            return XCTFail("no helper spawned")
+        }
+        XCTAssertEqual(first.arguments, VaultHarness.baseArguments() + ["--kdf-pin", pinned])
+        first.emit(.error(CtlClientErrorInfo(
+            code: "kdf_pin_mismatch",
+            message: "kdf parameters differ",
+            salt: VaultHarness.saltB,
+            kdfId: 2
+        )))
+        XCTAssertEqual(
+            a.model.kdfMismatch,
+            KdfMismatchInfo(pinned: pinned, observedSalt: VaultHarness.saltB, observedKdfId: 2)
+        )
+        XCTAssertFalse(a.model.needsPassword)
+        first.exit(status: 1)
+        XCTAssertEqual(a.model.phase, .idle)
+        XCTAssertNil(a.model.errorMessage)
+
+        // Cancel keeps the stored pin.
+        a.model.cancelKdfMismatch()
+        XCTAssertNil(a.model.kdfMismatch)
+        XCTAssertEqual(a.vault.settings.kdfPin(for: VaultHarness.host), pinned)
+
+        // Verify Chain hits the mismatch again; Trust & Retry re-runs it with the observed pin.
+        a.model.verifyChain()
+        guard let second = a.vault.runners.last, second !== first else {
+            return XCTFail("no helper spawned")
+        }
+        XCTAssertEqual(second.arguments, VaultHarness.baseArguments() + ["--kdf-pin", pinned])
+        second.emit(.error(CtlClientErrorInfo(
+            code: "kdf_pin_mismatch",
+            message: "kdf parameters differ",
+            salt: VaultHarness.saltB,
+            kdfId: 2
+        )))
+        second.exit(status: 1)
+        a.model.trustAndRetry()
+        XCTAssertNil(a.model.kdfMismatch)
+        guard let retry = a.vault.runners.last, retry !== second else {
+            return XCTFail("no retry helper")
+        }
+        XCTAssertEqual(retry.arguments, VaultHarness.baseArguments() + ["--kdf-pin", observed])
+        XCTAssertEqual(a.model.phase, .verifying)
+        retry.emit(.kdf(salt: VaultHarness.saltB, kdfId: 2, locked: false))
+        XCTAssertEqual(a.vault.settings.kdfPin(for: VaultHarness.host), pinned)
+        retry.emit(.ready(.session))
+        XCTAssertEqual(a.vault.settings.kdfPin(for: VaultHarness.host), observed)
+        XCTAssertEqual(retry.commands, [.auditVerify])
+
+        // The trusted pin is used once; later runs read the saved one.
+        retry.emit(.auditVerify(AuditHarness.verified))
+        retry.exit(status: 0)
+        a.model.refresh()
+        XCTAssertEqual(a.vault.runners.last?.arguments, VaultHarness.baseArguments() + ["--kdf-pin", observed])
+    }
+
+    func testAuditPinSavedAfterReadySession() {
+        let a = makeAuditHarness()
+        let pinA = VaultHarness.saltA + ":2"
+        a.vault.warmCache()
+
+        // An error before `ready` saves nothing.
+        a.model.windowOpened()
+        guard let failed = a.vault.runners.last else {
+            return XCTFail("no helper spawned")
+        }
+        XCTAssertEqual(failed.arguments, VaultHarness.baseArguments())
+        failed.emit(.kdf(salt: VaultHarness.saltA, kdfId: 2, locked: false))
+        failed.emit(.error(CtlClientErrorInfo(code: "rate_limited", message: "slow down", retryAfterSecs: 30)))
+        failed.exit(status: 1)
+        XCTAssertNil(a.vault.settings.kdfPin(for: VaultHarness.host))
+        XCTAssertEqual(a.model.errorMessage, "Too many failed attempts; retry in 30s")
+        XCTAssertTrue(a.vault.cache.isWarm)
+
+        a.model.refresh()
+        guard let runner = a.vault.runners.last, runner !== failed else {
+            return XCTFail("no helper spawned")
+        }
+        runner.emit(.kdf(salt: VaultHarness.saltA, kdfId: 2, locked: false))
+        XCTAssertNil(a.vault.settings.kdfPin(for: VaultHarness.host))
+        runner.emit(.ready(.session))
+        XCTAssertEqual(a.vault.settings.kdfPin(for: VaultHarness.host), pinA)
+        runner.emit(.auditTail(AuditHarness.tail))
+        runner.exit(status: 0)
+
+        // An existing pin is not overwritten without Trust & Retry.
+        a.model.refresh()
+        guard let next = a.vault.runners.last, next !== runner else {
+            return XCTFail("no helper spawned")
+        }
+        XCTAssertEqual(next.arguments, VaultHarness.baseArguments() + ["--kdf-pin", pinA])
+        next.emit(.kdf(salt: VaultHarness.saltB, kdfId: 1, locked: false))
+        next.emit(.ready(.session))
+        XCTAssertEqual(a.vault.settings.kdfPin(for: VaultHarness.host), pinA)
+    }
+
+    func testAuditWrongPasswordWipes() {
+        let a = makeAuditHarness()
+        guard a.openAndLoad() != nil else {
+            return XCTFail("no helper spawned")
+        }
+
+        a.model.refresh()
+        guard let runner = a.vault.runners.last else {
+            return XCTFail("no helper spawned")
+        }
+        runner.emit(.error(CtlClientErrorInfo(code: "auth_failed", message: "authentication failed")))
+        XCTAssertTrue(runner.terminated)
+        XCTAssertFalse(a.vault.cache.isWarm)
+        XCTAssertEqual(a.vault.wipeReasons, [.authFailed])
+        XCTAssertTrue(a.model.needsPassword)
+        XCTAssertEqual(a.model.phase, .awaitingPassword(.load))
+        XCTAssertEqual(a.model.errorMessage, "Wrong vault password")
+        // The loaded entries stay visible.
+        XCTAssertEqual(a.model.rows.count, 3)
+        runner.exit(status: 1)
+        XCTAssertEqual(a.model.phase, .awaitingPassword(.load))
+
+        // Verify Chain with a wrong password asks again for the same action.
+        a.model.cancelPassword()
+        a.model.verifyChain()
+        XCTAssertEqual(a.model.phase, .awaitingPassword(.verify))
+        a.model.submitPassword(a.vault.buffer("wrong"))
+        guard let verify = a.vault.runners.last, verify !== runner else {
+            return XCTFail("no helper spawned")
+        }
+        verify.emit(.error(CtlClientErrorInfo(code: "wrong_password_or_tampered", message: "bad password")))
+        XCTAssertFalse(a.vault.cache.isWarm)
+        XCTAssertEqual(a.vault.wipeReasons, [.authFailed, .authFailed])
+        XCTAssertEqual(a.model.phase, .awaitingPassword(.verify))
+        XCTAssertTrue(a.model.needsPassword)
+        XCTAssertEqual(a.model.errorMessage, "Wrong vault password")
+    }
+}
+
+// MARK: - AuditViewerModel test doubles
+
+/// Counts the Audit window's Unlock… hand-overs.
+@MainActor
+final class AuditUnlockLog {
+    var count = 0
+}
+
+/// An `AuditViewerModel` sharing a `VaultHarness`'s settings, cache, runners and Touch ID;
+/// its Unlock… calls the harness's `VaultControlModel`.
+@MainActor
+final class AuditHarness {
+    let vault: VaultHarness
+    let unlocks: AuditUnlockLog
+    let model: AuditViewerModel
+
+    init(requireTouchID: Bool = false) {
+        let vault = VaultHarness(requireTouchID: requireTouchID)
+        let unlocks = AuditUnlockLog()
+        let clock = vault.clock
+        self.vault = vault
+        self.unlocks = unlocks
+        self.model = AuditViewerModel(
+            settings: vault.settings,
+            cache: vault.cache,
+            runnerFactory: { vault.runners.make() },
+            touchID: vault.touchID,
+            onRequestUnlock: {
+                unlocks.count += 1
+                vault.model.requestUnlock(ttlSecs: VaultControlModel.defaultUnlockTTL)
+            },
+            now: { clock.now }
+        )
+    }
+
+    nonisolated static let tail = AuditTailResult(
+        lines: [
+            #"{"seq":1,"ts":"2026-12-11T09:14:02Z","event":"exec_start","tool":"gh","argv":["pr","list"],"decision":"allowed"}"#,
+            #"{"seq":2,"ts":"2026-12-11T09:14:05Z","event":"ctl_auth","decision":"denied","code":"auth_failed"}"#,
+            #"{"seq":3,"event":"#,
+        ],
+        cut: [],
+        requested: 500,
+        truncated: false
+    )
+
+    nonisolated static let verified = VerifyResult(
+        ok: true,
+        files: 2,
+        entries: 12345,
+        checkpoints: 41,
+        info: ["checkpoint 41 verified"],
+        warnings: [],
+        error: nil,
+        infoTruncated: false,
+        warningsTruncated: false
+    )
+
+    /// Opens the window with a warm cache and loads `tail` (no Touch ID).
+    func openAndLoad() -> FakeCtlRunner? {
+        vault.warmCache()
+        model.windowOpened()
+        guard let runner = vault.runners.last else { return nil }
+        runner.emit(.kdf(salt: VaultHarness.saltA, kdfId: 2, locked: false))
+        runner.emit(.ready(.session))
+        runner.emit(.auditTail(Self.tail))
+        runner.exit(status: 0)
+        return runner
+    }
 }

@@ -48,6 +48,18 @@ final class AppModel: ObservableObject {
     /// Popover Vault strip state (status, Unlock, +TTL, Lock); created on first use.
     lazy var vaultControl: VaultControlModel = makeVaultControl()
 
+    /// Audit window state; created on first use.
+    lazy var auditViewer: AuditViewerModel = AuditViewerModel(
+        settings: settings,
+        cache: passwordCache,
+        runnerFactory: { CtlClientRunner() },
+        touchID: SystemTouchID(unavailableMessage: TouchIDGate.controlUnavailableMessage),
+        onRequestUnlock: { [weak self] in
+            self?.vaultControl.requestUnlock(ttlSecs: VaultControlModel.defaultUnlockTTL)
+        },
+        now: Date.init
+    )
+
     @Published var keyState: KeyState = .loading
     @Published var activeTab: PopoverTab = .approvals
     @Published var focusedApprovalId: String?
@@ -66,6 +78,7 @@ final class AppModel: ObservableObject {
     private var copiedClearTask: Task<Void, Never>?
     private var policyEditorWindowController: PolicyEditorWindowController?
     private var vaultPanelController: VaultPasswordPanelController?
+    private var auditWindowController: AuditWindowController?
 
     convenience init() {
         self.init(
@@ -186,6 +199,30 @@ final class AppModel: ObservableObject {
         if policyEditor.state == .locked, !policyEditor.needsPassword, policyEditor.kdfMismatch == nil {
             policyEditor.requestLoad()
         }
+    }
+
+    // MARK: - Audit window
+
+    /// Shows the Audit window. A warm cache loads at once (after Touch ID when required);
+    /// a cold one asks for the password in a sheet.
+    func openAudit() {
+        guard canOpenPolicyEditor else { return }
+        let controller: AuditWindowController
+        if let existing = auditWindowController {
+            controller = existing
+        } else {
+            controller = AuditWindowController(
+                model: auditViewer,
+                cache: passwordCache,
+                onClose: { [weak self] in
+                    self?.secureWindowDidClose(.audit)
+                }
+            )
+            auditWindowController = controller
+        }
+        secureWindowDidOpen(.audit)
+        controller.show()
+        auditViewer.windowOpened()
     }
 
     private func wireCallbacks() {
@@ -613,6 +650,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model?.policyEditor.shutdown()
         // Stop any vault-control helper and close its panel.
         model?.vaultControl.shutdown()
+        // Stop any audit helper and close its sheets.
+        model?.auditViewer.shutdown()
         model?.engine.stop()
         if let screenUnlockObserver {
             DistributedNotificationCenter.default().removeObserver(screenUnlockObserver)

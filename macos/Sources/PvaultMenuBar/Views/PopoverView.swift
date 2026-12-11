@@ -74,6 +74,13 @@ struct PopoverView: View {
                 .font(.caption)
                 .disabled(!model.canOpenPolicyEditor)
                 .help("Edit tool rules of the vault policy on the SSH host")
+                Button("Audit\u{2026}") {
+                    model.openAudit()
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+                .disabled(!model.canOpenPolicyEditor)
+                .help("Read and verify the vault audit log on the SSH host")
                 Button("Quit") {
                     NSApp.terminate(nil)
                 }
