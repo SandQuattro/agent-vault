@@ -140,15 +140,20 @@ final class AppModel: ObservableObject {
             }
             .store(in: &cancellables)
 
+        // @Published emits in willSet, and the status icon reads the model, so it
+        // must run after the new value is stored.
         engine.$state
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.onStatusAppearanceChanged?() }
             .store(in: &cancellables)
 
         engine.$pending
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.onStatusAppearanceChanged?() }
             .store(in: &cancellables)
 
         $keyState
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.onStatusAppearanceChanged?() }
             .store(in: &cancellables)
     }
