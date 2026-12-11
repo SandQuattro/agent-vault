@@ -23,7 +23,7 @@ Supports gh, wrangler, aws, psql, stripe, glab, and explicitly pinned custom exe
 2. The shim forwards the request over an exec-only Unix socket (`agent.sock`) to the local daemon `pvaultd`.
 3. `pvaultd` verifies the **ML-DSA-87 signed policy** against the signer key held in the decrypted vault body, verifies the tool's **SHA-256 binary hash** (with `O_NOFOLLOW`), and checks argument/endpoint rules.
 4. For allowed commands, `pvaultd` spawns the pinned binary in an isolated ephemeral `HOME`, injects the secret only into that child process's `env`, and runs stdout/stderr through an exact **streaming scrubber** (redacting raw, base64, hex, JSON-escaped, and percent-encoded matches).
-5. Sensitive commands (`pr merge`, `deploy`, `delete`, `api`, mutating SQL) pause and wait for explicit human confirmation via `pvault watch`, `pvault approve <ID>`, or a least-privilege remote approver such as the Telegram bridge (`pvault-tg`) or the macOS menu bar app (`PvaultMenuBar.app`).
+5. Sensitive commands (`pr merge --admin`, `deploy`, `delete`, `api`, mutating SQL) pause and wait for explicit human confirmation via `pvault watch`, `pvault approve <ID>`, or a least-privilege remote approver such as the Telegram bridge (`pvault-tg`) or the macOS menu bar app (`PvaultMenuBar.app`).
 6. Every allow, deny, approval, and admin action is recorded in a tamper-evident **BLAKE3 MAC-chained audit log** with periodic **ML-DSA-87 checkpoints**.
 
 ---

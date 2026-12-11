@@ -240,12 +240,12 @@ mod tests {
 
     #[test]
     fn check_approve_verdict_has_rule_text() {
-        let line = check_line(&gh_input(Some(&["pr", "merge", "12"])).to_string()).unwrap();
+        let line = check_line(&gh_input(Some(&["pr", "checkout", "12"])).to_string()).unwrap();
         let out: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(out["verdict"], "approve");
-        assert_eq!(out["rule"], "approve_prefix: pr merge");
+        assert_eq!(out["rule"], "approve_prefix: pr checkout");
         assert!(
-            line.ends_with(r#","verdict":"approve","rule":"approve_prefix: pr merge"}"#),
+            line.ends_with(r#","verdict":"approve","rule":"approve_prefix: pr checkout"}"#),
             "{line}"
         );
         assert!(line.starts_with(r#"{"effective":{"#), "{line}");

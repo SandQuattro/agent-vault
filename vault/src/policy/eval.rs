@@ -2678,10 +2678,10 @@ mod tests {
             ),
             // Anchored non_flag_seq.
             (
-                "gh pr --web merge 42",
+                "gh pr --web checkout 42",
                 &gh_h,
-                argv(&["pr", "--web", "merge", "42"]),
-                Approve("approve_prefix: pr merge"),
+                argv(&["pr", "--web", "checkout", "42"]),
+                Approve("approve_prefix: pr checkout"),
             ),
             (
                 "aws sts --no-paginate get-session-token (preset)",
@@ -2943,6 +2943,37 @@ mod tests {
                 &gh_h,
                 argv(&["run", "download", "1"]),
                 Allow,
+            ),
+            // gh preset: `pr merge` runs without approval, `--admin` asks.
+            (
+                "gh H pr merge 42",
+                &gh_h,
+                argv(&["pr", "merge", "42"]),
+                Allow,
+            ),
+            (
+                "gh C pr merge 42",
+                &gh_c,
+                argv(&["pr", "merge", "42"]),
+                Allow,
+            ),
+            (
+                "gh pr merge --auto --squash 42",
+                &gh_h,
+                argv(&["pr", "merge", "--auto", "--squash", "42"]),
+                Allow,
+            ),
+            (
+                "gh pr merge 42 --admin",
+                &gh_h,
+                argv(&["pr", "merge", "42", "--admin"]),
+                Approve("approve_token_ci: --admin"),
+            ),
+            (
+                "gh pr merge --admin=true 42",
+                &gh_h,
+                argv(&["pr", "merge", "--admin=true", "42"]),
+                Approve("approve_token_ci: --admin=*"),
             ),
             // Limits and NUL.
             (

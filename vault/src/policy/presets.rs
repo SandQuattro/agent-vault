@@ -106,7 +106,6 @@ static GH: Preset = Preset {
     deny_options: &["--hostname", "--debug"],
     deny_tokens: &[],
     approve_prefixes: &[
-        &["pr", "merge"],
         &["pr", "checkout"],
         &["repo", "delete"],
         &["release", "create"],
@@ -114,7 +113,8 @@ static GH: Preset = Preset {
         &["workflow", "run"],
         &["api"],
     ],
-    approve_tokens_ci: &[],
+    // `gh pr merge` runs without approval; `--admin` bypasses branch protection.
+    approve_tokens_ci: &["--admin", "--admin=*"],
     path_exempt_prefixes: &[&["api"]],
     static_env: &[("GH_PROMPT_DISABLED", "1"), ("GH_NO_UPDATE_NOTIFIER", "1")],
     immutable_env: &[],
@@ -922,7 +922,6 @@ STRIPE_*";
         assert_eq!(
             toks(gh.approve_prefixes),
             v(&[
-                "pr merge",
                 "pr checkout",
                 "repo delete",
                 "release create",
@@ -931,6 +930,7 @@ STRIPE_*";
                 "api"
             ])
         );
+        assert_eq!(gh.approve_tokens_ci, ["--admin", "--admin=*"]);
         assert_eq!(toks(gh.path_exempt_prefixes), v(&["api"]));
         assert_eq!(
             gh.static_env,
