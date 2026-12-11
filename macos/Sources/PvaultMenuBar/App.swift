@@ -12,6 +12,13 @@ enum KeyState: Equatable {
     case helperError(String)
 }
 
+/// A window that may read the cached vault password. The cache is wiped with
+/// `.windowClosed` only when the last open one closes.
+enum SecureWindowKind: Hashable, Sendable {
+    case rules
+    case audit
+}
+
 enum PopoverTab: Hashable {
     case approvals
     case onboarding
@@ -24,7 +31,7 @@ final class AppModel: ObservableObject {
     let keychain: KeychainStore
     let engine: EngineController
     let notifications: NotificationManager
-    /// RAM-only vault password for the Rules window.
+    /// RAM-only vault password shared by Rules, popover Unlock / +TTL and Audit.
     let passwordCache: PasswordCache
 
     /// Rules window state; created on first use.
@@ -33,7 +40,7 @@ final class AppModel: ObservableObject {
         cache: passwordCache,
         runnerFactory: { PolicyClientRunner() },
         checker: PolicyCheckRunner(),
-        touchID: SystemTouchID(),
+        touchID: SystemTouchID(unavailableMessage: TouchIDGate.rulesUnavailableMessage),
         pendingCount: { [weak self] in self?.engine.pending.count ?? 0 },
         now: Date.init
     )
@@ -44,6 +51,9 @@ final class AppModel: ObservableObject {
     @Published var touchIDErrorByApprovalId: [String: String] = [:]
     @Published var copiedBanner: String?
     @Published var notificationStatus: String = "Checking\u{2026}"
+    /// Open Rules / Audit windows, tracked explicitly (never derived from
+    /// `window.isVisible`, which is `false` for a miniaturized window).
+    @Published private(set) var openSecureWindows: Set<SecureWindowKind> = []
 
     var onOpenPopover: (() -> Void)?
     var onStatusAppearanceChanged: (() -> Void)?
@@ -81,6 +91,20 @@ final class AppModel: ObservableObject {
         wireObservers()
     }
 
+    // MARK: - Secure windows
+
+    func secureWindowDidOpen(_ kind: SecureWindowKind) {
+        openSecureWindows.insert(kind)
+    }
+
+    /// Removes `kind`; wipes the cached password only when no secure window stays open.
+    func secureWindowDidClose(_ kind: SecureWindowKind) {
+        openSecureWindows.remove(kind)
+        if openSecureWindows.isEmpty {
+            passwordCache.wipe(.windowClosed)
+        }
+    }
+
     // MARK: - Rules window
 
     /// The Rules window needs a usable SSH target and remote binary, not an approver key.
@@ -97,9 +121,18 @@ final class AppModel: ObservableObject {
         if let existing = policyEditorWindowController {
             controller = existing
         } else {
-            controller = PolicyEditorWindowController(model: policyEditor, cache: passwordCache)
+            controller = PolicyEditorWindowController(
+                model: policyEditor,
+                isOnlySecureWindow: { [weak self] in
+                    !(self?.openSecureWindows.contains(.audit) ?? false)
+                },
+                onClose: { [weak self] in
+                    self?.secureWindowDidClose(.rules)
+                }
+            )
             policyEditorWindowController = controller
         }
+        secureWindowDidOpen(.rules)
         controller.show()
         if let promote {
             policyEditor.beginPromote(promote)

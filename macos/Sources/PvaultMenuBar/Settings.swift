@@ -59,7 +59,9 @@ final class AppSettings: ObservableObject {
         }
     }
 
-    /// Trust-on-first-use KDF pins for the Rules window: `[sshTarget: "<salt_hex>:<kdf_id>"]`.
+    /// Trust-on-first-use KDF pins `[sshTarget: "<salt_hex>:<kdf_id>"]`, one per host,
+    /// shared by Rules, vault control and Audit. The key `policyKdfPins` is unchanged so
+    /// existing pins keep working.
     @Published var policyKdfPins: [String: String] {
         didSet {
             defaults.set(policyKdfPins, forKey: Keys.policyKdfPins)

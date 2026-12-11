@@ -81,6 +81,10 @@ struct PolicyEditorView: View {
         case .password:
             PasswordPrompt(
                 hostLabel: model.hostLabel,
+                title: "Unlock vault rules",
+                purposeNote: "It never crosses SSH.",
+                touchIDNote: "Touch ID is required before the policy is read.",
+                warning: nil,
                 errorMessage: model.errorMessage,
                 touchIDRequired: model.settings.requireTouchID,
                 onSubmit: { buffer in
@@ -301,11 +305,11 @@ struct PolicyEditorView: View {
             .disabled(!canRevertSelected)
             .help("Discard the draft of the selected tool")
 
-            Button("Lock") {
-                model.lock()
+            Button("Forget Password") {
+                model.forgetPassword()
             }
             .disabled(!cache.isWarm && model.state == .locked)
-            .help("Wipe the cached password")
+            .help("Wipe the cached vault password")
 
             if model.state == .locked {
                 Button("Unlock\u{2026}") {

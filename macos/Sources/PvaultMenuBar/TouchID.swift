@@ -25,6 +25,7 @@ enum TouchIDError: Error, Equatable, Sendable {
 enum TouchIDGate {
     static let unavailableMessage = "Touch ID unavailable — disable the setting to approve"
     static let rulesUnavailableMessage = "Touch ID unavailable — disable the setting to edit rules"
+    static let controlUnavailableMessage = "Touch ID unavailable — disable the setting to control the vault"
 
     /// Whether biometric authentication can be evaluated right now.
     static func canEvaluateBiometrics() -> Bool {
@@ -75,14 +76,21 @@ enum TouchIDGate {
     }
 }
 
-/// Touch ID for the Rules window (injectable for tests).
+/// Touch ID for the Rules window, vault control and Audit (injectable for tests).
 protocol TouchIDAuthorizing {
     @MainActor func canEvaluateBiometrics() -> Bool
     @MainActor func authorize(reason: String) async -> Result<Void, TouchIDError>
 }
 
-/// The system `LocalAuthentication` gate with the rules-specific unavailable message.
+/// The system `LocalAuthentication` gate with a feature-specific unavailable message
+/// (`TouchIDGate.rulesUnavailableMessage` or `TouchIDGate.controlUnavailableMessage`).
 struct SystemTouchID: TouchIDAuthorizing {
+    let unavailableMessage: String
+
+    init(unavailableMessage: String) {
+        self.unavailableMessage = unavailableMessage
+    }
+
     @MainActor
     func canEvaluateBiometrics() -> Bool {
         TouchIDGate.canEvaluateBiometrics()
@@ -90,6 +98,6 @@ struct SystemTouchID: TouchIDAuthorizing {
 
     @MainActor
     func authorize(reason: String) async -> Result<Void, TouchIDError> {
-        await TouchIDGate.authorize(reason: reason, unavailableMessage: TouchIDGate.rulesUnavailableMessage)
+        await TouchIDGate.authorize(reason: reason, unavailableMessage: unavailableMessage)
     }
 }

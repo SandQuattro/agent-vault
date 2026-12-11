@@ -114,10 +114,21 @@ struct SecurePasswordField: NSViewRepresentable {
     }
 }
 
-/// The vault-password sheet of the Rules window.
+/// The vault-password prompt (Rules sheet, vault-control panel, Audit sheet).
 struct PasswordPrompt: View {
+    /// The shared RAM-only note shown by every caller before its `purposeNote`.
+    static let ramNote = "The password stays in this Mac's memory only, for at most 10 minutes from entry. It is wiped on sleep, screen lock, Lock, Forget, a wrong password, turning off Touch ID, changing the host, closing the last Rules or Audit window and quitting, and is never written to the Keychain, disk, logs or the pasteboard. AppKit may keep transient copies of the typed text that the app cannot zero."
+
     /// Already escaped (`PolicyEditorModel.hostLabel`).
     let hostLabel: String
+    /// Static per caller ("Unlock vault rules", "Vault password", "Unlock vault").
+    let title: String
+    /// What happens to the password for this operation; shown after `ramNote`.
+    let purposeNote: String
+    /// Shown when `touchIDRequired`.
+    let touchIDNote: String
+    /// Bold red warning above the notes (already escaped by the caller), or `nil`.
+    let warning: String?
     /// Already escaped by the model.
     let errorMessage: String?
     let touchIDRequired: Bool
@@ -129,7 +140,7 @@ struct PasswordPrompt: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Label {
-                Text("Unlock vault rules")
+                Text(verbatim: title)
                     .font(.headline)
             } icon: {
                 Image(systemName: "lock.shield")
@@ -152,15 +163,28 @@ struct PasswordPrompt: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Text("The password stays in this Mac's memory only, for at most 10 minutes. It is wiped on sleep, screen lock, Lock, a wrong password, closing this window and quitting, and is never written to the Keychain, disk, logs or the pasteboard. It never crosses SSH. AppKit may keep transient copies of the typed text that the app cannot zero.")
+            if let warning {
+                Text(verbatim: warning)
+                    .font(.caption.bold())
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Text(verbatim: Self.ramNote)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text(verbatim: purposeNote)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
             if touchIDRequired {
-                Text("Touch ID is required before the policy is read.")
+                Text(verbatim: touchIDNote)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             HStack {

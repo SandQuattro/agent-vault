@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import XCTest
 @testable import PvaultMenuBar
@@ -610,10 +611,15 @@ final class DraftMergeTests: XCTestCase {
         XCTAssertNotNil(h.model.loaded)
         XCTAssertTrue(h.model.hasDrafts)
 
-        // Lock button while already cold still locks and keeps drafts.
-        h.model.lock()
+        var wipeReasons: [PasswordCache.WipeReason] = []
+        let wipeSub = h.cache.wipes.sink { wipeReasons.append($0) }
+        defer { wipeSub.cancel() }
+
+        // Forget Password while already cold still locks and keeps drafts (nothing on `wipes`).
+        h.model.forgetPassword()
         XCTAssertEqual(h.model.state, .locked)
         XCTAssertEqual(h.model.drafts, ["gh": draft])
+        XCTAssertEqual(wipeReasons, [])
 
         // Re-authenticate: the merge keeps the draft (base unchanged).
         await h.unlockAndLoad(F.policy(["gh": F.rules()]))
@@ -631,7 +637,11 @@ final class DraftMergeTests: XCTestCase {
         // Also when the cache is already cold.
         await h.unlockAndLoad(F.policy(["gh": F.rules()]))
         h.model.updateDraft(tool: "gh", rules: draft)
-        h.model.lock()
+        wipeReasons = []
+        h.model.forgetPassword()
+        XCTAssertFalse(h.cache.isWarm)
+        XCTAssertEqual(wipeReasons, [.forgetPassword])
+        XCTAssertEqual(h.model.state, .locked)
         XCTAssertEqual(h.model.drafts, ["gh": draft])
         h.settings.remoteBin = "/opt/pvault"
         XCTAssertNil(h.model.loaded)

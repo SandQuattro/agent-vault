@@ -44,8 +44,8 @@ struct SettingsView: View {
                 Text("Security & Startup")
                     .font(.headline)
 
-                Toggle("Require Touch ID (approve, read and sign rules)", isOn: $settings.requireTouchID)
-                Text("Approve, and reading, previewing and signing tool rules, need Touch ID. Deny never requires Touch ID. Never falls back to account password. Turning it off wipes a cached rules password.")
+                Toggle("Require Touch ID (approve, vault control, audit and rules)", isOn: $settings.requireTouchID)
+                Text("Approve, Unlock, +TTL, reading or verifying the audit log, and reading, previewing and signing rules need Touch ID. Deny, Lock and Status never do. Never falls back to the account password. Turning it off wipes the cached vault password.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -63,7 +63,7 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                Text("The Rules window pins each host's vault KDF parameters on first use and asks before trusting new ones (expected after pvault passwd).")
+                Text("Rules, vault control and Audit share one KDF pin per host, saved on first use; you are asked before new values are trusted (expected after pvault passwd).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
