@@ -280,3 +280,158 @@ enum TTLFormat {
         }
     }
 }
+
+// MARK: - Audit viewer
+
+/// One raw audit line decoded for the Audit window. Every field is optional and unknown
+/// keys are ignored, so newer daemons can add fields without breaking parsing.
+struct AuditRecord: Decodable, Equatable, Sendable {
+    let seq: UInt64?
+    let ts: String?
+    let event: String?
+    let tool: String?
+    let argv: [String]?
+    let cwd: String?
+    let workspace: String?
+    let socket: String?
+    let decision: String?
+    let code: String?
+    let exit: Int32?
+    let approver: String?
+    let generation: UInt64?
+
+    /// `decision`, else `code`, else `"—"`.
+    var outcome: String {
+        decision ?? code ?? "\u{2014}"
+    }
+}
+
+/// One `audit_tail` line. `record == nil` marks an unparsed row (cut by the daemon or
+/// not a decodable JSON object); only `raw` is shown for it.
+struct AuditRow: Identifiable, Equatable, Sendable {
+    /// Index into `AuditTailResult.lines`.
+    let id: Int
+    let raw: String
+    let record: AuditRecord?
+
+    static func rows(from tail: AuditTailResult) -> [AuditRow] {
+        let cut = Set(tail.cut)
+        let decoder = JSONDecoder()
+        var rows: [AuditRow] = []
+        rows.reserveCapacity(tail.lines.count)
+        for (index, line) in tail.lines.enumerated() {
+            let record: AuditRecord?
+            if cut.contains(index) {
+                record = nil
+            } else {
+                record = try? decoder.decode(AuditRecord.self, from: Data(line.utf8))
+            }
+            rows.append(AuditRow(id: index, raw: line, record: record))
+        }
+        return rows
+    }
+}
+
+/// The Audit window's search box and Event / Tool / Outcome pickers (`nil` = All).
+struct AuditFilter: Equatable, Sendable {
+    var search = ""
+    var event: String?
+    var tool: String?
+    var outcome: String?
+
+    /// `search` is a case-insensitive substring of the raw line (empty matches all).
+    /// Each set picker must equal the record's field; unparsed rows match only while
+    /// every picker is All.
+    func matches(_ row: AuditRow) -> Bool {
+        if !search.isEmpty, row.raw.range(of: search, options: .caseInsensitive) == nil {
+            return false
+        }
+        guard let record = row.record else {
+            return event == nil && tool == nil && outcome == nil
+        }
+        if let event, record.event != event {
+            return false
+        }
+        if let tool, record.tool != tool {
+            return false
+        }
+        if let outcome, record.outcome != outcome {
+            return false
+        }
+        return true
+    }
+
+    func apply(_ rows: [AuditRow]) -> [AuditRow] {
+        rows.filter { matches($0) }
+    }
+}
+
+/// The picker values: sorted distinct values of the parsed rows.
+struct AuditFacets: Equatable, Sendable {
+    let events: [String]
+    let tools: [String]
+    let outcomes: [String]
+
+    static func from(_ rows: [AuditRow]) -> AuditFacets {
+        var events = Set<String>()
+        var tools = Set<String>()
+        var outcomes = Set<String>()
+        for row in rows {
+            guard let record = row.record else { continue }
+            if let event = record.event {
+                events.insert(event)
+            }
+            if let tool = record.tool {
+                tools.insert(tool)
+            }
+            outcomes.insert(record.outcome)
+        }
+        return AuditFacets(events: events.sorted(), tools: tools.sorted(), outcomes: outcomes.sorted())
+    }
+}
+
+extension AuditTailResult {
+    /// Claims the reply size limit only when the daemon reports `truncated`, so a short
+    /// log (`lines.count < requested`) shows a neutral count.
+    var countBanner: String {
+        if truncated {
+            return "Showing the newest " + String(lines.count) + " of " + String(requested)
+                + " lines (reply size limit)"
+        }
+        return String(lines.count) + " lines"
+    }
+}
+
+/// Verify Chain banner texts. `verify` escapes the daemon's error and warning text.
+enum AuditBanner {
+    static let notVerified = "Not verified \u{2014} click Verify Chain to attest log integrity"
+    static let verifyCaveat = "Verification covers the whole chain at verification time, not only the listed lines, and assumes the host relay has not previously captured ROOT."
+
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    /// `"Chain OK · N entries · N files · N checkpoints · verified HH:mm"` or
+    /// `"Chain FAILED: <error> · <first warning>"`, plus `" (list cut)"` when the daemon
+    /// cut `info` or `warnings`.
+    static func verify(_ r: VerifyResult, at: Date) -> (ok: Bool, text: String) {
+        var text: String
+        if r.ok {
+            text = "Chain OK \u{00B7} " + String(r.entries) + " entries \u{00B7} " + String(r.files)
+                + " files \u{00B7} " + String(r.checkpoints) + " checkpoints \u{00B7} verified "
+                + timeFormatter.string(from: at)
+        } else {
+            text = "Chain FAILED: " + DisplayEscaping.visible(r.error ?? "unknown error")
+            if let warning = r.warnings.first {
+                text += " \u{00B7} " + DisplayEscaping.visible(warning)
+            }
+        }
+        if r.infoTruncated || r.warningsTruncated {
+            text += " (list cut)"
+        }
+        return (r.ok, text)
+    }
+}

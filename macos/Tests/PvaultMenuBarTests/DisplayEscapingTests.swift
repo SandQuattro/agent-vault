@@ -97,4 +97,11 @@ final class DisplayEscapingTests: XCTestCase {
         XCTAssertEqual(DisplayEscaping.visibleDiff("\u{1b}"), "\\x1b")
         XCTAssertEqual(DisplayEscaping.visible("\\u{1b} \u{202E}"), "\\\\u{1b} \\u{202e}")
     }
+
+    func testBidiAuditLineIsEscaped() {
+        let line = "{\"seq\":9,\"tool\":\"gh\u{202E}txt.exe\",\"cwd\":\"/w\u{1}\"}"
+        let shown = DisplayEscaping.visible(line)
+        XCTAssertEqual(shown, "{\"seq\":9,\"tool\":\"gh\\u{202e}txt.exe\",\"cwd\":\"/w\\x01\"}")
+        XCTAssertFalse(shown.unicodeScalars.contains { $0.value == 0x202E || $0.value == 0x01 })
+    }
 }
