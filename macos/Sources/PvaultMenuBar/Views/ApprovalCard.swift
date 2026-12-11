@@ -37,10 +37,10 @@ struct ApprovalCard: View {
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    fieldRow(label: "cwd", value: view.cwd)
+                    fieldRow(label: "cwd", value: view.cwd, alignedColumn: false)
                     ForEach(Array(view.configDigests.enumerated()), id: \.offset) { _, cfg in
                         if cfg.changedSinceLastApproval {
-                            configDigestRow(cfg)
+                            configDigestRow(cfg, alignedColumn: false)
                         }
                     }
                 }
@@ -153,12 +153,18 @@ struct ApprovalCard: View {
     }
 
     @ViewBuilder
-    private func fieldRow(label: String, value: String) -> some View {
+    private func fieldRow(label: String, value: String, alignedColumn: Bool = true) -> some View {
         HStack(alignment: .top, spacing: 6) {
-            Text(verbatim: label)
-                .font(.caption.monospaced())
-                .foregroundStyle(.secondary)
-                .frame(width: 78, alignment: .trailing)
+            if alignedColumn {
+                Text(verbatim: label)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 78, alignment: .trailing)
+            } else {
+                Text(verbatim: label)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+            }
             Text(verbatim: value)
                 .font(.caption.monospaced())
                 .textSelection(.enabled)
@@ -167,7 +173,7 @@ struct ApprovalCard: View {
     }
 
     @ViewBuilder
-    private func configDigestRow(_ cfg: ConfigDigestView) -> some View {
+    private func configDigestRow(_ cfg: ConfigDigestView, alignedColumn: Bool = true) -> some View {
         let digestPrefix: String = {
             if let digest = cfg.digest {
                 return String(digest.prefix(16))
@@ -176,10 +182,16 @@ struct ApprovalCard: View {
         }()
 
         HStack(alignment: .top, spacing: 6) {
-            Text("config")
-                .font(.caption.monospaced())
-                .foregroundStyle(.secondary)
-                .frame(width: 78, alignment: .trailing)
+            if alignedColumn {
+                Text("config")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 78, alignment: .trailing)
+            } else {
+                Text("config")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+            }
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(verbatim: "\(cfg.path)  \(digestPrefix)")
                     .font(.caption.monospaced())

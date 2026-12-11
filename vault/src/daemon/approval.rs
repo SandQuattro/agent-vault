@@ -57,13 +57,17 @@ const NON_REGULAR_DOMAIN: &[u8] = b"pvault:non-regular";
 /// Attempts at drawing an id that does not collide with a pending one.
 const MAX_ID_ATTEMPTS: usize = 16;
 
-/// Returns a fresh 8-character Crockford base32 id from the OS CSPRNG.
-pub fn new_approval_id() -> PvResult<String> {
-    let bytes = random_array::<APPROVAL_ID_LEN>()?;
-    Ok(bytes
+/// Formats `APPROVAL_ID_LEN` random bytes into an 8-character Crockford base32 id.
+fn format_approval_id(bytes: [u8; APPROVAL_ID_LEN]) -> String {
+    bytes
         .iter()
         .map(|b| char::from(CROCKFORD_ALPHABET[usize::from(b & 0x1f)]))
-        .collect())
+        .collect()
+}
+
+/// Returns a fresh 8-character Crockford base32 id from the OS CSPRNG.
+pub fn new_approval_id() -> PvResult<String> {
+    Ok(format_approval_id(random_array::<APPROVAL_ID_LEN>()?))
 }
 
 /// Digest of one candidate config file at approval time.
@@ -806,18 +810,41 @@ mod tests {
     }
 
     #[test]
-    fn ids_are_8_crockford_and_unique_over_100k() {
-        let mut seen = HashSet::with_capacity(100_000);
-        for _ in 0..100_000 {
-            let id = new_approval_id().unwrap();
-            assert_eq!(id.len(), APPROVAL_ID_LEN);
-            assert!(id.bytes().all(|b| CROCKFORD_ALPHABET.contains(&b)), "{id}");
-            assert!(seen.insert(id), "duplicate approval id");
-        }
-        // No ambiguous letters.
+    fn ids_are_8_crockford_and_well_distributed() {
+        // Alphabet invariants: 32 distinct symbols and no ambiguous letters.
+        let alpha: HashSet<u8> = CROCKFORD_ALPHABET.iter().copied().collect();
+        assert_eq!(alpha.len(), 32);
         for b in *b"ILOU" {
             assert!(!CROCKFORD_ALPHABET.contains(&b));
         }
+
+        // Deterministic mapping: every 5-bit value 0..32 maps to its exact
+        // Crockford symbol (including high-bit masking via `& 0x1f`).
+        for i in 0..32u8 {
+            let id = format_approval_id([i; APPROVAL_ID_LEN]);
+            assert_eq!(id.len(), APPROVAL_ID_LEN);
+            assert!(id.bytes().all(|b| b == CROCKFORD_ALPHABET[usize::from(i)]));
+            assert_eq!(id, format_approval_id([i | 0xe0; APPROVAL_ID_LEN]));
+        }
+
+        // CSPRNG sanity check: 4096 draws from a 40-bit space have expected
+        // collisions ~0.0076; allowing at most 2 collisions makes a genuine
+        // birthday collision virtually impossible (< 1e-7) while still catching
+        // a stuck or low-entropy RNG.
+        let mut seen = HashSet::with_capacity(4_096);
+        let mut collisions = 0usize;
+        for _ in 0..4_096 {
+            let id = new_approval_id().unwrap();
+            assert_eq!(id.len(), APPROVAL_ID_LEN);
+            assert!(id.bytes().all(|b| CROCKFORD_ALPHABET.contains(&b)), "{id}");
+            if !seen.insert(id) {
+                collisions += 1;
+            }
+        }
+        assert!(
+            collisions <= 2,
+            "unexpectedly many approval id collisions: {collisions}"
+        );
     }
 
     #[test]

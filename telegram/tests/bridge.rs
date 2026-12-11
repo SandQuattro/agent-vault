@@ -33,9 +33,9 @@ enum Call {
     },
 }
 
-/// Parses Telegram HTML (`b`, `i`, `code` and the four escapes) into text
-/// plus entities with UTF-16 offsets, the way the Bot API reports a sent
-/// message.
+/// Parses Telegram HTML (`b`, `i`, `code`, `<blockquote expandable>` and the
+/// four escapes) into text plus entities with UTF-16 offsets, the way the Bot
+/// API reports a sent message.
 fn parse_tg_html(html: &str) -> (String, Vec<MessageEntity>) {
     let mut text = String::new();
     let mut units: i64 = 0;

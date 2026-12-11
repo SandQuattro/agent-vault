@@ -277,6 +277,7 @@ struct Fields {
     secrets_more: usize,
     /// `(path, digest prefix or "absent", changed)`.
     configs: Vec<(String, String, bool)>,
+    configs_changed_more: usize,
     configs_more: usize,
     deadline_unix: u64,
 }
@@ -316,6 +317,7 @@ impl Fields {
                     (d.path.clone(), digest, d.changed_since_last_approval)
                 })
                 .collect(),
+            configs_changed_more: 0,
             configs_more: 0,
             deadline_unix: view.deadline_unix,
         }
@@ -358,6 +360,14 @@ impl Fields {
             let mut line = vec![text("⚠️ CHANGED ")];
             line.extend(config(path, digest));
             body.push(Line(line));
+        }
+        if self.configs_changed_more > 0 {
+            body.push(Line(vec![
+                text("⚠️ CHANGED "),
+                label("config"),
+                text(" "),
+                Seg::Italic(format!("(+{} more)", self.configs_changed_more)),
+            ]));
         }
 
         let quote_start = body.len();
@@ -459,6 +469,30 @@ fn reduce_count<T: Clone>(f: &mut Fields, list: fn(&mut Fields) -> (&mut Vec<T>,
     set(f, lo);
 }
 
+/// Keeps as many configs as fit, prioritizing changed configs so they stay
+/// visible above the collapsed details instead of disappearing into `(+N more)`.
+fn reduce_configs(f: &mut Fields) {
+    let mut full = std::mem::take(&mut f.configs);
+    // Stable sort keeps changed configs first while preserving relative order.
+    full.sort_by_key(|c| !c.2);
+    let set = |f: &mut Fields, k: usize| {
+        f.configs = full[..k].to_vec();
+        f.configs_changed_more = full[k..].iter().filter(|c| c.2).count();
+        f.configs_more = full[k..].iter().filter(|c| !c.2).count();
+    };
+    let (mut lo, mut hi) = (0, full.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        set(f, mid);
+        if f.fits(true) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    set(f, lo);
+}
+
 /// Applies the shortening steps in order until the card fits.
 fn shrink(f: &mut Fields) {
     for cap in ARGV_CAPS {
@@ -503,7 +537,7 @@ fn shrink(f: &mut Fields) {
     if f.fits(true) {
         return;
     }
-    reduce_count(f, |f| (&mut f.configs, &mut f.configs_more));
+    reduce_configs(f);
 }
 
 /// The card lines for `fields`, hard-capped, with the range of lines inside
@@ -973,6 +1007,59 @@ mod tests {
         assert!(card.truncated);
         check_consistent(&card);
         assert!(card.plain_text.contains(" more)"), "{}", card.plain_text);
+    }
+
+    #[test]
+    fn truncated_card_keeps_changed_configs_visible() {
+        // Many unchanged configs before a changed one: shortening drops
+        // unchanged configs first so the changed warning stays above the quote.
+        let mut v = spec_view();
+        v.config_digests = (0..120)
+            .map(|i| ConfigDigestView {
+                path: format!("/home/me/src/shop/config-{i:03}.toml"),
+                digest: Some("1111222233334444".into()),
+                changed_since_last_approval: false,
+            })
+            .collect();
+        v.config_digests.push(ConfigDigestView {
+            path: "/home/me/src/shop/.git/config".into(),
+            digest: Some("deadbeefcafebabe".into()),
+            changed_since_last_approval: true,
+        });
+        let card = render_card(&v, DEADLINE);
+        assert!(card.truncated);
+        check_consistent(&card);
+        let (above_quote, _) = card
+            .html
+            .split_once("<blockquote expandable>")
+            .expect("expected collapsed details");
+        assert!(
+            above_quote.contains("⚠️ CHANGED <b>config</b> <code>/home/me/src/shop/.git/config</code> <code>deadbeefcafebabe</code>"),
+            "{above_quote}"
+        );
+
+        // Even when changed configs alone overflow, the dropped changed count
+        // stays visible as a `⚠️ CHANGED` summary above the quote.
+        let mut v = spec_view();
+        v.config_digests = (0..120)
+            .map(|i| ConfigDigestView {
+                path: format!("/home/me/src/shop/changed-{i:03}.toml"),
+                digest: Some("aaaa1111bbbb2222".into()),
+                changed_since_last_approval: true,
+            })
+            .collect();
+        let card = render_card(&v, DEADLINE);
+        assert!(card.truncated);
+        check_consistent(&card);
+        let (above_quote, _) = card
+            .html
+            .split_once("<blockquote expandable>")
+            .expect("expected collapsed details");
+        assert!(
+            above_quote.contains("⚠️ CHANGED <b>config</b> <i>(+")
+                && above_quote.contains(" more)</i>"),
+            "{above_quote}"
+        );
     }
 
     #[test]
