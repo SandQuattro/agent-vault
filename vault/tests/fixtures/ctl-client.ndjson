@@ -1,0 +1,23 @@
+{"cmd":"init"}
+{"cmd":"init","password_hex":"666978747572652d70617373776f7264"}
+{"cmd":"unlock","password_hex":"666978747572652d70617373776f7264","ttl_secs":28800}
+{"cmd":"status"}
+{"cmd":"lock"}
+{"cmd":"extend_ttl","ttl_secs":3600}
+{"cmd":"audit_tail","n":500}
+{"cmd":"audit_verify"}
+{"event":"kdf","salt":"00112233445566778899aabbccddeeff","kdf_id":2,"locked":false}
+{"event":"ready","auth":"none"}
+{"event":"ready","auth":"session"}
+{"event":"status","status":{"locked":false,"ttl_remaining_secs":27612,"mlock":"locked","pending_approvals":1,"kdf_id":2,"weak_password":false,"signer_fingerprint":"1A2B-3C4D-5E6F-7081-92A3-B4C5-D6E7-F809","generation":42,"daemon_pid":4242,"session_ttl_cap_secs":86400},"authenticated":true}
+{"event":"locked","status":{"locked":true,"ttl_remaining_secs":null,"mlock":"locked","pending_approvals":0,"kdf_id":null,"weak_password":null,"signer_fingerprint":null,"generation":null,"daemon_pid":4242}}
+{"event":"locked","status":null}
+{"event":"unlocked","ttl_secs":28800,"status":{"locked":false,"ttl_remaining_secs":27612,"mlock":"locked","pending_approvals":1,"kdf_id":2,"weak_password":false,"signer_fingerprint":"1A2B-3C4D-5E6F-7081-92A3-B4C5-D6E7-F809","generation":42,"daemon_pid":4242,"session_ttl_cap_secs":86400}}
+{"event":"already_unlocked","status":{"locked":false,"ttl_remaining_secs":27612,"mlock":"locked","pending_approvals":1,"kdf_id":2,"weak_password":false,"signer_fingerprint":"1A2B-3C4D-5E6F-7081-92A3-B4C5-D6E7-F809","generation":42,"daemon_pid":4242,"session_ttl_cap_secs":86400}}
+{"event":"ttl_extended","ttl_secs":3600,"status":{"locked":false,"ttl_remaining_secs":27612,"mlock":"locked","pending_approvals":1,"kdf_id":2,"weak_password":false,"signer_fingerprint":"1A2B-3C4D-5E6F-7081-92A3-B4C5-D6E7-F809","generation":42,"daemon_pid":4242,"session_ttl_cap_secs":86400}}
+{"event":"audit_tail","lines":["{\"seq\":1201,\"ts\":\"2026-12-11T09:14:02Z\",\"event\":\"exec_start\",\"tool\":\"gh\",\"argv\":[\"pr\",\"list\"],\"decision\":\"allowed\",\"x_future\":1}","{\"seq\":1202,\"ts\":\"2026-12-11T09:14:05Z\",\"event\":\"ctl_auth\",\"decision\":\"denied\",\"code\":\"auth_failed\"}","{\"seq\":1203,\"event\":","{\"seq\":1204,\"ts\":\"2026-12-11T09:15:40Z\",\"event\":\"exec_start\",\"tool\":\"gh\",\"argv\":[\"issue\",\"view\",\"7\"],\"decision\":\"allowed\"}"],"cut":[3],"requested":500,"truncated":true}
+{"event":"audit_verify","ok":true,"files":2,"entries":12345,"checkpoints":41,"info":["checkpoint 41 verified"],"warnings":[],"error":null,"info_truncated":false,"warnings_truncated":false}
+{"event":"error","code":"kdf_pin_mismatch","message":"host KDF parameters differ from the pinned values","salt":"0123456789abcdeffedcba9876543210","kdf_id":1}
+{"event":"error","code":"rate_limited","message":"too many failed authentication attempts; retry in 30s","retry_after_secs":30}
+{"event":"error","code":"wrong_password_or_tampered","message":"wrong password or tampered vault"}
+{"event":"error","code":"session_expired","message":"control session expired"}

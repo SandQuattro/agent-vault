@@ -393,10 +393,14 @@ pub(crate) fn die(code: ErrorCode, message: &str) -> ! {
     std::process::exit(1)
 }
 
-/// Copies whole `Control` frames from `r` to `w` until clean EOF (`0`) or
-/// an error (`1`, reported on stderr). Frame bodies are never parsed or
-/// logged.
-fn relay_frames<R: Read, W: Write>(r: &mut R, w: &mut W, from: &str) -> i32 {
+/// The allow-list of a relay direction that carries `Control` frames only.
+pub(crate) const CONTROL_ONLY: &[FrameType] = &[FrameType::Control];
+
+/// Copies whole frames whose type is in `allowed` from `r` to `w` (each
+/// written with its own type) until clean EOF (`0`) or an error (`1`,
+/// reported on stderr); any other frame type is a `protocol_violation`.
+/// Frame bodies are never parsed or logged.
+fn relay_frames<R: Read, W: Write>(r: &mut R, w: &mut W, from: &str, allowed: &[FrameType]) -> i32 {
     let fail = |e: PvError| {
         eprintln!("pvault: {}: {}", e.code.as_str(), e.message);
         1
@@ -404,15 +408,18 @@ fn relay_frames<R: Read, W: Write>(r: &mut R, w: &mut W, from: &str) -> i32 {
     loop {
         match read_frame_blocking(r) {
             Ok(None) => return 0,
-            Ok(Some(frame)) if frame.ty != FrameType::Control => {
+            Ok(Some(frame)) if !allowed.contains(&frame.ty) => {
                 return fail(PvError::new(
                     ErrorCode::ProtocolViolation,
-                    format!("frame {:?} from {from} is not a control frame", frame.ty),
+                    format!(
+                        "frame {:?} from {from} is not allowed on this relay",
+                        frame.ty
+                    ),
                 ));
             }
             Ok(Some(frame)) => {
                 // `write_frame` writes the whole frame, then flushes.
-                if let Err(e) = write_frame(w, FrameType::Control, &frame.body) {
+                if let Err(e) = write_frame(w, frame.ty, &frame.body) {
                     return fail(e);
                 }
             }
@@ -446,15 +453,16 @@ pub fn run_stdio(paths: &PvPaths) -> ! {
         ),
         Err(e) => die(ErrorCode::AdminSocketUntrusted, &e.message),
     }
-    relay_stdio(stream)
+    relay_stdio(stream, CONTROL_ONLY)
 }
 
-/// Relays whole `Control` frames stdin → `stream` and `stream` → stdout
-/// (shared by `approver-stdio` and `policy-stdio`, after their own peer
-/// checks). Exits as soon as either direction ends (`0` on clean EOF, `1`
-/// on an error) without waiting for the other, whose blocking read may
-/// never return. Bodies are never parsed or logged.
-pub(crate) fn relay_stdio(stream: UnixStream) -> ! {
+/// Relays whole frames stdin → `stream` (types in `inbound`) and `stream`
+/// → stdout (`Control` only), shared by `approver-stdio`, `policy-stdio`
+/// and `ctl-stdio` after their own peer checks. Exits as soon as either
+/// direction ends (`0` on clean EOF, `1` on an error) without waiting for
+/// the other, whose blocking read may never return. Bodies are never
+/// parsed or logged.
+pub(crate) fn relay_stdio(stream: UnixStream, inbound: &'static [FrameType]) -> ! {
     let (mut to_sock, mut from_sock) = match (stream.try_clone(), stream.try_clone()) {
         (Ok(a), Ok(b)) => (a, b),
         (Err(e), _) | (_, Err(e)) => die(ErrorCode::IoError, &format!("cannot clone socket: {e}")),
@@ -471,7 +479,7 @@ pub(crate) fn relay_stdio(stream: UnixStream) -> ! {
         "pvault-stdio-in",
         Box::new(move || {
             let stdin = std::io::stdin();
-            let code = relay_frames(&mut stdin.lock(), &mut to_sock, "stdin");
+            let code = relay_frames(&mut stdin.lock(), &mut to_sock, "stdin", inbound);
             let _ = tx.send(code);
         }),
     );
@@ -479,7 +487,12 @@ pub(crate) fn relay_stdio(stream: UnixStream) -> ! {
         "pvault-stdio-out",
         Box::new(move || {
             // `Stdout` (not a held lock) so the main thread can still flush.
-            let code = relay_frames(&mut from_sock, &mut std::io::stdout(), "daemon");
+            let code = relay_frames(
+                &mut from_sock,
+                &mut std::io::stdout(),
+                "daemon",
+                CONTROL_ONLY,
+            );
             let _ = tx_out.send(code);
         }),
     );
@@ -893,5 +906,72 @@ mod tests {
         // The rendered table removes cleanly again.
         let out = remove_approver_table(&text, "phone").unwrap();
         assert_eq!(out, format!("{BASE}\n{tool}\n{plain}"));
+    }
+
+    fn frames(items: &[(FrameType, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (ty, body) in items {
+            write_frame(&mut out, *ty, body).unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn relay_frames_control_only_rejects_root_key() {
+        let input = frames(&[(FrameType::RootKey, &[7u8; 32])]);
+        let mut out = Vec::new();
+        let code = relay_frames(
+            &mut std::io::Cursor::new(input),
+            &mut out,
+            "stdin",
+            CONTROL_ONLY,
+        );
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn relay_frames_ctl_list_forwards_root_key_with_type() {
+        let items: [(FrameType, &[u8]); 2] = [
+            (FrameType::Control, br#"{"type":"ctl_auth_init"}"#),
+            (FrameType::RootKey, &[9u8; 32]),
+        ];
+        let input = frames(&items);
+        let mut out = Vec::new();
+        let code = relay_frames(
+            &mut std::io::Cursor::new(input.clone()),
+            &mut out,
+            "stdin",
+            &[FrameType::Control, FrameType::RootKey],
+        );
+        assert_eq!(code, 0);
+        assert_eq!(out, input);
+        let mut r = std::io::Cursor::new(out);
+        for (ty, body) in items {
+            let f = read_frame_blocking(&mut r).unwrap().unwrap();
+            assert_eq!(f.ty, ty);
+            assert_eq!(f.body.as_slice(), body);
+        }
+        assert!(read_frame_blocking(&mut r).unwrap().is_none());
+    }
+
+    #[test]
+    fn relay_frames_ctl_list_rejects_secret_policy_stdin() {
+        for ty in [
+            FrameType::SecretIn,
+            FrameType::PolicyBytes,
+            FrameType::Stdin,
+        ] {
+            let input = frames(&[(ty, b"never forwarded")]);
+            let mut out = Vec::new();
+            let code = relay_frames(
+                &mut std::io::Cursor::new(input),
+                &mut out,
+                "stdin",
+                &[FrameType::Control, FrameType::RootKey],
+            );
+            assert_eq!(code, 1, "{ty:?}");
+            assert!(out.is_empty(), "{ty:?}");
+        }
     }
 }

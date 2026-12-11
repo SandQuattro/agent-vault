@@ -117,6 +117,12 @@ pub enum Command {
     /// Relay whole control frames between stdin/stdout and admin.sock for a
     /// scoped policy-edit session (the remote end of policy-client --ssh).
     PolicyStdio,
+    /// Relay a vault-control session between stdin/stdout and admin.sock
+    /// (used over SSH by the Mac app).
+    CtlStdio(CtlStdioArgs),
+    /// Control the vault (status, lock, unlock, TTL, audit) over NDJSON on
+    /// stdin/stdout (used by the macOS app).
+    CtlClient(CtlClientArgs),
     /// Edit policy rules over a MAC-protected policy-edit session: NDJSON
     /// commands on stdin, events on stdout (used by the macOS Rules window).
     PolicyClient(PolicyClientArgs),
@@ -129,6 +135,31 @@ pub enum Command {
 #[derive(Debug, clap::Args)]
 pub struct PolicyClientArgs {
     /// Reach the daemon through `ssh <TARGET> <REMOTE_BIN> policy-stdio`
+    /// instead of the local `admin.sock`.
+    #[arg(long, value_name = "TARGET")]
+    pub ssh: Option<String>,
+    /// `pvault` on the SSH host (default `pvault`).
+    #[arg(long, requires = "ssh", value_name = "PATH")]
+    pub remote_bin: Option<String>,
+    /// Expected vault KDF parameters (`<32 lowercase hex salt>:<kdf id>`),
+    /// checked before any key derivation.
+    #[arg(long, value_name = "SALT_HEX:KDF_ID", value_parser = parse_kdf_pin_arg)]
+    pub kdf_pin: Option<KdfPin>,
+}
+
+/// Arguments for `pvault ctl-stdio`.
+#[derive(Debug, clap::Args)]
+pub struct CtlStdioArgs {
+    /// Relay `Control` frames only (never `RootKey`), accepting a daemon
+    /// that runs a different `pvault` binary (for status and lock).
+    #[arg(long)]
+    pub control_only: bool,
+}
+
+/// Arguments for `pvault ctl-client`.
+#[derive(Debug, clap::Args)]
+pub struct CtlClientArgs {
+    /// Reach the daemon through `ssh <TARGET> <REMOTE_BIN> ctl-stdio`
     /// instead of the local `admin.sock`.
     #[arg(long, value_name = "TARGET")]
     pub ssh: Option<String>,
@@ -1337,5 +1368,57 @@ mod tests {
         assert_eq!(err.exit_code(), 2);
         assert!(parse(&["pvault", "policy-client", "--remote-bin", "/opt/pvault"]).is_err());
         assert!(parse(&["pvault", "policy-client", "extra"]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_ctl_stdio() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args).map(|c| c.command);
+        let Command::CtlStdio(a) = parse(&["pvault", "ctl-stdio"]).unwrap() else {
+            panic!("expected ctl-stdio")
+        };
+        assert!(!a.control_only);
+        let Command::CtlStdio(a) = parse(&["pvault", "ctl-stdio", "--control-only"]).unwrap()
+        else {
+            panic!("expected ctl-stdio")
+        };
+        assert!(a.control_only);
+        assert!(parse(&["pvault", "ctl-stdio", "x"]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_ctl_client() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args).map(|c| c.command);
+        let Command::CtlClient(a) = parse(&["pvault", "ctl-client"]).unwrap() else {
+            panic!("expected ctl-client")
+        };
+        assert!(a.ssh.is_none() && a.remote_bin.is_none() && a.kdf_pin.is_none());
+
+        let salt = "0123456789abcdeffedcba9876543210";
+        let pin = format!("{salt}:2");
+        let Command::CtlClient(a) = parse(&[
+            "pvault",
+            "ctl-client",
+            "--ssh",
+            "me@box",
+            "--remote-bin",
+            "/opt/pvault",
+            "--kdf-pin",
+            &pin,
+        ])
+        .unwrap() else {
+            panic!("expected ctl-client")
+        };
+        assert_eq!(a.ssh.as_deref(), Some("me@box"));
+        assert_eq!(a.remote_bin.as_deref(), Some("/opt/pvault"));
+        assert_eq!(a.kdf_pin.unwrap().to_string(), pin);
+
+        assert!(parse(&["pvault", "ctl-client", "--remote-bin", "/opt/pvault"]).is_err());
+        for bad in [format!("{salt}:3"), "zz:1".to_owned(), salt.to_owned()] {
+            assert!(
+                parse(&["pvault", "ctl-client", "--kdf-pin", &bad]).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(parse(&["pvault", "ctl-client", "extra"]).is_err());
     }
 }

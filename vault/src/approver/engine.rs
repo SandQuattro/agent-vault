@@ -363,6 +363,12 @@ pub fn spawn_engine(
 /// `ssh` arguments for `ssh … -- <target> <remote_bin> <subcommand>`
 /// (`approver-stdio` or `policy-stdio`).
 pub(crate) fn ssh_args(target: &str, remote_bin: &str, subcommand: &str) -> Vec<String> {
+    ssh_args_extra(target, remote_bin, &[subcommand])
+}
+
+/// `ssh` arguments for `ssh … -- <target> <remote_bin> <remote_args…>`
+/// (for example `ctl-stdio --control-only`).
+pub(crate) fn ssh_args_extra(target: &str, remote_bin: &str, remote_args: &[&str]) -> Vec<String> {
     [
         "-T",
         "-o",
@@ -376,9 +382,9 @@ pub(crate) fn ssh_args(target: &str, remote_bin: &str, subcommand: &str) -> Vec<
         "--",
         target,
         remote_bin,
-        subcommand,
     ]
     .into_iter()
+    .chain(remote_args.iter().copied())
     .map(str::to_owned)
     .collect()
 }
@@ -433,7 +439,18 @@ pub(crate) fn sanitize_stderr_line(raw: &[u8]) -> Option<String> {
 
 /// Reads `r` to EOF, keeping the last non-empty sanitized line in `last`.
 /// Memory stays bounded however long a line is.
-pub(crate) fn drain_stderr<R: Read>(mut r: R, last: &Mutex<Option<String>>) {
+pub(crate) fn drain_stderr<R: Read>(r: R, last: &Mutex<Option<String>>) {
+    drain_stderr_sticky(r, last, |_| false);
+}
+
+/// [`drain_stderr`], except that once the stored line satisfies `sticky`,
+/// later lines no longer overwrite it (a relay diagnostic beats trailing
+/// clap or SSH lines).
+pub(crate) fn drain_stderr_sticky<R: Read>(
+    mut r: R,
+    last: &Mutex<Option<String>>,
+    sticky: fn(&str) -> bool,
+) {
     // Raw bytes kept per line: enough for MAX_STDERR_LINE visible bytes
     // after control characters are stripped, still bounded.
     const RAW_CAP: usize = 4 * MAX_STDERR_LINE;
@@ -442,7 +459,9 @@ pub(crate) fn drain_stderr<R: Read>(mut r: R, last: &Mutex<Option<String>>) {
     let finish = |line: &mut Vec<u8>| {
         if let Some(text) = sanitize_stderr_line(line) {
             if let Ok(mut g) = last.lock() {
-                *g = Some(text);
+                if !g.as_deref().is_some_and(sticky) {
+                    *g = Some(text);
+                }
             }
         }
         line.clear();
@@ -2219,6 +2238,32 @@ mod tests {
             ssh_args("box", "~/.pvault/bin/pvault", "policy-stdio")[10..],
             ["box", "~/.pvault/bin/pvault", "policy-stdio"]
         );
+        let args = ssh_args_extra("me@box", "pvault", &["ctl-stdio"]);
+        assert_eq!(args.len(), 13);
+        assert_eq!(args[..12], prefix);
+        assert_eq!(args[12..], ["ctl-stdio"]);
+        let args = ssh_args_extra("me@box", "pvault", &["ctl-stdio", "--control-only"]);
+        assert_eq!(args.len(), 14);
+        assert_eq!(args[..12], prefix);
+        assert_eq!(args[12..], ["ctl-stdio", "--control-only"]);
+    }
+
+    #[test]
+    fn drain_stderr_sticky_prefers_marked_line() {
+        let stale = "pvault: daemon_stale_binary: x\nerror: trailing\n";
+        let sticky: fn(&str) -> bool = |l| l.contains("pvault: daemon_stale_binary:");
+        let last = Mutex::new(None);
+        drain_stderr_sticky(stale.as_bytes(), &last, sticky);
+        assert_eq!(
+            last.lock().unwrap().as_deref(),
+            Some("pvault: daemon_stale_binary: x")
+        );
+        let last = Mutex::new(None);
+        drain_stderr_sticky("a\nb\n".as_bytes(), &last, sticky);
+        assert_eq!(last.lock().unwrap().as_deref(), Some("b"));
+        let last = Mutex::new(None);
+        drain_stderr(stale.as_bytes(), &last);
+        assert_eq!(last.lock().unwrap().as_deref(), Some("error: trailing"));
     }
 
     #[test]
