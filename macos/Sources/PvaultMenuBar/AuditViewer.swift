@@ -253,12 +253,13 @@ final class AuditViewerModel: ObservableObject {
     }
 
     /// `cache.wipes`: stop the helper and lock the model, keeping the loaded entries and
-    /// verification visible. An open window asks for the password again. A host change
-    /// clears everything instead.
+    /// verification visible. The next Refresh or Verify Chain asks for the password (a
+    /// wrong password asks at once, from `handleError`). A host change clears everything
+    /// instead.
     func handleWipe(_ reason: PasswordCache.WipeReason) {
         if reason == .hostChanged {
             // The entries belong to the old host (`handleHostChanged` also runs).
-            clearAll()
+            clearForHostChange()
             return
         }
         cancelGate()
@@ -266,22 +267,23 @@ final class AuditViewerModel: ObservableObject {
         kdfMismatch = nil
         mismatchAction = nil
         trustedPinOverride = nil
-        if windowIsOpen {
-            phase = .awaitingPassword(.load)
-            needsPassword = true
-        } else {
-            phase = .idle
-            needsPassword = false
-        }
+        phase = .idle
+        needsPassword = false
     }
 
     /// `sshTarget` / `remoteBin` changed: stop the helper and clear everything, as
-    /// `windowClosed()` does (the window stays open).
+    /// `windowClosed()` does (the window stays open), and reset the filter, whose tool and
+    /// event choices belong to the old host.
     func handleHostChanged() {
-        clearAll()
+        clearForHostChange()
     }
 
     // MARK: - Flow
+
+    private func clearForHostChange() {
+        clearAll()
+        filter = AuditFilter()
+    }
 
     private func clearAll() {
         cancelGate()
@@ -309,6 +311,16 @@ final class AuditViewerModel: ObservableObject {
         errorMessage = nil
         lockedBanner = nil
         trustedPinOverride = nil
+        guard Validation.isValidSSHTarget(settings.sshTarget),
+              Validation.isValidRemoteBin(settings.remoteBin)
+        else {
+            if case .awaitingPassword = phase {
+                phase = .idle
+            }
+            needsPassword = false
+            errorMessage = "Set a valid SSH target and remote pvault path in Settings"
+            return
+        }
         guard touchIDUsable() else { return }
         if cache.isWarm {
             needsPassword = false
@@ -491,6 +503,9 @@ final class AuditViewerModel: ObservableObject {
             guard run.action == .load else { return }
             tail = result
             rows = AuditRow.rows(from: result)
+            // The new lines are unverified until Verify Chain runs again.
+            verify = nil
+            verifiedAt = nil
             finishRun()
 
         case .auditVerify(let result):
@@ -597,7 +612,7 @@ final class AuditWindowController: NSWindowController, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        window.title = Self.title(host: model.settings.sshTarget)
+        window.title = AuditWindowController.title(host: model.settings.sshTarget)
         window.contentViewController = hosting
         window.setContentSize(NSSize(width: 1000, height: 680))
         window.minSize = NSSize(width: 760, height: 480)

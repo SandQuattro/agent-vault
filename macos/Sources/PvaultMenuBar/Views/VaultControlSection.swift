@@ -16,12 +16,17 @@ struct VaultControlSection: View {
         model.phase == .idle
     }
 
+    /// Unlock and +TTL may preempt a status refresh (the model stops it), not an action.
+    private var canStartAction: Bool {
+        model.phase == .idle || model.phase == .fetching
+    }
+
     private var canUnlock: Bool {
-        canControl && model.displayedLocked != false && isIdle
+        canControl && model.displayedLocked != false && canStartAction
     }
 
     private var canExtend: Bool {
-        canControl && model.displayedLocked == false && isIdle
+        canControl && model.displayedLocked == false && canStartAction
     }
 
     var body: some View {
@@ -40,7 +45,7 @@ struct VaultControlSection: View {
                         .controlSize(.small)
                 }
                 Button {
-                    model.refresh()
+                    model.userRefresh()
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
