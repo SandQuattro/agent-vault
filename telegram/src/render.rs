@@ -182,13 +182,20 @@ fn join_html(lines: &[Line], quoted: Range<usize>) -> String {
 }
 
 /// `token` as one POSIX shell word: unchanged when it has only
-/// `A-Z a-z 0-9 _ @ % + = : , . / -`, otherwise single-quoted.
+/// `A-Z a-z 0-9 _ @ % + = : , . / -`, otherwise single-quoted. A quoted word
+/// with any non-ASCII character is wrapped in U+2066 … U+2069 (left-to-right
+/// isolate) so right-to-left text cannot reorder the tokens around it; the
+/// daemon escapes those characters in fields, so a token cannot close it.
 fn shell_word(token: &str) -> String {
     let safe = |c: char| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c);
     if !token.is_empty() && token.chars().all(safe) {
-        token.to_owned()
+        return token.to_owned();
+    }
+    let quoted = format!("'{}'", token.replace('\'', r"'\''"));
+    if token.is_ascii() {
+        quoted
     } else {
-        format!("'{}'", token.replace('\'', r"'\''"))
+        format!("\u{2066}{quoted}\u{2069}")
     }
 }
 
@@ -724,7 +731,7 @@ mod tests {
 
     #[test]
     fn command_line_quotes_tokens() {
-        let cases: [(&[&str], &str); 8] = [
+        let cases: [(&[&str], &str); 11] = [
             (&[], "gh"),
             (&["api", "/user"], "gh api /user"),
             (
@@ -737,8 +744,14 @@ mod tests {
             ),
             (&["it's"], r"gh 'it'\''s'"),
             (&[""], "gh ''"),
-            (&["é"], "gh 'é'"),
+            (&["é"], "gh \u{2066}'é'\u{2069}"),
             (&["a;rm -rf /", "$HOME"], "gh 'a;rm -rf /' '$HOME'"),
+            // A quote followed by a combining mark is still escaped.
+            (&["a'\u{301}b"], "gh \u{2066}'a'\\''\u{301}b'\u{2069}"),
+            // KELVIN SIGN is not the ASCII letter K.
+            (&["\u{212A}"], "gh \u{2066}'\u{212A}'\u{2069}"),
+            // Right-to-left words keep their order.
+            (&["א", "ב"], "gh \u{2066}'א'\u{2069} \u{2066}'ב'\u{2069}"),
         ];
         for (argv, want) in cases {
             let argv: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
@@ -882,7 +895,7 @@ mod tests {
         // Nothing else was shortened.
         assert!(card
             .plain_text
-            .starts_with("🔐 gh pr merge 'aaaa…(+1234 bytes)' --squash\n"));
+            .starts_with("🔐 gh pr merge \u{2066}'aaaa…(+1234 bytes)'\u{2069} --squash\n"));
         check_consistent(&card);
         assert!(!render_card(&spec_view(), DEADLINE)
             .plain_text

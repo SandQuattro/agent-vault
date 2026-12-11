@@ -98,13 +98,18 @@ struct ApprovalView: Codable, Equatable, Hashable, Identifiable, Sendable {
     }
 
     /// `token` unchanged when it has only `A-Z a-z 0-9 _ @ % + = : , . / -`,
-    /// otherwise single-quoted with `'` written as `'\''`.
+    /// otherwise single-quoted with `'` written as `'\''`. A quoted word with
+    /// any non-ASCII scalar is wrapped in U+2066 … U+2069 (left-to-right
+    /// isolate). Works on Unicode scalars: `Character` comparison would treat
+    /// `'` + a combining mark as a different character and KELVIN SIGN as `K`.
     static func shellWord(_ token: String) -> String {
-        let safe = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_@%+=:,./-")
-        if !token.isEmpty && token.allSatisfy(safe.contains) {
+        let scalars = token.unicodeScalars
+        let safe = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_@%+=:,./-".unicodeScalars)
+        if !scalars.isEmpty && scalars.allSatisfy(safe.contains) {
             return token
         }
-        return "'" + token.replacingOccurrences(of: "'", with: #"'\''"#) + "'"
+        let quoted = "'" + token.replacingOccurrences(of: "'", with: #"'\''"#, options: .literal) + "'"
+        return scalars.allSatisfy(\.isASCII) ? quoted : "\u{2066}" + quoted + "\u{2069}"
     }
 
     /// Returns true if `s` ends with `…(+<1+ ASCII digits> bytes)`.

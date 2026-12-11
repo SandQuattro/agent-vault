@@ -41,8 +41,12 @@ once and decide.
 
 `<tool> <argv…>` joined with single spaces. A token is printed as is when it
 contains only `A-Z a-z 0-9 _ @ % + = : , . / -`; otherwise it is wrapped in
-POSIX single quotes (`'` becomes `'\''`). An empty token prints as `''`. This
-keeps token boundaries unambiguous, which the per-token lines did before.
+POSIX single quotes (`'` becomes `'\''`). An empty token prints as `''`. A
+quoted word with any non-ASCII character is wrapped in U+2066 … U+2069
+(left-to-right isolate) so right-to-left text cannot reorder tokens; the
+daemon escapes these characters inside fields (`vault/src/tty.rs`). The check
+runs on Unicode scalars, not grapheme clusters. This keeps token boundaries
+unambiguous, which the per-token lines did before.
 Fields are already `escape_display`-escaped by the daemon.
 
 ### Telegram card (`telegram/src/render.rs`)
