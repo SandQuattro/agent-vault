@@ -369,3 +369,63 @@ struct PolicyCheckResult: Decodable, Equatable, Sendable {
     let code: String?
     let message: String?
 }
+
+// MARK: - Promote from Approval Card
+
+/// What "Edit Rule…" on an approval card hands to the Rules window. Raw (unescaped)
+/// strings: views escape them, `PromotePlanner` inspects them.
+struct PromoteRequest: Equatable, Sendable {
+    let tool: String
+    let argv: [String]
+    let matchedRule: String
+    let approvalId: String
+    let isDaemonTruncated: Bool
+
+    init(tool: String, argv: [String], matchedRule: String, approvalId: String, isDaemonTruncated: Bool) {
+        self.tool = tool
+        self.argv = argv
+        self.matchedRule = matchedRule
+        self.approvalId = approvalId
+        self.isDaemonTruncated = isDaemonTruncated
+    }
+
+    init(view: ApprovalView) {
+        self.init(
+            tool: view.tool,
+            argv: view.argv,
+            matchedRule: view.matchedRule,
+            approvalId: view.id,
+            isDaemonTruncated: view.isDaemonTruncated
+        )
+    }
+}
+
+/// The list a promoted prefix is appended to.
+enum PromoteTarget: String, CaseIterable, Sendable {
+    case allow
+    case requireApproval
+    case deny
+
+    var label: String {
+        switch self {
+        case .allow:
+            return "Allow"
+        case .requireApproval:
+            return "Require approval"
+        case .deny:
+            return "Deny"
+        }
+    }
+
+    /// The `[tools.<name>.args]` key the prefix lands in.
+    var fieldName: String {
+        switch self {
+        case .allow:
+            return "allow_prefixes"
+        case .requireApproval:
+            return "approve_prefixes"
+        case .deny:
+            return "deny_prefixes"
+        }
+    }
+}
