@@ -88,7 +88,10 @@ final class AppModel: ObservableObject {
         Validation.isValidSSHTarget(settings.sshTarget) && Validation.isValidRemoteBin(settings.remoteBin)
     }
 
-    func openPolicyEditor() {
+    /// Shows the Rules window. With `promote` ("Edit Rule…" on an approval card), the
+    /// window selects the approval's tool and shows the promote sheet once the policy is
+    /// loaded. Nothing is signed and the approval is not resolved by this.
+    func openPolicyEditor(promote: PromoteRequest?) {
         guard canOpenPolicyEditor else { return }
         let controller: PolicyEditorWindowController
         if let existing = policyEditorWindowController {
@@ -98,6 +101,9 @@ final class AppModel: ObservableObject {
             policyEditorWindowController = controller
         }
         controller.show()
+        if let promote {
+            policyEditor.beginPromote(promote)
+        }
         // Opening a locked window asks for the password right away (or refuses when
         // Touch ID is required but unavailable).
         if policyEditor.state == .locked, !policyEditor.needsPassword, policyEditor.kdfMismatch == nil {

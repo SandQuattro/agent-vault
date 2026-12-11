@@ -5,6 +5,7 @@ enum PolicyEditorSheet: String, Identifiable {
     case password
     case review
     case kdfPin
+    case promote
 
     var id: String { rawValue }
 }
@@ -59,6 +60,10 @@ struct PolicyEditorView: View {
         if model.needsPassword {
             return .password
         }
+        // A promote opened while locked waits for the password and the load.
+        if model.state == .editing, model.pendingPromote != nil, model.loaded != nil {
+            return .promote
+        }
         return nil
     }
 
@@ -95,6 +100,14 @@ struct PolicyEditorView: View {
                     onCancel: { model.kdfMismatch = nil },
                     onTrust: { model.trustAndRetry() }
                 )
+            } else {
+                EmptyView()
+            }
+        case .promote:
+            if let request = model.pendingPromote {
+                PromoteSheet(model: model, request: request)
+                    // Fresh stepper/picker state for another approval.
+                    .id(request.approvalId)
             } else {
                 EmptyView()
             }

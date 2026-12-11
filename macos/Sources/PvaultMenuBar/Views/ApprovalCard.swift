@@ -7,8 +7,13 @@ struct ApprovalCard: View {
     let isInFlight: Bool
     let isHighlighted: Bool
     let touchIDError: String?
+    /// The Rules window can be opened (valid SSH target and remote binary).
+    let canEditRules: Bool
     let onApprove: () -> Void
     let onDeny: () -> Void
+    /// "Edit Rule…": opens the Rules window with this approval pre-filled. It never
+    /// approves or denies the request.
+    let onEditRule: () -> Void
 
     private var truncated: Bool {
         view.isDaemonTruncated
@@ -101,11 +106,7 @@ struct ApprovalCard: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                if notifyOnly {
-                    Text("Notify-only session")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
+                if !notifyOnly {
                     HStack(spacing: 8) {
                         Button(action: onApprove) {
                             Text("Approve")
@@ -123,6 +124,20 @@ struct ApprovalCard: View {
                         .disabled(isInFlight || !isEngineReady)
                     }
                     .padding(.top, 2)
+                }
+
+                HStack(spacing: 8) {
+                    if notifyOnly {
+                        Text("Notify-only session")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Edit Rule\u{2026}", action: onEditRule)
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                        .disabled(!canEditRules)
+                        .help("Turn this request into a tool rule in the Rules window (nothing is signed until Review & Sign)")
                 }
             }
             .padding(10)

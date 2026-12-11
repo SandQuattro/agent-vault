@@ -34,7 +34,7 @@ struct PolicyReviewSheet: View {
             }
 
             Label {
-                Text(verbatim: "Signing cancels all pending approvals (\(model.pendingApprovalCount) visible here); agents must retry.")
+                Text(verbatim: cancellationNotice)
                     .fixedSize(horizontal: false, vertical: true)
             } icon: {
                 Image(systemName: "exclamationmark.triangle.fill")
@@ -46,6 +46,15 @@ struct PolicyReviewSheet: View {
         }
         .padding(20)
         .frame(minWidth: 720, idealWidth: 820, maxWidth: .infinity, minHeight: 520, idealHeight: 640, maxHeight: .infinity)
+    }
+
+    /// Names every promoted approval the changes include (ids escaped).
+    private var cancellationNotice: String {
+        var notice = "Signing cancels all pending approvals (\(model.pendingApprovalCount) visible here); agents must retry."
+        for id in model.promotedApprovalIdsInChanges {
+            notice += " This includes approval " + DisplayEscaping.visible(id) + "."
+        }
+        return notice
     }
 
     private var header: some View {

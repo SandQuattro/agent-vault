@@ -70,6 +70,28 @@ final class PolicyEditorModel: ObservableObject {
     @Published var needsPassword: Bool = false
     /// The helper reported `session_expired` (Sign stays disabled until a new preview).
     @Published private(set) var sessionExpired: Bool = false
+    /// The approval being promoted ("Edit Rule…"); the promote sheet shows while set.
+    @Published var pendingPromote: PromoteRequest? {
+        didSet {
+            guard oldValue != pendingPromote else { return }
+            promoteCheckTask?.cancel()
+            promoteCheckTask = nil
+            promoteVerdict = nil
+            promoteNotice = nil
+        }
+    }
+    /// The advisory `policy-check` verdict after staging (already escaped).
+    @Published private(set) var promoteVerdict: String?
+    /// The staging notice ("Prefix already present", preset copy), not escaped-sensitive.
+    @Published private(set) var promoteNotice: String?
+    /// Approvals whose promote is part of the current drafts, in staging order.
+    @Published private(set) var stagedPromotes: [StagedPromote] = []
+
+    /// One staged promote: the approval it came from and the tool whose draft it changed.
+    struct StagedPromote: Equatable, Sendable {
+        let approvalId: String
+        let tool: String
+    }
 
     let settings: AppSettings
     let cache: PasswordCache
@@ -106,6 +128,7 @@ final class PolicyEditorModel: ObservableObject {
     private var gateTask: Task<Void, Never>?
     private var gateGeneration: UInt64 = 0
     private var effectiveTasks: [String: Task<Void, Never>] = [:]
+    private var promoteCheckTask: Task<Void, Never>?
     private var cancellables: Set<AnyCancellable> = []
 
     init(
@@ -180,6 +203,20 @@ final class PolicyEditorModel: ObservableObject {
         pendingCount()
     }
 
+    /// Raw ids of promoted approvals that the current changes include (for the review
+    /// sheet's cancellation notice; the view escapes them).
+    var promotedApprovalIdsInChanges: [String] {
+        let dirty = dirtyTools
+        var seen = Set<String>()
+        var out: [String] = []
+        for staged in stagedPromotes where dirty.contains(staged.tool) {
+            if seen.insert(staged.approvalId).inserted {
+                out.append(staged.approvalId)
+            }
+        }
+        return out
+    }
+
     /// The SSH target, escaped for display.
     var hostLabel: String {
         DisplayEscaping.visible(settings.sshTarget)
@@ -239,6 +276,7 @@ final class PolicyEditorModel: ObservableObject {
         guard state == .editing, let base = baseRules(for: tool) else { return }
         if rules == base {
             drafts.removeValue(forKey: tool)
+            forgetStagedPromotes(tool: tool)
         } else {
             drafts[tool] = rules
         }
@@ -248,6 +286,7 @@ final class PolicyEditorModel: ObservableObject {
     func revert(tool: String) {
         guard state == .editing || state == .locked else { return }
         drafts.removeValue(forKey: tool)
+        forgetStagedPromotes(tool: tool)
         scheduleEffectiveRefresh(tool: tool)
     }
 
@@ -311,8 +350,84 @@ final class PolicyEditorModel: ObservableObject {
     func discardDrafts() {
         cancelEffectiveTasks()
         drafts = [:]
+        stagedPromotes = []
         effectiveErrorByTool = [:]
         effectiveByTool = Self.effectiveMap(loaded)
+    }
+
+    // MARK: - Promote
+
+    /// "Edit Rule…": remembers the approval and selects its tool when it is loaded (or
+    /// when nothing is loaded yet; `applyLoaded` keeps an existing selection).
+    func beginPromote(_ request: PromoteRequest) {
+        pendingPromote = request
+        if loaded == nil || loaded?.tools.contains(where: { $0.name == request.tool }) == true {
+            selectedTool = request.tool
+        }
+    }
+
+    func dismissPromote() {
+        pendingPromote = nil
+    }
+
+    /// The loaded tool the pending promote refers to.
+    var promoteToolView: PolicyToolView? {
+        guard let request = pendingPromote else { return nil }
+        return loaded?.tools.first(where: { $0.name == request.tool })
+    }
+
+    /// Stages the promote into the tool's draft only; nothing is signed or sent to the
+    /// daemon, and the pending approval is neither approved nor denied. Then runs the
+    /// advisory `policy-check` with the request's argv.
+    func stagePromote(length: Int, target: PromoteTarget, removeApproveRule: Bool) {
+        guard state == .editing, let request = pendingPromote else { return }
+        let loadedTool = promoteToolView
+        let path = PromotePlanner.leadingPath(request.argv)
+        guard let range = PromotePlanner.stepperRange(path), range.contains(length) else { return }
+        let prefix = Array(path.prefix(length))
+        guard PromotePlanner.block(request: request, tool: loadedTool, prefix: prefix) == nil,
+              let toolView = loadedTool,
+              let current = currentRules(for: toolView.name)
+        else {
+            return
+        }
+
+        let staged = PromotePlanner.stage(prefix: prefix, target: target, draft: current, tool: toolView)
+        var rules = staged.rules
+        if removeApproveRule {
+            let match = PromotePlanner.ownApproveRuleMatch(matchedRule: request.matchedRule, draft: rules)
+            rules = PromotePlanner.removeApproveRule(match, from: rules)
+        }
+
+        selectedTool = toolView.name
+        updateDraft(tool: toolView.name, rules: rules)
+        if drafts[toolView.name] != nil {
+            let entry = StagedPromote(approvalId: request.approvalId, tool: toolView.name)
+            if !stagedPromotes.contains(entry) {
+                stagedPromotes.append(entry)
+            }
+        }
+        promoteNotice = staged.notice
+
+        promoteCheckTask?.cancel()
+        promoteVerdict = nil
+        let input = PolicyCheckInput(
+            tool: toolView.name,
+            fixed: toolView.fixed,
+            rules: currentRules(for: toolView.name) ?? rules,
+            argv: request.argv
+        )
+        let checker = self.checker
+        promoteCheckTask = Task { @MainActor [weak self] in
+            let result = await checker.check(input)
+            guard !Task.isCancelled, let self, self.pendingPromote == request else { return }
+            self.promoteCheckTask = nil
+            self.promoteVerdict = PromotePlanner.verdictLine(result)
+        }
+    }
+
+    private func forgetStagedPromotes(tool: String) {
+        stagedPromotes.removeAll { $0.tool == tool }
     }
 
     /// Debounced `policy-check` (no `argv`) for the Effective panel of `tool`.
@@ -365,10 +480,14 @@ final class PolicyEditorModel: ObservableObject {
         readyAt = nil
         sessionExpired = false
         state = .locked
+        if reason == .windowClosed || reason == .hostChanged || reason == .appTerminating {
+            pendingPromote = nil
+        }
         if reason == .hostChanged {
             cancelEffectiveTasks()
             loaded = nil
             drafts = [:]
+            stagedPromotes = []
             effectiveByTool = [:]
             effectiveErrorByTool = [:]
             selectedTool = nil
@@ -656,6 +775,8 @@ final class PolicyEditorModel: ObservableObject {
 
         case .committed(let version, _):
             // The helper re-reads automatically; the next `loaded` returns to `editing`.
+            // The signed changes included any staged promotes.
+            stagedPromotes = []
             notices.append("Signed policy v\(version) on \(DisplayEscaping.visible(sessionHost))")
 
         case .error(let info):
@@ -783,12 +904,17 @@ final class PolicyEditorModel: ObservableObject {
         cancelEffectiveTasks()
         loaded = policy
         drafts = merged.kept
+        stagedPromotes.removeAll { merged.kept[$0.tool] == nil }
         effectiveErrorByTool = [:]
         effectiveByTool = Self.effectiveMap(policy)
         for tool in merged.kept.keys.sorted() {
             scheduleEffectiveRefresh(tool: tool)
         }
         let names = policy.tools.map(\.name)
+        if let promoteTool = pendingPromote?.tool, names.contains(promoteTool) {
+            selectedTool = promoteTool
+            return
+        }
         if let selected = selectedTool, names.contains(selected) {
             return
         }
@@ -867,5 +993,263 @@ final class PolicyEditorWindowController: NSWindowController, NSWindowDelegate {
         // Touch ID prompt and lock.
         model.needsPassword = false
         model.handleWipe(.windowClosed)
+    }
+}
+
+// MARK: - Promote planner
+
+/// Why "Stage" is disabled in the promote sheet.
+enum PromoteBlock: Equatable, Sendable {
+    case toolMissing(String)
+    case leadingOptions
+    case emptyLeadingPath
+    case daemonTruncated
+    case emptyToken
+    case globToken
+    case backslashToken
+    case redactedToken
+    case truncatedToken
+
+    /// The exact (raw) reason; the tool name is not escaped.
+    var message: String {
+        switch self {
+        case .toolMissing(let tool):
+            return "Tool \(tool) is not in the loaded policy"
+        case .leadingOptions:
+            return "This tool uses leading options; edit its rules manually"
+        case .emptyLeadingPath:
+            return "No leading subcommand tokens to promote"
+        case .daemonTruncated:
+            return "Approval details were truncated by the daemon"
+        case .emptyToken:
+            return "A selected token is empty"
+        case .globToken:
+            return "A selected token contains '*', which would act as a glob"
+        case .backslashToken:
+            return "A selected token contains '\\' (possible display escape)"
+        case .redactedToken:
+            return "A selected token is redacted"
+        case .truncatedToken:
+            return "A selected token is truncated"
+        }
+    }
+
+    /// `message` safe for `Text(verbatim:)`: only the dynamic tool name is escaped (the
+    /// fixed strings must not be passed through `visible`, which would double their `\`).
+    var displayMessage: String {
+        switch self {
+        case .toolMissing(let tool):
+            return "Tool \(DisplayEscaping.visible(tool)) is not in the loaded policy"
+        default:
+            return message
+        }
+    }
+}
+
+/// How the approval's `matched_rule` relates to the tool's own (editable) approve lists.
+enum ApproveRuleKind: Equatable, Sendable {
+    case prefix
+    case token
+    case tokenCi
+}
+
+enum ApproveRuleMatch: Equatable, Sendable {
+    /// Exactly one own entry matches and it is safe to remove.
+    case removable(kind: ApproveRuleKind, index: Int)
+    /// Several own entries match, or the entry contains a space or `\`: remove manually.
+    case ambiguous
+    /// No own entry matches: the rule comes from the preset or a project manifest.
+    case notOwn
+    /// `approve_all: true`: the tool's `approve_all` setting.
+    case approveAll
+    /// `matched_rule` is not an approve rule this helper understands.
+    case none
+}
+
+/// Pure logic behind the promote sheet (no I/O, no signing).
+enum PromotePlanner {
+    static let maxPrefixLength = 8
+
+    /// The tokens before the first one starting with `-` (`eval::leading_path`).
+    static func leadingPath(_ argv: [String]) -> [String] {
+        Array(argv.prefix(while: { !$0.hasPrefix("-") }))
+    }
+
+    /// `nil` when `path` is empty (stepper hidden, Stage disabled).
+    static func stepperRange(_ path: [String]) -> ClosedRange<Int>? {
+        guard !path.isEmpty else { return nil }
+        return 1...min(maxPrefixLength, path.count)
+    }
+
+    static func defaultLength(_ path: [String]) -> Int {
+        min(2, path.count)
+    }
+
+    /// The first reason (in contract order) that staging `prefix` must be refused.
+    static func block(request: PromoteRequest, tool: PolicyToolView?, prefix: [String]) -> PromoteBlock? {
+        guard let tool else {
+            return .toolMissing(request.tool)
+        }
+        if !tool.effective.leadingOptions.isEmpty {
+            return .leadingOptions
+        }
+        if prefix.isEmpty || leadingPath(request.argv).isEmpty {
+            return .emptyLeadingPath
+        }
+        if request.isDaemonTruncated {
+            return .daemonTruncated
+        }
+        if prefix.contains(where: { $0.isEmpty }) {
+            return .emptyToken
+        }
+        if prefix.contains(where: { $0.contains("*") }) {
+            return .globToken
+        }
+        if prefix.contains(where: { $0.contains("\\") }) {
+            return .backslashToken
+        }
+        if prefix.contains(where: { $0.contains("[REDACTED:") }) {
+            return .redactedToken
+        }
+        if prefix.contains(where: ApprovalView.hasTruncationSuffix) {
+            return .truncatedToken
+        }
+        return nil
+    }
+
+    static func blockReason(request: PromoteRequest, tool: PolicyToolView?, prefix: [String]) -> String? {
+        block(request: request, tool: tool, prefix: prefix)?.message
+    }
+
+    static let alreadyPresentNotice = "Prefix already present"
+
+    static func copiedPresetNotice(_ count: Int) -> String {
+        "Copied \(count) preset allow prefixes so they are not replaced"
+    }
+
+    /// Appends `prefix` to the `target` list of `draft`.
+    ///
+    /// Allow with an empty explicit `allow_prefixes` and a non-empty preset list copies the
+    /// preset entries first: a non-empty explicit list replaces the preset's.
+    static func stage(
+        prefix: [String],
+        target: PromoteTarget,
+        draft: ToolRules,
+        tool: PolicyToolView
+    ) -> (rules: ToolRules, notice: String?) {
+        var rules = draft
+        switch target {
+        case .allow:
+            let presetAllow = tool.presetRules?.allowPrefixes ?? []
+            if rules.args.allowPrefixes.isEmpty && !presetAllow.isEmpty {
+                if presetAllow.contains(prefix) {
+                    return (draft, alreadyPresentNotice)
+                }
+                rules.args.allowPrefixes = presetAllow + [prefix]
+                return (rules, copiedPresetNotice(presetAllow.count))
+            }
+            if rules.args.allowPrefixes.contains(prefix) {
+                return (draft, alreadyPresentNotice)
+            }
+            rules.args.allowPrefixes.append(prefix)
+        case .requireApproval:
+            if rules.args.approvePrefixes.contains(prefix) {
+                return (draft, alreadyPresentNotice)
+            }
+            rules.args.approvePrefixes.append(prefix)
+        case .deny:
+            if rules.args.denyPrefixes.contains(prefix) {
+                return (draft, alreadyPresentNotice)
+            }
+            rules.args.denyPrefixes.append(prefix)
+        }
+        return (rules, nil)
+    }
+
+    private static let approvePrefixTag = "approve_prefix: "
+    private static let approveTokenTag = "approve_token: "
+    private static let approveTokenCiTag = "approve_token_ci: "
+    private static let approveAllRule = "approve_all: true"
+
+    /// Matches `matched_rule` (as `eval::approval_rule` formats it) against the tool's own
+    /// approve lists in `draft`.
+    static func ownApproveRuleMatch(matchedRule: String, draft: ToolRules) -> ApproveRuleMatch {
+        if matchedRule == approveAllRule {
+            return .approveAll
+        }
+        let kind: ApproveRuleKind
+        let suffix: String
+        if matchedRule.hasPrefix(approvePrefixTag) {
+            kind = .prefix
+            suffix = String(matchedRule.dropFirst(approvePrefixTag.count))
+        } else if matchedRule.hasPrefix(approveTokenCiTag) {
+            kind = .tokenCi
+            suffix = String(matchedRule.dropFirst(approveTokenCiTag.count))
+        } else if matchedRule.hasPrefix(approveTokenTag) {
+            kind = .token
+            suffix = String(matchedRule.dropFirst(approveTokenTag.count))
+        } else {
+            return .none
+        }
+
+        let entries: [[String]]
+        switch kind {
+        case .prefix:
+            entries = draft.args.approvePrefixes
+        case .token:
+            entries = draft.args.approveTokens.map { [$0] }
+        case .tokenCi:
+            entries = draft.args.approveTokensCi.map { [$0] }
+        }
+        let matches = entries.indices.filter { entries[$0].joined(separator: " ") == suffix }
+        guard let index = matches.first else {
+            return .notOwn
+        }
+        guard matches.count == 1 else {
+            return .ambiguous
+        }
+        let unsafe = entries[index].contains { $0.contains(" ") || $0.contains("\\") }
+        return unsafe ? .ambiguous : .removable(kind: kind, index: index)
+    }
+
+    /// Removes the entry of a `.removable` match; any other match leaves `draft` unchanged.
+    static func removeApproveRule(_ m: ApproveRuleMatch, from draft: ToolRules) -> ToolRules {
+        guard case .removable(let kind, let index) = m else { return draft }
+        var rules = draft
+        switch kind {
+        case .prefix:
+            guard rules.args.approvePrefixes.indices.contains(index) else { return draft }
+            rules.args.approvePrefixes.remove(at: index)
+        case .token:
+            guard rules.args.approveTokens.indices.contains(index) else { return draft }
+            rules.args.approveTokens.remove(at: index)
+        case .tokenCi:
+            guard rules.args.approveTokensCi.indices.contains(index) else { return draft }
+            rules.args.approveTokensCi.remove(at: index)
+        }
+        return rules
+    }
+
+    /// The advisory `policy-check` verdict line (dynamic parts escaped).
+    static func verdictLine(_ result: Result<PolicyCheckResult, PolicyCheckError>) -> String {
+        let lead = "With staged changes this request would be: "
+        let advisory = " (advisory)"
+        switch result {
+        case .success(let output):
+            switch output.verdict {
+            case "allow":
+                return lead + "allowed" + advisory
+            case "approve":
+                let rule = DisplayEscaping.visible(output.rule ?? "unknown rule")
+                return lead + "need approval (" + rule + ")" + advisory
+            case "deny":
+                let message = DisplayEscaping.visible(output.message ?? output.code ?? "no reason given")
+                return lead + "denied (" + message + ")" + advisory
+            default:
+                return "The advisory check returned no verdict"
+            }
+        case .failure(let error):
+            return "The advisory check failed: " + DisplayEscaping.visible(error.message)
+        }
     }
 }

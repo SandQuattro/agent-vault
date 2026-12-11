@@ -60,7 +60,7 @@ struct PopoverView: View {
                 }
                 Spacer()
                 Button("Rules\u{2026}") {
-                    model.openPolicyEditor()
+                    model.openPolicyEditor(promote: nil)
                 }
                 .buttonStyle(.borderless)
                 .font(.caption)
@@ -172,8 +172,10 @@ struct PopoverView: View {
                                 isInFlight: engine.inFlightIds.contains(view.id),
                                 isHighlighted: model.focusedApprovalId == view.id,
                                 touchIDError: model.touchIDErrorByApprovalId[view.id],
+                                canEditRules: model.canOpenPolicyEditor,
                                 onApprove: { model.approve(view: view) },
-                                onDeny: { model.deny(id: view.id) }
+                                onDeny: { model.deny(id: view.id) },
+                                onEditRule: { model.openPolicyEditor(promote: PromoteRequest(view: view)) }
                             )
                             .id(view.id)
                         }
