@@ -186,7 +186,9 @@ struct AuditWindowView: View {
     // MARK: - Entries
 
     private var entries: some View {
-        List(model.visibleRows) { row in
+        // Filtered once per body pass (the search field re-renders on every keystroke).
+        let visible = model.visibleRows
+        return List(visible) { row in
             DisclosureGroup {
                 Text(verbatim: DisplayEscaping.visible(row.raw))
                     .font(.system(.caption, design: .monospaced))
@@ -202,7 +204,7 @@ struct AuditWindowView: View {
             }
         }
         .overlay {
-            if model.visibleRows.isEmpty {
+            if visible.isEmpty {
                 Text(verbatim: model.rows.isEmpty ? "No entries loaded" : "No entries match the filters")
                     .foregroundStyle(.secondary)
             }

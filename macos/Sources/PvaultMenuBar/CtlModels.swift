@@ -77,45 +77,8 @@ struct VerifyResult: Equatable, Sendable {
 }
 
 /// Payload of the `error` event. `code` is an `ErrorCode` wire string, `session_expired`
-/// or a client-side code such as `protocol_error`.
-struct CtlClientErrorInfo: Decodable, Equatable, Sendable {
-    let code: String
-    let message: String
-    let retryAfterSecs: UInt64?
-    let salt: String?
-    let kdfId: UInt8?
-
-    enum CodingKeys: String, CodingKey {
-        case code
-        case message
-        case retryAfterSecs = "retry_after_secs"
-        case salt
-        case kdfId = "kdf_id"
-    }
-
-    init(
-        code: String,
-        message: String,
-        retryAfterSecs: UInt64? = nil,
-        salt: String? = nil,
-        kdfId: UInt8? = nil
-    ) {
-        self.code = code
-        self.message = message
-        self.retryAfterSecs = retryAfterSecs
-        self.salt = salt
-        self.kdfId = kdfId
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        code = try c.decode(String.self, forKey: .code)
-        message = try c.decode(String.self, forKey: .message)
-        retryAfterSecs = try c.decodeIfPresent(UInt64.self, forKey: .retryAfterSecs)
-        salt = try c.decodeIfPresent(String.self, forKey: .salt)
-        kdfId = try c.decodeIfPresent(UInt8.self, forKey: .kdfId)
-    }
-}
+/// or a client-side code such as `protocol_error`. Same fields and keys as `policy-client`.
+typealias CtlClientErrorInfo = PolicyClientErrorInfo
 
 /// One stdout line of `pvault ctl-client`, tagged by `"event"`. An unknown tag throws.
 enum CtlClientEvent: Decodable, Equatable, Sendable {
