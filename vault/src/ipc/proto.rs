@@ -128,6 +128,10 @@ pub struct StatusInfo {
     pub signer_fingerprint: Option<String>,
     pub generation: Option<u64>,
     pub daemon_pid: u32,
+    /// Maximum session TTL; set only on `admin.sock` replies while unlocked,
+    /// so `approver.sock` replies keep their bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_ttl_cap_secs: Option<u64>,
 }
 
 /// Peer process as seen by the daemon.
@@ -324,6 +328,27 @@ pub enum ClientMsg {
         body_b64: String,
         mac: String,
     },
+    /// Admin socket: starts a scoped control-session challenge.
+    CtlAuthInit,
+    /// Admin socket: hex `nonce_c` and the `PNAVCTRL-C` client MAC (64 hex each).
+    CtlAuthResponse {
+        nonce_c: String,
+        client_mac: String,
+    },
+    /// Admin socket: unlocks over a control challenge with the `PNAVCTRL-U`
+    /// client MAC (binds `ttl_secs`); followed by one `RootKey` frame.
+    CtlUnlock {
+        nonce_c: String,
+        client_mac: String,
+        ttl_secs: u64,
+    },
+    /// Admin socket: one MAC'd control operation. `body_b64` is standard
+    /// Base64 of the UTF-8 JSON op body; `mac` is 64 hex.
+    Ctl {
+        seq: u64,
+        body_b64: String,
+        mac: String,
+    },
 }
 
 /// Daemon → client control messages.
@@ -479,6 +504,30 @@ pub enum DaemonMsg {
         body_b64: String,
         mac: String,
     },
+    /// Admin socket: control challenge (`nonce_s` 64 hex, `salt` 32 hex);
+    /// `locked` tells the client whether to unlock or authenticate.
+    CtlChallenge {
+        nonce_s: String,
+        salt: String,
+        kdf_id: u8,
+        locked: bool,
+    },
+    /// Admin socket: control authentication succeeded (`PNAVCTRL-S` MAC).
+    CtlAuthOk {
+        server_mac: String,
+    },
+    /// Admin socket: control unlock succeeded (`PNAVCTRL-V` MAC over the
+    /// clamped `ttl_secs`).
+    CtlUnlockOk {
+        server_mac: String,
+        ttl_secs: u64,
+    },
+    /// Admin socket: the MAC'd reply to the `ctl` request with `seq`.
+    CtlReply {
+        seq: u64,
+        body_b64: String,
+        mac: String,
+    },
 }
 
 #[cfg(test)]
@@ -578,6 +627,50 @@ mod tests {
         )
         .is_err());
         assert!(client_id().starts_with("pentimento-agent-vault/"));
+    }
+
+    fn status_info(ttl_cap: Option<u64>) -> StatusInfo {
+        StatusInfo {
+            locked: false,
+            ttl_remaining_secs: Some(60),
+            mlock: MlockState::Locked,
+            pending_approvals: 1,
+            kdf_id: Some(2),
+            weak_password: Some(false),
+            signer_fingerprint: None,
+            generation: Some(42),
+            daemon_pid: 4242,
+            session_ttl_cap_secs: ttl_cap,
+        }
+    }
+
+    #[test]
+    fn status_info_ttl_cap_optional_round_trip() {
+        let none = status_info(None);
+        let json = serde_json::to_string(&none).unwrap();
+        assert!(!json.contains("session_ttl_cap_secs"), "{json}");
+        assert!(json.ends_with(r#""daemon_pid":4242}"#), "{json}");
+        assert_eq!(serde_json::from_str::<StatusInfo>(&json).unwrap(), none);
+
+        let some = status_info(Some(86400));
+        let json = serde_json::to_string(&some).unwrap();
+        assert!(
+            json.ends_with(r#""daemon_pid":4242,"session_ttl_cap_secs":86400}"#),
+            "{json}"
+        );
+        assert_eq!(serde_json::from_str::<StatusInfo>(&json).unwrap(), some);
+
+        let reply = serde_json::to_string(&DaemonMsg::StatusReply(none.clone())).unwrap();
+        assert!(!reply.contains("session_ttl_cap_secs"), "{reply}");
+        assert_eq!(
+            serde_json::from_str::<DaemonMsg>(&reply).unwrap(),
+            DaemonMsg::StatusReply(none)
+        );
+        let reply = serde_json::to_string(&DaemonMsg::StatusReply(some.clone())).unwrap();
+        assert_eq!(
+            serde_json::from_str::<DaemonMsg>(&reply).unwrap(),
+            DaemonMsg::StatusReply(some)
+        );
     }
 
     #[test]
@@ -773,6 +866,91 @@ mod tests {
         assert_eq!(ErrorCode::KdfPinMismatch.as_str(), "kdf_pin_mismatch");
         assert!(ErrorCode::PolicyConflict.deny_code().is_none());
         assert!(ErrorCode::KdfPinMismatch.deny_code().is_none());
+    }
+
+    #[test]
+    fn ctl_messages_round_trip() {
+        let nonce_c = "a0".repeat(32);
+        let nonce_s = "5b".repeat(32);
+        let mac = "7e".repeat(32);
+        let salt = "c3".repeat(16);
+        let client = [
+            (
+                r#"{"type":"ctl_auth_init"}"#.to_owned(),
+                ClientMsg::CtlAuthInit,
+            ),
+            (
+                format!(
+                    r#"{{"type":"ctl_auth_response","nonce_c":"{nonce_c}","client_mac":"{mac}"}}"#
+                ),
+                ClientMsg::CtlAuthResponse {
+                    nonce_c: nonce_c.clone(),
+                    client_mac: mac.clone(),
+                },
+            ),
+            (
+                format!(
+                    r#"{{"type":"ctl_unlock","nonce_c":"{nonce_c}","client_mac":"{mac}","ttl_secs":28800}}"#
+                ),
+                ClientMsg::CtlUnlock {
+                    nonce_c: nonce_c.clone(),
+                    client_mac: mac.clone(),
+                    ttl_secs: 28800,
+                },
+            ),
+            (
+                format!(r#"{{"type":"ctl","seq":1,"body_b64":"e30=","mac":"{mac}"}}"#),
+                ClientMsg::Ctl {
+                    seq: 1,
+                    body_b64: "e30=".into(),
+                    mac: mac.clone(),
+                },
+            ),
+        ];
+        for (json, msg) in &client {
+            assert_eq!(&serde_json::to_string(msg).unwrap(), json);
+            assert_eq!(&serde_json::from_str::<ClientMsg>(json).unwrap(), msg);
+        }
+        let daemon = [
+            (
+                format!(
+                    r#"{{"type":"ctl_challenge","nonce_s":"{nonce_s}","salt":"{salt}","kdf_id":2,"locked":true}}"#
+                ),
+                DaemonMsg::CtlChallenge {
+                    nonce_s: nonce_s.clone(),
+                    salt: salt.clone(),
+                    kdf_id: 2,
+                    locked: true,
+                },
+            ),
+            (
+                format!(r#"{{"type":"ctl_auth_ok","server_mac":"{mac}"}}"#),
+                DaemonMsg::CtlAuthOk {
+                    server_mac: mac.clone(),
+                },
+            ),
+            (
+                format!(r#"{{"type":"ctl_unlock_ok","server_mac":"{mac}","ttl_secs":3600}}"#),
+                DaemonMsg::CtlUnlockOk {
+                    server_mac: mac.clone(),
+                    ttl_secs: 3600,
+                },
+            ),
+            (
+                format!(r#"{{"type":"ctl_reply","seq":1,"body_b64":"e30=","mac":"{mac}"}}"#),
+                DaemonMsg::CtlReply {
+                    seq: 1,
+                    body_b64: "e30=".into(),
+                    mac: mac.clone(),
+                },
+            ),
+        ];
+        for (json, msg) in &daemon {
+            assert_eq!(&serde_json::to_string(msg).unwrap(), json);
+            assert_eq!(&serde_json::from_str::<DaemonMsg>(json).unwrap(), msg);
+        }
+        assert_eq!(PROTO_VERSION, 1);
+        assert_eq!(ErrorCode::ALL.len(), 58);
     }
 
     #[test]

@@ -32,7 +32,8 @@ pub const PE_REPLY_PREFIX: &[u8] = b"PNAVPEDT-R\x01";
 /// Maximum number of secret names returned by `op: "read"`.
 pub const MAX_SECRET_NAMES: usize = 4096;
 
-fn keyed(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
+/// `blake3::keyed_hash(key, parts[0] || parts[1] || …)`.
+pub(crate) fn keyed(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
     let mut h = blake3::Hasher::new_keyed(key);
     for part in parts {
         h.update(part);
@@ -129,8 +130,10 @@ fn to_json<T: Serialize>(value: &T) -> PvResult<Vec<u8>> {
 }
 
 /// Decodes and authenticates one framed body. Every failure is
-/// `protocol_violation`; the returned bytes are MAC-verified UTF-8.
-fn open_body(
+/// `protocol_violation` with `label` in its message; the returned bytes are
+/// MAC-verified UTF-8.
+pub(crate) fn open_body(
+    label: &str,
     k_sess: &[u8; 32],
     mac_fn: fn(&[u8; 32], u64, &[u8]) -> [u8; 32],
     expected_seq: u64,
@@ -139,22 +142,23 @@ fn open_body(
     mac_hex: &str,
 ) -> PvResult<Zeroizing<Vec<u8>>> {
     if seq != expected_seq {
-        return Err(violation("unexpected policy-edit seq"));
+        return Err(violation(&format!("unexpected {label} seq")));
     }
-    let mac = hex_decode::<32>(mac_hex).map_err(|_| violation("malformed policy-edit mac"))?;
+    let mac =
+        hex_decode::<32>(mac_hex).map_err(|_| violation(&format!("malformed {label} mac")))?;
     let body = Zeroizing::new(
         BASE64_STANDARD
             .decode(body_b64)
-            .map_err(|_| violation("policy-edit body is not valid Base64"))?,
+            .map_err(|_| violation(&format!("{label} body is not valid Base64")))?,
     );
     if body.len() > MAX_FRAME_LEN {
-        return Err(violation("policy-edit body too large"));
+        return Err(violation(&format!("{label} body too large")));
     }
     if std::str::from_utf8(&body).is_err() {
-        return Err(violation("policy-edit body is not UTF-8"));
+        return Err(violation(&format!("{label} body is not UTF-8")));
     }
     if !macs_equal(&mac, &mac_fn(k_sess, seq, &body)) {
-        return Err(violation("policy-edit mac mismatch"));
+        return Err(violation(&format!("{label} mac mismatch")));
     }
     Ok(body)
 }
@@ -180,7 +184,15 @@ pub fn open_request(
     body_b64: &str,
     mac_hex: &str,
 ) -> PvResult<Zeroizing<Vec<u8>>> {
-    open_body(k_sess, request_mac, expected_seq, seq, body_b64, mac_hex)
+    open_body(
+        "policy-edit",
+        k_sess,
+        request_mac,
+        expected_seq,
+        seq,
+        body_b64,
+        mac_hex,
+    )
 }
 
 /// Serializes `reply` and wraps it as a MAC'd `policy_edit_reply` message.
@@ -204,7 +216,15 @@ pub fn open_reply(
     body_b64: &str,
     mac_hex: &str,
 ) -> PvResult<PeReply> {
-    let body = open_body(k_sess, reply_mac, expected_seq, seq, body_b64, mac_hex)?;
+    let body = open_body(
+        "policy-edit",
+        k_sess,
+        reply_mac,
+        expected_seq,
+        seq,
+        body_b64,
+        mac_hex,
+    )?;
     serde_json::from_slice(&body).map_err(|e| {
         PvError::new(
             ErrorCode::ProtocolError,
@@ -477,6 +497,49 @@ mod tests {
                 &hex_lower(&reply_mac(&k, 5, junk)),
             )),
             ErrorCode::ProtocolError
+        );
+    }
+
+    #[test]
+    fn open_body_label_in_messages() {
+        let k = *session_key(&K_AUTH, &NONCE_S, &NONCE_C);
+        let body_b64 = BASE64_STANDARD.encode(BODY);
+        let mac = hex_lower(&request_mac(&k, SEQ, BODY));
+        let msg = |label: &str, expected_seq: u64, mac: &str| {
+            open_body(label, &k, request_mac, expected_seq, SEQ, &body_b64, mac)
+                .unwrap_err()
+                .message
+        };
+        assert_eq!(msg("control", SEQ + 1, &mac), "unexpected control seq");
+        assert_eq!(
+            msg("policy-edit", SEQ + 1, &mac),
+            "unexpected policy-edit seq"
+        );
+        assert_eq!(msg("control", SEQ, "zz"), "malformed control mac");
+        let mut bad = hex_decode::<32>(&mac).unwrap();
+        bad[0] ^= 1;
+        assert_eq!(
+            msg("control", SEQ, &hex_lower(&bad)),
+            "control mac mismatch"
+        );
+        // The policy-edit wrappers keep their messages.
+        assert_eq!(
+            open_request(&k, SEQ + 1, SEQ, &body_b64, &mac)
+                .unwrap_err()
+                .message,
+            "unexpected policy-edit seq"
+        );
+        assert_eq!(
+            open_request(&k, SEQ, SEQ, "!!!!", &mac)
+                .unwrap_err()
+                .message,
+            "policy-edit body is not valid Base64"
+        );
+        assert_eq!(
+            open_body("control", &k, request_mac, SEQ, SEQ, &body_b64, &mac)
+                .unwrap()
+                .as_slice(),
+            BODY
         );
     }
 

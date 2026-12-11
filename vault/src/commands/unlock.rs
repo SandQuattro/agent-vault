@@ -124,9 +124,12 @@ pub fn format_status(st: &StatusInfo) -> String {
         MlockState::Locked => "locked",
         MlockState::Unavailable => "unavailable",
     };
+    let ttl_cap = st
+        .session_ttl_cap_secs
+        .map_or_else(String::new, |n| format!("ttl_cap: {n}s\n"));
     format!(
         "state: {}\nttl_remaining: {}\nmlock: {mlock}\npending: {}\nkdf: {kdf}\n\
-         weak_password: {}\nsigner: {}\ngeneration: {}\n",
+         weak_password: {}\nsigner: {}\ngeneration: {}\n{ttl_cap}",
         if st.locked { "locked" } else { "unlocked" },
         st.ttl_remaining_secs
             .map_or_else(|| "none".to_owned(), |s| format!("{s}s")),
@@ -199,6 +202,7 @@ mod tests {
             signer_fingerprint: None,
             generation: None,
             daemon_pid: 42,
+            session_ttl_cap_secs: None,
         };
         assert_eq!(
             format_status(&st),
@@ -220,5 +224,13 @@ mod tests {
         );
         st.kdf_id = Some(0x77);
         assert!(format_status(&st).contains("kdf: 0x77\n"));
+        st.kdf_id = Some(KdfId::Vault.as_byte());
+        st.session_ttl_cap_secs = Some(86400);
+        assert_eq!(
+            format_status(&st),
+            "state: unlocked\nttl_remaining: 120s\nmlock: locked\npending: 2\nkdf: vault\n\
+             weak_password: false\nsigner: ab:cd\ngeneration: 7\nttl_cap: 86400s\n"
+        );
+        assert!(format_status(&st).ends_with("\nttl_cap: 86400s\n"));
     }
 }
