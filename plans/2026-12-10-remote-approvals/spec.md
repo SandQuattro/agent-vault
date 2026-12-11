@@ -772,7 +772,7 @@ notify_lock_events = false              # default false
 ```
 
 - All inputs (`EngineEvent`, `Update`, outbound `SentMessage { approval_id, message_id, card: SentCard }` confirmations) are multiplexed into **one** `mpsc::Receiver<CoordinatorMsg>` so the coordinator uses a single `recv_timeout` loop (for the 10 s callback-answer deadline) with zero blocking I/O on the coordinator thread.
-- Outbound Telegram API calls (`sendMessage`, `editMessageText`, `answerCallbackQuery`) execute on a dedicated **outbound worker thread** so HTTP 429 sleeps or network retries never stall `EngineEvent` handling or callback deadlines. Each outbound `SendCard` job carries `(approval_id, RenderedCard, expected_reply_markup)`. After `sendMessage` returns Telegram's canonical `Message`, the worker verifies `message.text == Some(rendered.plain_text)`, `message.reply_markup == expected_reply_markup`, and that every returned entity's `type` is strictly in `{"bold", "code", "italic"}` (rejecting any unexpected `url`, `text_link`, `spoiler`, etc.), then constructs `SentCard { expected_plain_text: rendered.plain_text, expected_entities: message.entities.unwrap_or_default(), expected_reply_markup }` and sends `SentMessage { approval_id, message_id: message.message_id, card }` to the coordinator. This guarantees exact per-message pairing even when `requested` and `/pending` are in flight concurrently, and eliminates false positives from Telegram's server-side `<code>` whitespace normalization. `answerCallbackQuery` jobs are prioritized ahead of `sendMessage`/`editMessageText` in the outbound worker.
+- Outbound Telegram API calls (`sendMessage`, `editMessageText`, `answerCallbackQuery`) execute on a dedicated **outbound worker thread** so HTTP 429 sleeps or network retries never stall `EngineEvent` handling or callback deadlines. Each outbound `SendCard` job carries `(approval_id, RenderedCard, expected_reply_markup)`. After `sendMessage` returns Telegram's canonical `Message`, the worker verifies `message.text == Some(rendered.plain_text)`, `message.reply_markup == expected_reply_markup`, and that every returned entity's `type` is strictly in `{"bold", "code", "italic", "expandable_blockquote"}` (rejecting any unexpected `url`, `text_link`, `spoiler`, etc.), then constructs `SentCard { expected_plain_text: rendered.plain_text, expected_entities: message.entities.unwrap_or_default(), expected_reply_markup }` and sends `SentMessage { approval_id, message_id: message.message_id, card }` to the coordinator. This guarantees exact per-message pairing even when `requested` and `/pending` are in flight concurrently, and eliminates false positives from Telegram's server-side `<code>` whitespace normalization. `answerCallbackQuery` jobs are prioritized ahead of `sendMessage`/`editMessageText` in the outbound worker.
 - Startup drains stale updates by retrying `getUpdates(offset=-1, timeout=0)` with backoff (1 s, 2 s, 5 s, 30 s) until it succeeds: if non-empty, the next `offset` is `last_update_id + 1`; if `[]`, normal polling starts with `offset = None`. Taps made while the bridge was down are never applied late.
 - `getUpdates` uses `allowed_updates = ["message","callback_query"]`.
 
@@ -794,22 +794,19 @@ An update is processed only if all hold. Otherwise it is dropped without any rep
 ### Rendering (`telegram/src/render.rs`)
 
 - `parse_mode = "HTML"`. `render_card(view, now_unix)` returns `RenderedCard { html: String, plain_text: String, truncated: bool }`. Every dynamic field (including `env_secrets` and every `config_digests` entry) is wrapped in `<code>` so Telegram never auto-detects `url`/`mention`/`hashtag` entities on names like `api.dev`. HTML characters (`&`, `<`, `>`, `"`) are escaped in `html` and kept unescaped in `plain_text`. Empty `argv` tokens render visibly as `<i>(empty)</i>` (with `(empty)` in `plain_text`), never as an empty `<code></code>` tag. Fields are already `escape_display`-escaped by the daemon (`vault/src/daemon/approval.rs:348-388`).
-- Card layout renders **every `ApprovalView` field bound by `view_digest`**, mirroring `format_approval` (`vault/src/commands/watch.rs:52-90`) so the operator never signs hidden fields and argv token boundaries are unambiguous (one numbered `<code>` per token, and one line per `config_digests` entry showing path, first 16 hex chars or `absent`, plus `⚠️ CHANGED` when set):
+- Card layout leads with the full command and collapses the rest: every `ApprovalView` field bound by `view_digest` stays on the card, so the operator never signs details they cannot open. The first line is `tool` plus `argv` as POSIX shell words (a token with only `A-Z a-z 0-9 _ @ % + = : , . / -` as is, any other token single-quoted with `'` written as `'\''`, an empty token as `''`), so token boundaries stay unambiguous. `cwd` and every `config_digests` entry with `changed_since_last_approval` follow. All other fields (id, `matched_rule`, `tool`/`exec`, `workspace`, `socket`/`peer`, `env_secrets`, unchanged `config_digests`) sit in one `<blockquote expandable>` (Telegram shows it collapsed; one tap expands it; https://core.telegram.org/bots/api#formatting-options):
 
 ```
-🔐 pvault approval <code>K7Q2M9XD</code>
-<b>tool</b> <code>gh</code> · <b>exec</b> <code>/usr/bin/gh</code>
-<b>rule</b> <code>approve_prefixes: pr merge</code>
-<b>argv[0]</b> <code>pr</code>
-<b>argv[1]</b> <code>merge</code>
-<b>argv[2]</b> <code>42</code>
-<b>argv[3]</b> <code>--squash</code>
+🔐 <code>gh pr merge 42 --squash</code>
 <b>cwd</b> <code>/home/me/src/shop</code>
+⚠️ CHANGED <b>config</b> <code>/home/me/src/shop/.git/config</code> <code>c0ff0123456789ab</code>
+<blockquote expandable><b>approval</b> <code>K7Q2M9XD</code>
+<b>rule</b> <code>approve_prefixes: pr merge</code>
+<b>tool</b> <code>gh</code> · <b>exec</b> <code>/usr/bin/gh</code>
 <b>workspace</b> <code>/home/me/src/shop</code>
 <b>socket</b> <code>host</code> · <b>peer</b> <code>uid=1000 pid=31337 exe=/usr/bin/node</code>
 <b>secrets</b> <code>GH_TOKEN ← gh.token</code>
-<b>config</b> <code>/home/me/src/shop/.git/config</code> <code>c0ff0123456789ab</code> ⚠️ CHANGED
-<b>config</b> <code>/home/me/src/shop/.env</code> <code>absent</code>
+<b>config</b> <code>/home/me/src/shop/.env</code> <code>absent</code></blockquote>
 ⏱ expires 14:08:01 UTC (180 s)
 ```
 
@@ -993,7 +990,7 @@ Menu bar icon:
 
 Notifications (`UNUserNotificationCenter`):
 - Permission is requested at first launch (alert, sound).
-- Category `PVAULT_APPROVAL` has two actions: `REVIEW` ("Inspect & Approve", `.foreground` — activates the app and opens the popover directly on that approval card so the operator always sees the full `ApprovalView` before signing) and `DENY` ("Deny", `.destructive` — one-tap deny directly from the banner). There is **no** blind one-tap Approve action on a summary banner, preserving Goal 3 ("exact approval details shown to the operator").
+- Category `PVAULT_APPROVAL` has two actions: `REVIEW` ("Inspect & Approve", `.foreground` — activates the app and opens the popover directly on that approval card so the operator sees the command and can expand every other `ApprovalView` field before signing) and `DENY` ("Deny", `.destructive` — one-tap deny directly from the banner). There is **no** blind one-tap Approve action on a summary banner, preserving Goal 3 ("exact approval details shown to the operator").
 - When `session.notify_only == true`, notifications are posted with **no `categoryIdentifier`** (so neither `REVIEW` nor `DENY` action buttons appear; clicking the banner still opens the popover in read-only mode).
 - One notification per approval; `identifier` = approval id; posted on `requested` and for snapshot items not yet notified.
 - Title `pvault · <tool>`. Subtitle `<tool> <leading subcommand>`: argv tokens before the first `-`-prefixed token, max 60 characters, as in `notification_text` (`vault/src/daemon/notify.rs:47-61`). Body `ID <id> · <cwd basename> · <N>s left`. Flags, env and secret names never appear in a banner.
@@ -1002,7 +999,7 @@ Notifications (`UNUserNotificationCenter`):
 
 Popover:
 - Status bar: SSH target, engine state, vault locked/unlocked and TTL, Reconnect button.
-- Pending cards render **every `ApprovalView` field bound by `view_digest`** (mirroring `format_approval`), using **`Text(verbatim:)`** for every dynamic field so SwiftUI never interprets Markdown or renders clickable links: live countdown, `tool`, `exec`, `matched_rule`, full escaped `argv` rendered one numbered token per row (`argv[0]`, `argv[1]`, … so token boundaries are unambiguous), `cwd`, `workspace`, `socket`, `peer` (`uid`, `pid`, `exe`), `env` secret names, every `config_digests` entry (path, first 16 hex chars or `absent`, plus a prominent `CHANGED` warning when `changed_since_last_approval` is true), and Approve / Deny buttons. Both buttons are hidden when the session is `notify_only`. If any field matches the daemon truncation suffix `…(+<digits> bytes)` (`ApprovalView.isDaemonTruncated`, matching `wire::is_view_truncated`), **Approve** is disabled with the note `"Details truncated by daemon — approve locally with pvault approve <ID> if trusted, otherwise Deny"` (preserving Goal 3).
+- Pending cards render **every `ApprovalView` field bound by `view_digest`**, using **`Text(verbatim:)`** for every dynamic field so SwiftUI never interprets Markdown or renders clickable links. Always visible: live countdown, `tool`, id, the full command (`ApprovalView.commandLine`, the same POSIX shell-word rule as the Telegram card, so token boundaries are unambiguous), `cwd`, every changed `config_digests` entry with a prominent `CHANGED` warning, and Approve / Deny buttons. In a collapsed `DisclosureGroup("Details")`: `exec`, `matched_rule`, `workspace`, `socket`, `peer` (`uid`, `pid`, `exe`), `env` secret names, and every unchanged `config_digests` entry (path, first 16 hex chars or `absent`). Both buttons are hidden when the session is `notify_only`. If any field matches the daemon truncation suffix `…(+<digits> bytes)` (`ApprovalView.isDaemonTruncated`, matching `wire::is_view_truncated`), **Approve** is disabled with the note `"Details truncated by daemon — approve locally with pvault approve <ID> if trusted, otherwise Deny"` (preserving Goal 3).
 - History: the last 10 resolved approvals in memory, with outcome and `resolved_by`.
 - Settings: the table above plus "Copy Public Key (.ppk)", "Reset Key…" and Diagnostics.
 
@@ -1089,7 +1086,7 @@ Modes are defined in `README.md` ("Threat Model Honesty: Mode H vs Mode C") and 
 | `telegram/src/main.rs` (new) | CLI: `init`, `check`, `run`. |
 | `telegram/src/config.rs` (new) | Config schema (`allowed_user_id: i64`), defaults and file checks. |
 | `telegram/src/telegram.rs` (new) | `TelegramApi` trait, `HttpTelegram` (explicit timeouts), `redact_token`. |
-| `telegram/src/render.rs` (new) | HTML escaping, full `ApprovalView` card mirroring `format_approval`, daemon truncation check (`is_view_truncated`), UTF-16 pre-escape truncation + hard cap, `RenderedCard { html, plain_text, truncated }`, status rendering. |
+| `telegram/src/render.rs` (new) | HTML escaping, `ApprovalView` card (full command first, other fields in a collapsed `<blockquote expandable>`), daemon truncation check (`is_view_truncated`), UTF-16 pre-escape truncation + hard cap, `RenderedCard { html, plain_text, truncated }`, status rendering. |
 | `telegram/src/bridge.rs` (new) | Multiplexed coordinator + outbound worker: authorization, per-message `SentCard` (`text` + `entities` + `reply_markup`) verification, `truncated` guard, `recently_resolved` late-`SentMessage` handling, `pending_callbacks` race handling, card lifecycle, commands. |
 | `telegram/tests/bridge.rs` (new) | Coordinator tests with a mock `TelegramApi` and scripted `EngineEvent`s. |
 | `docs/systemd/pvault-tg.service` (new) | `systemd --user` unit above. |
@@ -1136,7 +1133,7 @@ Modes are defined in `README.md` ("Threat Model Honesty: Mode H vs Mode C") and 
 
 ### `telegram` — `telegram/tests/bridge.rs` and unit tests
 - Updates from another user, a non-private chat, a callback on an untracked message id, or a callback whose `message.text`, `message.entities` (e.g. injected `spoiler`/`text_link`), or `message.reply_markup` (e.g. swapped `"❌ Deny"` label on `a:<ID>`) differs from the tracked `SentCard` are refused (tampered cards trigger re-send + warning; unauthorized updates make no API call).
-- `requested` sends one card containing every `ApprovalView` field (`exec`, per-token `argv`, `cwd`, `workspace`, `socket`, `peer`, `matched_rule`, `env_secrets` in `<code>`, all `config_digests` entries with `absent`/`CHANGED`), including an empty `argv` token rendered as `<i>(empty)</i>` and a dotted secret name `api.dev` inside `<code>`, with both buttons in approve mode, Deny only when bridge-truncated or daemon-truncated (`…(+N bytes)`), and no keyboard in notify-only mode or when the daemon says `notify_only`. Callbacks are ignored in notify-only mode, and `a:<ID>` is refused on truncated cards.
+- `requested` sends one card containing every `ApprovalView` field: the full command first (an empty `argv` token as `''`), `cwd` and changed `config_digests` entries visible, and `exec`, `workspace`, `socket`, `peer`, `matched_rule`, `env_secrets` in `<code>` and unchanged `config_digests` entries (`absent` shown) inside the `<blockquote expandable>`, including a dotted secret name `api.dev` inside `<code>`, with both buttons in approve mode, Deny only when bridge-truncated or daemon-truncated (`…(+N bytes)`), and no keyboard in notify-only mode or when the daemon says `notify_only`. Callbacks are ignored in notify-only mode, and `a:<ID>` is refused on truncated cards.
 - `/pending` re-sends a card with an updated `(N s)` countdown into `card.messages` without invalidating the earlier message's `SentCard` or triggering tamper false positives; two overlapping in-flight `sendMessage` jobs for the same `approval_id` each pair accurately to their returned `message_id` via `SentMessage { approval_id, message_id, card }`.
 - A tap sends `EngineCmd::Approve` and answers the callback exactly once whether `Result` arrives before `Resolved` or `Resolved` arrives before `Result`; a duplicate tap while in-flight gets `"⏳ already in progress"`. `resolved` from any source edits every tracked message and removes the keyboard; a late `SentMessage` arriving after `Resolved` (via `recently_resolved`) immediately triggers `editMessageText` to clear its keyboard.
 - Reconnect snapshot closes vanished cards as `⚪ no longer pending` and opens new ones.
