@@ -76,6 +76,8 @@ pub fn run_client(args: &PolicyClientArgs, paths: Option<&PvPaths>) -> ExitCode 
             return ExitCode::from(2);
         }
     };
+    // `StdinLock` is `!Send`, so the reader thread takes a `BufReader` over
+    // `Stdin` (note: std's internal `Stdin` buffer is itself unzeroized).
     let input = std::io::BufReader::new(std::io::stdin());
     let mut out = std::io::stdout();
     ExitCode::from(run_coordinator(

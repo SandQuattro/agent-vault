@@ -87,7 +87,7 @@ struct PolicyEditorView: View {
                     model.submitPassword(buffer)
                 },
                 onCancel: {
-                    model.needsPassword = false
+                    model.cancelPasswordPrompt()
                 }
             )
         case .review:
