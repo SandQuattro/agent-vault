@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import XCTest
 @testable import PvaultMenuBar
@@ -82,6 +83,7 @@ final class PasswordCacheTests: XCTestCase {
         let distributedCenter: NotificationCenter
         let cache: PasswordCache
         var reasons: [PasswordCache.WipeReason] = []
+        private var subscription: AnyCancellable?
 
         init() {
             let clock = TestClock()
@@ -98,7 +100,7 @@ final class PasswordCacheTests: XCTestCase {
                 workspaceCenter: workspaceCenter,
                 distributedCenter: distributedCenter
             )
-            cache.onWipe = { [unowned self] reason in
+            subscription = cache.wipes.sink { [unowned self] reason in
                 self.reasons.append(reason)
             }
         }
@@ -190,13 +192,76 @@ final class PasswordCacheTests: XCTestCase {
     }
 
     @MainActor
-    func testWipeOnLockButton() async {
+    func testWipeOnForgetPassword() async {
         let h = Harness()
         _ = h.storePassword()
-        h.cache.wipe(.lockButton)
+        h.cache.wipe(.forgetPassword)
         XCTAssertFalse(h.cache.isWarm)
-        XCTAssertEqual(h.reasons, [.lockButton])
+        XCTAssertEqual(h.reasons, [.forgetPassword])
         XCTAssertTrue(h.scheduler.entries[0].timer.cancelled)
+    }
+
+    @MainActor
+    func testVaultLockedReason() async {
+        let h = Harness()
+        let buffer = h.storePassword()
+        h.cache.wipe(.vaultLocked)
+        XCTAssertFalse(h.cache.isWarm)
+        XCTAssertNil(h.cache.expiresAt)
+        XCTAssertEqual(h.reasons, [.vaultLocked])
+        XCTAssertTrue(h.scheduler.entries[0].timer.cancelled)
+        buffer.withUnsafeBytes { XCTAssertTrue($0.allSatisfy { $0 == 0 }) }
+    }
+
+    @MainActor
+    func testSeveralSubscribersEachGetOneEventPerTransition() async {
+        let h = Harness()
+        var first: [PasswordCache.WipeReason] = []
+        var second: [PasswordCache.WipeReason] = []
+        var stateSeenBySubscriber: [Bool] = []
+        let a = h.cache.wipes.sink { [cache = h.cache] reason in
+            // Sent after the buffer is zeroed and `isWarm` is false.
+            stateSeenBySubscriber.append(cache.isWarm)
+            first.append(reason)
+        }
+        let b = h.cache.wipes.sink { reason in
+            second.append(reason)
+        }
+        defer {
+            a.cancel()
+            b.cancel()
+        }
+
+        _ = h.storePassword()
+        h.workspaceCenter.post(name: NSWorkspace.willSleepNotification, object: nil)
+        XCTAssertEqual(first, [.sleep])
+        XCTAssertEqual(second, [.sleep])
+        XCTAssertEqual(stateSeenBySubscriber, [false])
+
+        // A second wipe while cold sends nothing.
+        h.cache.wipe(.sleep)
+        h.cache.wipe(.forgetPassword)
+        XCTAssertEqual(first, [.sleep])
+        XCTAssertEqual(second, [.sleep])
+        XCTAssertEqual(h.reasons, [.sleep])
+    }
+
+    @MainActor
+    func testColdCacheWipeSendsNothing() async {
+        let h = Harness()
+        var received: [PasswordCache.WipeReason] = []
+        let sub = h.cache.wipes.sink { received.append($0) }
+        defer { sub.cancel() }
+
+        for reason: PasswordCache.WipeReason in [
+            .ttlExpired, .sleep, .screenLocked, .vaultLocked, .forgetPassword,
+            .authFailed, .touchIDDisabled, .hostChanged, .windowClosed, .appTerminating,
+        ] {
+            h.cache.wipe(reason)
+        }
+        XCTAssertFalse(h.cache.isWarm)
+        XCTAssertEqual(received, [])
+        XCTAssertEqual(h.reasons, [])
     }
 
     @MainActor
@@ -210,12 +275,12 @@ final class PasswordCacheTests: XCTestCase {
     @MainActor
     func testWipeIsIdempotent() async {
         let h = Harness()
-        h.cache.wipe(.lockButton)
+        h.cache.wipe(.forgetPassword)
         XCTAssertEqual(h.reasons, [])
         _ = h.storePassword()
-        h.cache.wipe(.lockButton)
+        h.cache.wipe(.forgetPassword)
         h.cache.wipe(.sleep)
-        XCTAssertEqual(h.reasons, [.lockButton])
+        XCTAssertEqual(h.reasons, [.forgetPassword])
     }
 
     @MainActor

@@ -57,12 +57,29 @@ private final class PasswordCacheObserver {
     }
 }
 
-/// RAM-only cache for the UTF-8 vault password used by the Rules window.
+/// RAM-only cache for the UTF-8 vault password, shared by every vault-password consumer:
+/// Rules (`PolicyEditorModel`), popover Unlock and +TTL (`VaultControlModel`) and Audit
+/// (`AuditViewerModel`). Each subscribes to `wipes`.
 ///
 /// The bytes live in a single-owner `SeedBuffer` (zeroed with `memset_s`). The TTL is
 /// 600 s absolute from `store`; using the password never extends it. The cache never
 /// touches persistent settings, the Keychain, the pasteboard, logs, files, process
 /// arguments or the environment.
+///
+/// Wipe triggers (one list for every consumer):
+///
+/// | Trigger                                                    | Reason             |
+/// |------------------------------------------------------------|--------------------|
+/// | 600 s absolute TTL                                         | `.ttlExpired`      |
+/// | `NSWorkspace.willSleepNotification`                        | `.sleep`           |
+/// | `"com.apple.screenIsLocked"`                               | `.screenLocked`    |
+/// | Popover **Lock** (confirmed)                               | `.vaultLocked`     |
+/// | Popover **Forget** or Rules **Forget Password**            | `.forgetPassword`  |
+/// | Helper `error` `auth_failed` / `wrong_password_or_tampered`| `.authFailed`      |
+/// | `requireTouchID` `true → false`                            | `.touchIDDisabled` |
+/// | `sshTarget` or `remoteBin` change                          | `.hostChanged`     |
+/// | The **last** open Rules/Audit window closes                | `.windowClosed`    |
+/// | `applicationWillTerminate`                                 | `.appTerminating`  |
 @MainActor
 final class PasswordCache: ObservableObject {
     static let ttl: TimeInterval = 600
@@ -71,7 +88,8 @@ final class PasswordCache: ObservableObject {
         case ttlExpired
         case sleep
         case screenLocked
-        case lockButton
+        case vaultLocked
+        case forgetPassword
         case authFailed
         case touchIDDisabled
         case hostChanged
@@ -81,7 +99,9 @@ final class PasswordCache: ObservableObject {
 
     @Published private(set) var isWarm: Bool = false
     private(set) var expiresAt: Date?
-    var onWipe: ((WipeReason) -> Void)?
+    /// Emits exactly one reason per warm → cold transition, synchronously on the main
+    /// actor, after the buffer is zeroed and `isWarm` is `false`. A cold cache emits nothing.
+    let wipes = PassthroughSubject<WipeReason, Never>()
 
     private let now: () -> Date
     private let scheduler: PasswordCacheScheduler
@@ -143,8 +163,8 @@ final class PasswordCache: ObservableObject {
         return try buffer.withUnsafeBytes(body)
     }
 
-    /// Zeroes and drops the buffer and cancels the timer. `onWipe` fires once per
-    /// warm → cold transition; wiping a cold cache is a no-op.
+    /// Zeroes and drops the buffer and cancels the timer. `wipes` emits once per
+    /// warm → cold transition; wiping a cold cache emits nothing.
     func wipe(_ reason: WipeReason) {
         timer?.cancel()
         timer = nil
@@ -154,7 +174,7 @@ final class PasswordCache: ObservableObject {
         buffer.wipe()
         self.buffer = nil
         isWarm = false
-        onWipe?(reason)
+        wipes.send(reason)
     }
 
     /// Wipes when Touch ID is turned off (`true` → `false`) or the SSH host changes.

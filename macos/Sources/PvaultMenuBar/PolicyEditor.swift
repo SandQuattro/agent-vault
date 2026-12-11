@@ -150,9 +150,11 @@ final class PolicyEditorModel: ObservableObject {
         self.pendingCount = pendingCount
         self.now = now
 
-        cache.onWipe = { [weak self] reason in
-            self?.handleWipe(reason)
-        }
+        cache.wipes
+            .sink { [weak self] reason in
+                self?.handleWipe(reason)
+            }
+            .store(in: &cancellables)
 
         // A host change clears the loaded model and drafts even when the cache is already
         // cold (the cache's own binding only reports warm → cold transitions).
@@ -298,10 +300,12 @@ final class PolicyEditorModel: ObservableObject {
         scheduleEffectiveRefresh(tool: tool)
     }
 
-    func lock() {
-        cache.wipe(.lockButton)
-        // Also covers an already-cold cache (no `onWipe` then).
-        handleWipe(.lockButton)
+    /// Rules "Forget Password": wipes the shared cached password (every consumer reacts)
+    /// and locks this window. It never locks the vault.
+    func forgetPassword() {
+        cache.wipe(.forgetPassword)
+        // Also covers an already-cold cache (nothing on `wipes` then).
+        handleWipe(.forgetPassword)
     }
 
     func reviewAndSign() {
@@ -492,8 +496,9 @@ final class PolicyEditorModel: ObservableObject {
 
     // MARK: - Wipe handling
 
-    /// `cache.onWipe`: terminate the helper, close any review, lock. Drafts are kept except
-    /// on a host change, which also clears the loaded model.
+    /// `cache.wipes`: terminate the helper, close any review, lock. Drafts are kept except
+    /// on a host change, which also clears the loaded model. `.vaultLocked` is handled like
+    /// `.forgetPassword`.
     func handleWipe(_ reason: PasswordCache.WipeReason) {
         cancelGate()
         stopRunner()
@@ -958,11 +963,20 @@ final class PolicyEditorModel: ObservableObject {
 @MainActor
 final class PolicyEditorWindowController: NSWindowController, NSWindowDelegate {
     private let model: PolicyEditorModel
-    private let cache: PasswordCache
+    /// Whether this is the only open secure window (no Audit window), so closing it wipes
+    /// the cached password (`AppModel.secureWindowDidClose`).
+    private let isOnlySecureWindow: @MainActor () -> Bool
+    /// Reports the close to `AppModel.secureWindowDidClose(.rules)`.
+    private let onClose: @MainActor () -> Void
 
-    init(model: PolicyEditorModel, cache: PasswordCache) {
+    init(
+        model: PolicyEditorModel,
+        isOnlySecureWindow: @escaping @MainActor () -> Bool,
+        onClose: @escaping @MainActor () -> Void
+    ) {
         self.model = model
-        self.cache = cache
+        self.isOnlySecureWindow = isOnlySecureWindow
+        self.onClose = onClose
 
         let hosting = NSHostingController(rootView: PolicyEditorView(model: model))
         let window = NSWindow(
@@ -994,15 +1008,26 @@ final class PolicyEditorWindowController: NSWindowController, NSWindowDelegate {
 
     // MARK: NSWindowDelegate
 
+    /// The "Discard unsaved changes?" informative text. The password wipe is mentioned only
+    /// when closing this window wipes it (no Audit window stays open).
+    nonisolated static func discardInformativeText(count: Int, mentionsWipe: Bool) -> String {
+        if mentionsWipe {
+            return count == 1
+                ? "The draft rules of 1 tool will be lost and the cached password wiped."
+                : "The draft rules of \(count) tools will be lost and the cached password wiped."
+        }
+        return count == 1
+            ? "The draft rules of 1 tool will be lost."
+            : "The draft rules of \(count) tools will be lost."
+    }
+
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         guard model.hasDrafts else { return true }
         let count = model.drafts.count
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Discard unsaved changes?"
-        alert.informativeText = count == 1
-            ? "The draft rules of 1 tool will be lost and the cached password wiped."
-            : "The draft rules of \(count) tools will be lost and the cached password wiped."
+        alert.informativeText = Self.discardInformativeText(count: count, mentionsWipe: isOnlySecureWindow())
         alert.addButton(withTitle: "Discard")
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return false }
@@ -1011,11 +1036,12 @@ final class PolicyEditorWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
-        cache.wipe(.windowClosed)
-        // Also covers an already-cold cache (no `onWipe` then): stop any helper or pending
-        // Touch ID prompt and lock.
+        // Stop this window's helper or pending Touch ID prompt and lock its model, then let
+        // `AppModel` decide whether the shared cache is wiped (only when no secure window
+        // stays open).
         model.needsPassword = false
         model.handleWipe(.windowClosed)
+        onClose()
     }
 }
 
