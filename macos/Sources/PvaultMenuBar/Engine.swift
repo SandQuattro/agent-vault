@@ -340,7 +340,7 @@ final class EngineController: ObservableObject {
         }
     }
 
-    private func handleEvent(_ event: EngineEvent) {
+    func handleEvent(_ event: EngineEvent) {
         switch event {
         case .state(let newState):
             state = newState
