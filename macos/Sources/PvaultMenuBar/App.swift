@@ -133,14 +133,7 @@ final class AppModel: ObservableObject {
             confirmer: AlertVaultConfirmer(),
             engineStatus: { [weak self] in
                 guard let self else { return nil }
-                let ready: Bool
-                if case .ready = self.engine.state {
-                    ready = true
-                } else {
-                    ready = false
-                }
-                let status = self.engine.status
-                return EngineVaultStatus(ready: ready, locked: status?.locked ?? true, ttlSecs: status?.ttl)
+                return EngineVaultStatus.from(state: self.engine.state, status: self.engine.status)
             },
             canControl: { [weak self] in
                 self?.canOpenPolicyEditor ?? false
@@ -178,15 +171,7 @@ final class AppModel: ObservableObject {
         if let existing = policyEditorWindowController {
             controller = existing
         } else {
-            controller = PolicyEditorWindowController(
-                model: policyEditor,
-                isOnlySecureWindow: { [weak self] in
-                    !(self?.openSecureWindows.contains(.audit) ?? false)
-                },
-                onClose: { [weak self] in
-                    self?.secureWindowDidClose(.rules)
-                }
-            )
+            controller = makePolicyEditorWindowController()
             policyEditorWindowController = controller
         }
         secureWindowDidOpen(.rules)
@@ -201,6 +186,24 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// The Rules controller, wired to the secure-window rule (internal for tests).
+    func makePolicyEditorWindowController() -> PolicyEditorWindowController {
+        PolicyEditorWindowController(
+            model: policyEditor,
+            isOnlySecureWindow: { [weak self] in
+                self?.isRulesOnlySecureWindow ?? true
+            },
+            onClose: { [weak self] in
+                self?.secureWindowDidClose(.rules)
+            }
+        )
+    }
+
+    /// Closing Rules wipes the cache (and its discard alert says so) unless Audit is open.
+    var isRulesOnlySecureWindow: Bool {
+        !openSecureWindows.contains(.audit)
+    }
+
     // MARK: - Audit window
 
     /// Shows the Audit window. A warm cache loads at once (after Touch ID when required);
@@ -211,18 +214,23 @@ final class AppModel: ObservableObject {
         if let existing = auditWindowController {
             controller = existing
         } else {
-            controller = AuditWindowController(
-                model: auditViewer,
-                cache: passwordCache,
-                onClose: { [weak self] in
-                    self?.secureWindowDidClose(.audit)
-                }
-            )
+            controller = makeAuditWindowController()
             auditWindowController = controller
         }
         secureWindowDidOpen(.audit)
         controller.show()
         auditViewer.windowOpened()
+    }
+
+    /// The Audit controller, wired to the secure-window rule (internal for tests).
+    func makeAuditWindowController() -> AuditWindowController {
+        AuditWindowController(
+            model: auditViewer,
+            cache: passwordCache,
+            onClose: { [weak self] in
+                self?.secureWindowDidClose(.audit)
+            }
+        )
     }
 
     private func wireCallbacks() {

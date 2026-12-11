@@ -164,6 +164,8 @@ final class VaultHarness {
         model.onOpenPopover = {
             state.popoverOpens += 1
         }
+        // `testHostChangeRefreshIsDebounced` sets its own delay.
+        model.hostChangeRefreshDelayNanos = 0
         self.suiteName = suiteName
         self.settings = settings
         self.clock = clock
@@ -318,7 +320,7 @@ final class VaultControlTests: XCTestCase {
 
     func testApproverReadyMismatchWarnsInAlertAndPrompt() {
         let h = makeHarness()
-        h.state.engine = EngineVaultStatus(ready: true, locked: false, ttlSecs: 600)
+        h.state.engine = EngineVaultStatus(live: true, locked: false, ttlSecs: 600)
 
         // Warm: the alert leads with the relay warning.
         h.warmCache()
@@ -338,7 +340,7 @@ final class VaultControlTests: XCTestCase {
         h.model.cancelPanel()
 
         // No mismatch: no warning.
-        h.state.engine = EngineVaultStatus(ready: true, locked: true, ttlSecs: nil)
+        h.state.engine = EngineVaultStatus(live: true, locked: true, ttlSecs: nil)
         h.model.requestUnlock(ttlSecs: 28800)
         XCTAssertNotNil(passwordRequest(h))
         XCTAssertNil(passwordRequest(h)?.warning)
@@ -353,7 +355,7 @@ final class VaultControlTests: XCTestCase {
         )
 
         // +TTL never carries the warning.
-        h.state.engine = EngineVaultStatus(ready: true, locked: false, ttlSecs: 600)
+        h.state.engine = EngineVaultStatus(live: true, locked: false, ttlSecs: 600)
         h.cache.wipe(.forgetPassword)
         h.model.requestExtend(ttlSecs: 3600)
         XCTAssertNil(passwordRequest(h)?.warning)
@@ -437,7 +439,7 @@ final class VaultControlTests: XCTestCase {
         XCTAssertNil(h.model.panel)
         XCTAssertTrue(h.cache.isWarm)
         XCTAssertEqual(h.runners.runners.count, 1)
-        // The override was cleared: a later run has no pin.
+        // Cancelling does not trust the observed values: a later run passes no pin.
         h.model.requestExtend(ttlSecs: 3600)
         await h.settle()
         XCTAssertEqual(h.runners.last?.arguments, VaultHarness.baseArguments())
@@ -963,12 +965,12 @@ final class VaultControlTests: XCTestCase {
         XCTAssertEqual(h.model.detailLines.last?.hasSuffix(" (unauthenticated)"), true)
 
         // The live approver stream overrides the snapshot while ready.
-        h.state.engine = EngineVaultStatus(ready: true, locked: false, ttlSecs: 27720)
+        h.state.engine = EngineVaultStatus(live: true, locked: false, ttlSecs: 27720)
         h.state.pending = 1
         XCTAssertEqual(h.model.displayedLocked, false)
         XCTAssertEqual(h.model.displayedTTL, 27720)
         XCTAssertEqual(h.model.statusLine, "\u{25CF} Unlocked \u{00B7} TTL 7h 42m \u{00B7} 1 pending")
-        h.state.engine = EngineVaultStatus(ready: false, locked: false, ttlSecs: nil)
+        h.state.engine = EngineVaultStatus(live: false, locked: false, ttlSecs: nil)
         XCTAssertEqual(h.model.displayedLocked, true)
 
         // Cache line: minutes rounded up.
@@ -1010,6 +1012,195 @@ final class VaultControlTests: XCTestCase {
     }
 
     // MARK: - AuditViewerModel
+
+    func testHostChangeRefreshIsDebounced() async throws {
+        let h = makeHarness()
+        h.model.hostChangeRefreshDelayNanos = 50_000_000
+        // Typing a new target changes it once per keystroke.
+        h.settings.sshTarget = "bob@o"
+        h.settings.sshTarget = "bob@oth"
+        h.settings.sshTarget = VaultHarness.otherHost
+        await h.settle()
+        XCTAssertTrue(h.runners.runners.isEmpty)
+
+        try await Task.sleep(nanoseconds: 300_000_000)
+        await h.settle()
+        XCTAssertEqual(h.runners.runners.count, 1)
+        XCTAssertEqual(h.runners.last?.arguments, VaultHarness.baseArguments(host: VaultHarness.otherHost))
+        XCTAssertEqual(h.model.phase, .fetching)
+    }
+
+    func testEngineLockedIsLiveOverStaleSnapshot() {
+        XCTAssertEqual(
+            EngineVaultStatus.from(state: .locked, status: (locked: true, ttl: nil)),
+            EngineVaultStatus(live: true, locked: true, ttlSecs: nil)
+        )
+        XCTAssertEqual(
+            EngineVaultStatus.from(state: .connecting, status: (locked: false, ttl: 600)),
+            EngineVaultStatus(live: false, locked: false, ttlSecs: 600)
+        )
+        XCTAssertFalse(EngineVaultStatus.from(state: .disconnected(reason: "gone", retryInSecs: 5), status: nil).live)
+        XCTAssertFalse(EngineVaultStatus.from(state: .authFailed(reason: "bad key", retryInSecs: 5), status: nil).live)
+        XCTAssertFalse(EngineVaultStatus.from(state: nil, status: nil).live)
+
+        let h = makeHarness()
+        h.model.refresh()
+        guard let runner = h.runners.last else {
+            return XCTFail("no helper spawned")
+        }
+        runner.emit(.ready(.none))
+        runner.emit(.status(VaultHarness.status(locked: false, ttl: 5), authenticated: false))
+        runner.exit(status: 0)
+        XCTAssertEqual(h.model.displayedLocked, false)
+
+        // The host's TTL ran out: the approver stream reports `.locked`.
+        h.state.engine = EngineVaultStatus.from(state: .locked, status: (locked: true, ttl: nil))
+        XCTAssertEqual(h.model.displayedLocked, true)
+        XCTAssertNil(h.model.displayedTTL)
+    }
+
+    func testVaultLockedDuringExtendRefreshesStatus() {
+        let h = makeHarness()
+        h.warmCache()
+        h.model.requestExtend(ttlSecs: 3600)
+        guard let runner = h.runners.last else {
+            return XCTFail("no helper spawned")
+        }
+        runner.emit(.error(CtlClientErrorInfo(code: "vault_locked", message: "vault is locked")))
+        runner.exit(status: 1)
+        XCTAssertEqual(h.model.errorMessage, "Vault is locked on " + VaultHarness.host)
+        XCTAssertTrue(h.cache.isWarm)
+        XCTAssertEqual(h.state.popoverOpens, 1)
+        // A plain status refresh follows, so the strip can offer Unlock….
+        guard let refresh = h.runners.last, refresh !== runner else {
+            return XCTFail("no refresh after vault_locked")
+        }
+        XCTAssertEqual(refresh.firstLineText, "{\"cmd\":\"init\"}\n")
+        XCTAssertEqual(h.model.phase, .fetching)
+        refresh.emit(.ready(.none))
+        refresh.emit(.status(VaultHarness.status(locked: true), authenticated: false))
+        refresh.exit(status: 0)
+        XCTAssertEqual(h.model.displayedLocked, true)
+        XCTAssertEqual(h.model.errorMessage, "Vault is locked on " + VaultHarness.host)
+    }
+
+    func testRefreshButtonClearsErrorAndNotice() {
+        let h = makeHarness()
+        h.model.requestLock()
+        guard let lock = h.runners.last else {
+            return XCTFail("no helper spawned")
+        }
+        lock.emit(.error(CtlClientErrorInfo(code: "daemon_unreachable", message: "pvaultd is not running")))
+        lock.exit(status: 1)
+        let failure = h.model.errorMessage
+        XCTAssertNotNil(failure)
+
+        // An automatic refresh keeps the message.
+        h.model.refresh()
+        h.runners.last?.emit(.ready(.none))
+        h.runners.last?.emit(.status(VaultHarness.status(locked: true), authenticated: false))
+        h.runners.last?.exit(status: 0)
+        XCTAssertEqual(h.model.errorMessage, failure)
+
+        // The ⟳ button clears it.
+        let before = h.runners.runners.count
+        h.model.userRefresh()
+        XCTAssertNil(h.model.errorMessage)
+        XCTAssertNil(h.model.notice)
+        XCTAssertEqual(h.runners.runners.count, before + 1)
+        XCTAssertEqual(h.model.phase, .fetching)
+    }
+
+    func testKdfMismatchDoesNotReopenPopoverOverPanel() {
+        let h = makeHarness()
+        h.warmCache()
+        h.model.requestExtend(ttlSecs: 3600)
+        guard let first = h.runners.last else {
+            return XCTFail("no helper spawned")
+        }
+        first.emit(.error(CtlClientErrorInfo(
+            code: "kdf_pin_mismatch",
+            message: "kdf parameters differ",
+            salt: VaultHarness.saltB,
+            kdfId: 2
+        )))
+        first.exit(status: 1)
+        guard case .kdfMismatch = h.model.panel else {
+            return XCTFail("no KDF panel")
+        }
+        XCTAssertEqual(h.state.popoverOpens, 0)
+
+        // The retried operation reopens it once it finishes.
+        h.model.trustAndRetry()
+        guard let retry = h.runners.last, retry !== first else {
+            return XCTFail("no retry")
+        }
+        retry.emit(.ready(.session))
+        retry.emit(.ttlExtended(ttlSecs: 3600, status: VaultHarness.status(locked: false, ttl: 3600)))
+        retry.exit(status: 0)
+        XCTAssertEqual(h.state.popoverOpens, 1)
+    }
+
+    func testTrustAndRetryTouchIDCancelDropsOverride() async {
+        let h = makeHarness(requireTouchID: true)
+        h.warmCache()
+        h.model.requestExtend(ttlSecs: 3600)
+        await h.settle()
+        guard let first = h.runners.last else {
+            return XCTFail("no helper spawned")
+        }
+        first.emit(.error(CtlClientErrorInfo(
+            code: "kdf_pin_mismatch",
+            message: "kdf parameters differ",
+            salt: VaultHarness.saltB,
+            kdfId: 2
+        )))
+        first.exit(status: 1)
+
+        // Trust & Retry sets the override; cancelling Touch ID drops it.
+        h.touchID.result = .failure(.cancelled)
+        h.model.trustAndRetry()
+        XCTAssertEqual(h.model.phase, .authorizing(.extend(ttlSecs: 3600)))
+        await h.settle()
+        XCTAssertEqual(h.runners.runners.count, 1)
+        XCTAssertEqual(h.model.phase, .idle)
+
+        h.touchID.result = .success(())
+        h.model.requestExtend(ttlSecs: 3600)
+        await h.settle()
+        XCTAssertEqual(h.runners.runners.count, 2)
+        XCTAssertEqual(h.runners.last?.arguments, VaultHarness.baseArguments())
+    }
+
+    func testUnlockTrustAndRetryAlreadyUnlockedSavesPin() {
+        let h = makeHarness()
+        let pinned = VaultHarness.saltA + ":2"
+        let observed = VaultHarness.saltB + ":2"
+        h.settings.setKdfPin(pinned, for: VaultHarness.host)
+        h.warmCache()
+
+        h.model.requestUnlock(ttlSecs: 3600)
+        guard let first = h.runners.last else {
+            return XCTFail("no helper spawned")
+        }
+        first.emit(.error(CtlClientErrorInfo(
+            code: "kdf_pin_mismatch",
+            message: "kdf parameters differ",
+            salt: VaultHarness.saltB,
+            kdfId: 2
+        )))
+        first.exit(status: 1)
+        h.model.trustAndRetry()
+        guard let retry = h.runners.last, retry !== first else {
+            return XCTFail("no retry")
+        }
+        XCTAssertEqual(retry.arguments, VaultHarness.baseArguments() + ["--kdf-pin", observed])
+        // Already unlocked: the reply is MAC'd under the accepted parameters (no ROOT sent).
+        retry.emit(.kdf(salt: VaultHarness.saltB, kdfId: 2, locked: false))
+        retry.emit(.alreadyUnlocked(VaultHarness.status(locked: false, ttl: 27612)))
+        retry.exit(status: 0)
+        XCTAssertEqual(h.settings.kdfPin(for: VaultHarness.host), observed)
+    }
 
     private func makeAuditHarness(requireTouchID: Bool = false) -> AuditHarness {
         let a = AuditHarness(requireTouchID: requireTouchID)
@@ -1258,11 +1449,16 @@ final class VaultControlTests: XCTestCase {
         XCTAssertEqual(a.model.tail, AuditHarness.tail)
         XCTAssertEqual(a.model.verify, AuditHarness.verified)
         XCTAssertNotNil(a.model.verifiedAt)
-        XCTAssertTrue(a.model.needsPassword)
-        XCTAssertEqual(a.model.phase, .awaitingPassword(.load))
+        // No prompt covers the entries; the next Refresh asks for the password.
+        XCTAssertFalse(a.model.needsPassword)
+        XCTAssertEqual(a.model.phase, .idle)
         // Late events of the stopped helper are ignored.
         running.emit(.ready(.session))
         XCTAssertTrue(running.commands.isEmpty)
+        a.model.refresh()
+        XCTAssertTrue(a.model.needsPassword)
+        XCTAssertEqual(a.model.phase, .awaitingPassword(.load))
+        XCTAssertEqual(a.model.rows.count, 3)
 
         // Closing the window clears everything.
         a.model.windowClosed()
@@ -1287,6 +1483,59 @@ final class VaultControlTests: XCTestCase {
         a.model.windowOpened()
         XCTAssertTrue(a.model.needsPassword)
         XCTAssertEqual(a.model.phase, .awaitingPassword(.load))
+    }
+
+    func testAuditNewTailClearsVerification() {
+        let a = makeAuditHarness()
+        guard a.openAndLoad() != nil else {
+            return XCTFail("no helper spawned")
+        }
+        a.model.verifyChain()
+        a.vault.runners.last?.emit(.ready(.session))
+        a.vault.runners.last?.emit(.auditVerify(AuditHarness.verified))
+        a.vault.runners.last?.exit(status: 0)
+        XCTAssertNotNil(a.model.verify)
+
+        a.model.refresh()
+        guard let reload = a.vault.runners.last else {
+            return XCTFail("no helper spawned")
+        }
+        reload.emit(.ready(.session))
+        reload.emit(.auditTail(AuditHarness.tail))
+        reload.exit(status: 0)
+        XCTAssertEqual(a.model.rows.count, 3)
+        XCTAssertNil(a.model.verify)
+        XCTAssertNil(a.model.verifiedAt)
+    }
+
+    func testAuditHostChangeResetsFilter() {
+        let a = makeAuditHarness()
+        guard a.openAndLoad() != nil else {
+            return XCTFail("no helper spawned")
+        }
+        a.model.filter.tool = "gh"
+        a.model.filter.search = "pr"
+        XCTAssertEqual(a.model.visibleRows.count, 1)
+        a.vault.state.canControl = false
+        a.vault.settings.sshTarget = VaultHarness.otherHost
+        XCTAssertEqual(a.model.filter, AuditFilter())
+        XCTAssertTrue(a.model.rows.isEmpty)
+    }
+
+    func testAuditInvalidSettingsRefused() {
+        let a = makeAuditHarness()
+        guard a.openAndLoad() != nil else {
+            return XCTFail("no helper spawned")
+        }
+        let before = a.vault.runners.runners.count
+        a.vault.state.canControl = false
+        a.vault.settings.sshTarget = ""
+        a.model.refresh()
+        XCTAssertEqual(a.model.errorMessage, "Set a valid SSH target and remote pvault path in Settings")
+        XCTAssertFalse(a.model.needsPassword)
+        XCTAssertEqual(a.model.phase, .idle)
+        a.model.verifyChain()
+        XCTAssertEqual(a.vault.runners.runners.count, before)
     }
 
     func testColdCacheHostChangeClearsAuditEntries() {

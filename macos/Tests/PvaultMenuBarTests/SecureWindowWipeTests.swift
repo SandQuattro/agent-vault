@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 import XCTest
@@ -160,16 +161,38 @@ final class SecureWindowWipeTests: XCTestCase {
             )
         }
 
-        // `isOnlySecureWindow` as `AppModel.openPolicyEditor` builds it: Rules is the last
-        // secure window unless Audit is open.
+        // `AppModel.isRulesOnlySecureWindow`, which the Rules controller's
+        // `isOnlySecureWindow` reads: Rules is the last secure window unless Audit is open.
         let h = try makeHarness()
-        let isOnlySecureWindow = { [model = h.model] in !model.openSecureWindows.contains(.audit) }
         h.model.secureWindowDidOpen(.rules)
-        XCTAssertTrue(isOnlySecureWindow())
+        XCTAssertTrue(h.model.isRulesOnlySecureWindow)
         h.model.secureWindowDidOpen(.audit)
-        XCTAssertFalse(isOnlySecureWindow())
+        XCTAssertFalse(h.model.isRulesOnlySecureWindow)
         h.model.secureWindowDidClose(.audit)
-        XCTAssertTrue(isOnlySecureWindow())
+        XCTAssertTrue(h.model.isRulesOnlySecureWindow)
+    }
+
+    func testWindowControllersCloseThroughSecureWindowRule() throws {
+        // The controllers `AppModel` builds for Rules and Audit: each close locks its own
+        // model, and the cache is wiped only when the last one closes.
+        let h = try makeHarness()
+        storePassword(h.cache)
+        let rules = h.model.makePolicyEditorWindowController()
+        let audit = h.model.makeAuditWindowController()
+        h.model.secureWindowDidOpen(.rules)
+        h.model.secureWindowDidOpen(.audit)
+
+        rules.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+        XCTAssertEqual(h.model.openSecureWindows, [.audit])
+        XCTAssertTrue(h.cache.isWarm)
+        XCTAssertTrue(h.reasons().isEmpty)
+
+        audit.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+        XCTAssertTrue(h.model.openSecureWindows.isEmpty)
+        XCTAssertFalse(h.cache.isWarm)
+        XCTAssertEqual(h.reasons(), [.windowClosed])
+        XCTAssertTrue(h.model.auditViewer.rows.isEmpty)
+        XCTAssertEqual(h.model.auditViewer.phase, .idle)
     }
 
     func testRamNoteHasNoStaleClaims() {

@@ -54,9 +54,23 @@ enum VaultPanel: Equatable {
 
 /// The live approver stream's view of the vault (`EngineController.state` / `.status`).
 struct EngineVaultStatus: Equatable, Sendable {
-    let ready: Bool
+    /// The stream is connected and reporting the vault (`.ready` or `.locked`), so
+    /// `locked` / `ttlSecs` are current; otherwise the last ctl snapshot is shown.
+    let live: Bool
     let locked: Bool
     let ttlSecs: UInt64?
+
+    /// Maps the engine's state and last status; `nil` status reads as locked.
+    static func from(state: EngineState?, status: (locked: Bool, ttl: UInt64?)?) -> EngineVaultStatus {
+        let live: Bool
+        switch state {
+        case .ready, .locked:
+            live = true
+        case .connecting, .disconnected, .authFailed, nil:
+            live = false
+        }
+        return EngineVaultStatus(live: live, locked: status?.locked ?? true, ttlSecs: status?.ttl)
+    }
 }
 
 /// A modal confirmation (`NSAlert`). Every field is already escaped.
@@ -180,6 +194,12 @@ final class VaultControlModel: ObservableObject {
     private var gateTask: Task<Void, Never>?
     private var gateGeneration: UInt64 = 0
     private var lastRefreshAt: Date?
+    private var hostRefreshTask: Task<Void, Never>?
+
+    /// Quiet time after the last SSH target / remote binary change before the status
+    /// refresh, so typing in Settings does not start one SSH connection per keystroke (the
+    /// approver engine debounces the same change by 400 ms). Tests set `0`.
+    var hostChangeRefreshDelayNanos: UInt64 = 400_000_000
     private var cancellables: Set<AnyCancellable> = []
 
     private static let timeFormatter: DateFormatter = {
@@ -235,24 +255,26 @@ final class VaultControlModel: ObservableObject {
         DisplayEscaping.visible(settings.sshTarget)
     }
 
-    /// The approver engine's live value while it is `.ready`, otherwise the last snapshot.
+    /// The approver engine's live value while it is `.ready` or `.locked`, otherwise the
+    /// last snapshot.
     var displayedLocked: Bool? {
-        if let live = engineStatus(), live.ready {
+        if let live = engineStatus(), live.live {
             return live.locked
         }
         return snapshot?.status.locked
     }
 
-    /// The approver engine's live TTL while it is `.ready`, otherwise the last snapshot's.
+    /// The approver engine's live TTL while it is `.ready` or `.locked`, otherwise the last
+    /// snapshot's.
     var displayedTTL: UInt64? {
-        if let live = engineStatus(), live.ready {
+        if let live = engineStatus(), live.live {
             return live.ttlSecs
         }
         return snapshot?.status.ttlRemainingSecs
     }
 
     private var displayedPendingCount: Int {
-        if let live = engineStatus(), live.ready {
+        if let live = engineStatus(), live.live {
             return pendingCount()
         }
         if let snapshot {
@@ -392,6 +414,15 @@ final class VaultControlModel: ObservableObject {
         refresh()
     }
 
+    /// The ⟳ button: clears the last error and notice (they otherwise stay until the next
+    /// operation), then refreshes.
+    func userRefresh() {
+        guard canControl(), phase == .idle else { return }
+        errorMessage = nil
+        notice = nil
+        refresh()
+    }
+
     /// Plain `init{}` + `status` (unauthenticated).
     func refresh() {
         guard canControl(), phase == .idle else { return }
@@ -518,6 +549,8 @@ final class VaultControlModel: ObservableObject {
 
     /// App quit: stop every helper and close the panel (the cache wipe is the caller's).
     func shutdown() {
+        hostRefreshTask?.cancel()
+        hostRefreshTask = nil
         cancelGate()
         stopRunner()
         panel = nil
@@ -549,9 +582,17 @@ final class VaultControlModel: ObservableObject {
         trustedPinOverride = nil
         lastRefreshAt = nil
         phase = .idle
-        // `@Published` emits in `willSet`: refresh once the new target is stored.
-        Task { @MainActor [weak self] in
-            self?.refresh()
+        // `@Published` emits in `willSet`, and Settings changes the target per keystroke:
+        // refresh once the new value is stored and has stopped changing.
+        hostRefreshTask?.cancel()
+        let delay = hostChangeRefreshDelayNanos
+        hostRefreshTask = Task { @MainActor [weak self] in
+            if delay > 0 {
+                try? await Task.sleep(nanoseconds: delay)
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.hostRefreshTask = nil
+            self.refresh()
         }
     }
 
@@ -573,7 +614,7 @@ final class VaultControlModel: ObservableObject {
     /// The live approver stream says unlocked (so a relay `locked` may be forged).
     private var approverReportsUnlocked: Bool {
         guard let live = engineStatus() else { return false }
-        return live.ready && !live.locked
+        return live.live && !live.locked
     }
 
     private func warmUnlockConfirmation() -> VaultConfirmation {
@@ -914,7 +955,9 @@ final class VaultControlModel: ObservableObject {
             return
 
         case "kdf_pin_mismatch":
-            // Shown even when the cache is warm; Trust & Retry re-runs `op`.
+            // Shown even when the cache is warm; Trust & Retry re-runs `op`. The panel has
+            // focus, so the helper's exit must not reopen the popover over it.
+            currentRun?.reopenedPopover = true
             panel = .kdfMismatch(
                 KdfMismatchInfo(
                     pinned: settings.kdfPin(for: run.host) ?? "",
@@ -926,6 +969,11 @@ final class VaultControlModel: ObservableObject {
             return
 
         case "admin_socket_untrusted":
+            errorMessage = message
+            currentRun?.refreshAfterExit = true
+
+        case "vault_locked":
+            // The host locked since the last status: refresh so the strip offers Unlock….
             errorMessage = message
             currentRun?.refreshAfterExit = true
 
