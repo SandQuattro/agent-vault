@@ -1,7 +1,7 @@
 # macOS Policy Editor Implementation Plan v1.0
 
 **Date:** 2026-12-10
-**Status:** in-progress
+**Status:** done
 **Spec:** ./spec.md
 **Goal:** Let an operator edit the v1 rule keys of existing tools in the signed global `policy.toml` from `PvaultMenuBar.app`, through a scoped, MAC-protected policy-edit session on `admin.sock` that keeps the master password, `ROOT` and `K_auth` on the Mac and signs exactly the bytes the Mac built from a daemon-authenticated base.
 **Architecture:** P1 adds a policy-edit session to `pvaultd`'s existing `admin.sock` (`Role::Admin`, new `policy_edit_*` messages, `PNAVPEDT-*` BLAKE3 MACs under a per-session `K_sess`, strict `seq`), a frame relay `pvault policy-stdio`, a Mac-side helper `pvault policy-client` (Argon2id → `K_auth` → `K_sess`, line-wise `apply_tool_edits`, version rewrite, digest check) and an offline evaluator `pvault policy-check`; the daemon, not the client, writes `policy.toml` / `.sig` under one `state` lock with a base-freshness check. P2 adds the SwiftUI Rules window (`PolicyEditorModel`, `PasswordCache`, Touch ID gating, KDF pin, review sheet) that drives `Contents/MacOS/pvault policy-client` over NDJSON. P3 adds "Edit Rule…" on approval cards with a promote helper and an advisory `policy-check` verdict.
