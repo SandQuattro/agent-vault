@@ -18,6 +18,7 @@ use pentimento_core::{format_fingerprint, SigningAlgorithm, SigningSecretKey};
 use zeroize::Zeroizing;
 
 use super::approval::{ApprovalEvent, ResolvedBy};
+use super::ctl::{CtlChallengeState, CtlSession};
 use super::policy_edit::PolicyEditSession;
 use super::{
     accept_global, accepted_policy, audit_event, audit_in_state, audit_protocol_violation,
@@ -27,6 +28,7 @@ use super::{
     VaultState,
 };
 use crate::audit::{tail_lines, verify_audit, AuditEvent, AuditFields};
+use crate::ctl::wire::{ctl_unlock_client_mac, ctl_unlock_server_mac};
 use crate::ipc::frame::{
     check_frame_allowed, parse_control, write_control, write_frame, Frame, FrameReader, FrameType,
     IdlePolicy, SocketKind,
@@ -64,6 +66,8 @@ pub const BACKOFF_BASE_SECS: u64 = 30;
 pub const BACKOFF_MAX_SECS: u64 = 900;
 /// Maximum `audit_tail` line count.
 pub const MAX_AUDIT_TAIL: usize = 10_000;
+/// The `socket` of the `admin_auth` / `unlock` entries a `ctl_unlock` writes.
+pub(crate) const CTL_AUDIT_SOCKET: &str = "admin:ctl";
 /// How often a `subscribe` event writer re-checks for shutdown / a closed
 /// command reader.
 const SUBSCRIBE_POLL: Duration = Duration::from_millis(100);
@@ -234,6 +238,8 @@ pub fn handle_admin_conn(shared: Arc<DaemonShared>, stream: UnixStream) {
         pending_sign: None,
         pending_pe_challenge: None,
         policy_edit: None,
+        pending_ctl_challenge: None,
+        ctl: None,
     };
     if let Err(e) = conn.serve(&mut writer) {
         if e.code == ErrorCode::ProtocolViolation {
@@ -272,6 +278,39 @@ pub(crate) struct AdminConn<'a> {
     /// The active policy-edit session, if this connection opened one. It
     /// never sets `authenticated`.
     pub(crate) policy_edit: Option<PolicyEditSession>,
+    /// `ctl_auth_init` challenge (separate from the other two).
+    pub(crate) pending_ctl_challenge: Option<CtlChallengeState>,
+    /// The active control session, if this connection opened one. It never
+    /// sets `authenticated`.
+    pub(crate) ctl: Option<CtlSession>,
+}
+
+/// The outcome of a successful [`AdminConn::unlock_with_root`].
+pub(crate) struct UnlockDone {
+    /// `PNAVAUTH-S` (admin) or `PNAVCTRL-V` over the clamped TTL (control).
+    pub server_mac: [u8; 32],
+    /// The clamped session TTL.
+    pub ttl_secs: u64,
+    pub generation: u64,
+    pub last_write_unix: u64,
+}
+
+/// Which handshake an unlock answers: `auth_unlock` or `ctl_unlock`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnlockFlavor {
+    Admin,
+    Ctl,
+}
+
+/// `base` plus `socket: "admin:ctl"` for a control unlock.
+fn unlock_fields(flavor: UnlockFlavor, base: AuditFields) -> AuditFields {
+    match flavor {
+        UnlockFlavor::Admin => base,
+        UnlockFlavor::Ctl => AuditFields {
+            socket: Some(CTL_AUDIT_SOCKET.to_owned()),
+            ..base
+        },
+    }
 }
 
 /// Runs `f` on the unlocked state while holding the state lock.
@@ -388,8 +427,30 @@ fn stream_events(
 }
 
 /// Clamps a requested TTL to `1..=session_ttl_cap(st)`.
-fn clamp_ttl(st: &UnlockedState, ttl_secs: u64) -> u64 {
+pub(crate) fn clamp_ttl(st: &UnlockedState, ttl_secs: u64) -> u64 {
     ttl_secs.clamp(1, session_ttl_cap(st).max(1))
+}
+
+impl<'a> AdminConn<'a> {
+    /// A fresh unauthenticated connection reading from `stream`, built as
+    /// [`handle_admin_conn`] builds it.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        shared: &'a Arc<DaemonShared>,
+        stream: &UnixStream,
+    ) -> PvResult<AdminConn<'a>> {
+        Ok(AdminConn {
+            shared,
+            reader: FrameReader::new(stream.try_clone()?),
+            authenticated: false,
+            pending_challenge: None,
+            pending_sign: None,
+            pending_pe_challenge: None,
+            policy_edit: None,
+            pending_ctl_challenge: None,
+            ctl: None,
+        })
+    }
 }
 
 impl AdminConn<'_> {
@@ -423,7 +484,7 @@ impl AdminConn<'_> {
     }
 
     /// Reads a `RootKey` frame of exactly 32 bytes.
-    fn root_frame(&mut self) -> PvResult<RootKey> {
+    pub(crate) fn root_frame(&mut self) -> PvResult<RootKey> {
         let frame = self.data_frame(FrameType::RootKey)?;
         let mut root = Zeroizing::new([0u8; 32]);
         if frame.body.len() != root.len() {
@@ -484,6 +545,8 @@ impl AdminConn<'_> {
             }
             // An active policy-edit session reaches only `policy_edit`.
             msg if self.policy_edit.is_some() => self.pe_session_dispatch(w, msg),
+            // An active control session reaches only `ctl`.
+            msg if self.ctl.is_some() => self.ctl_session_dispatch(w, msg),
             ClientMsg::Status => {
                 write_control(w, &DaemonMsg::StatusReply(self.shared.admin_status_info()))?;
                 Ok(Flow::Continue)
@@ -523,6 +586,17 @@ impl AdminConn<'_> {
             ClientMsg::PolicyEdit { .. } => {
                 Err(err(ErrorCode::InvalidRequest, "no policy-edit session"))
             }
+            ClientMsg::CtlAuthInit => self.ctl_auth_init(w),
+            ClientMsg::CtlAuthResponse {
+                nonce_c,
+                client_mac,
+            } => self.ctl_auth_response(w, &nonce_c, &client_mac),
+            ClientMsg::CtlUnlock {
+                nonce_c,
+                client_mac,
+                ttl_secs,
+            } => self.ctl_unlock(w, &nonce_c, &client_mac, ttl_secs),
+            ClientMsg::Ctl { .. } => Err(err(ErrorCode::InvalidRequest, "no control session")),
             msg if !self.authenticated => {
                 drop(msg);
                 Err(err(ErrorCode::AuthFailed, "authentication required"))
@@ -1039,6 +1113,51 @@ impl AdminConn<'_> {
     ) -> PvResult<Flow> {
         let root = self.root_frame()?;
         let (nonce_s, nonce_c, mac) = self.take_challenge(nonce_c, client_mac_hex)?;
+        let Some(done) = self.unlock_with_root(
+            w,
+            root,
+            nonce_s,
+            nonce_c,
+            mac,
+            ttl_secs,
+            UnlockFlavor::Admin,
+        )?
+        else {
+            return Ok(Flow::Close);
+        };
+        self.record_success();
+        self.authenticated = true;
+        write_control(
+            w,
+            &DaemonMsg::AuthOk {
+                server_mac: hex_lower(&done.server_mac),
+                generation: Some(done.generation),
+                last_write_unix: Some(done.last_write_unix),
+            },
+        )?;
+        Ok(Flow::Continue)
+    }
+
+    /// The unlock core shared by `auth_unlock` and `ctl_unlock`: opens the
+    /// vault with `root`, verifies the flavor's client MAC, latches the
+    /// unlocked state, audits, verifies the global policy, clamps the TTL
+    /// and binds named sockets once `state` is released.
+    ///
+    /// `Ok(None)` means `rate_limited` was already written (the caller
+    /// closes). It never sets `authenticated` and never calls
+    /// `record_success`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn unlock_with_root(
+        &mut self,
+        w: &mut UnixStream,
+        root: RootKey,
+        nonce_s: [u8; 32],
+        nonce_c: [u8; 32],
+        mac: [u8; 32],
+        ttl_secs: u64,
+        flavor: UnlockFlavor,
+    ) -> PvResult<Option<UnlockDone>> {
+        let fields = |base: AuditFields| unlock_fields(flavor, base);
         let mut guard = lock_ignore_poison(&self.shared.state);
         // Re-check under `state` so parallel pre-opened unlock bursts serialize
         // with `record_failure` (obeys lock order: state -> rate_limiter -> audit).
@@ -1047,11 +1166,11 @@ impl AdminConn<'_> {
                 self.shared,
                 &guard,
                 AuditEvent::AdminAuth,
-                &auth_fields(Some(ErrorCode::RateLimited)),
+                &fields(auth_fields(Some(ErrorCode::RateLimited))),
             )?;
             drop(guard);
             write_control(w, &DaemonMsg::RateLimited { retry_after_secs })?;
-            return Ok(Flow::Close);
+            return Ok(None);
         }
         if matches!(&*guard, VaultState::Unlocked(_)) {
             return Err(err(ErrorCode::InvalidRequest, "vault already unlocked"));
@@ -1072,27 +1191,32 @@ impl AdminConn<'_> {
                     self.shared,
                     &guard,
                     AuditEvent::AdminAuth,
-                    &auth_fields(Some(code)),
+                    &fields(auth_fields(Some(code))),
                 );
                 return Err(e);
             }
         };
         drop(bytes);
         let body = VaultBody::decode(&opened.body_plain)?;
-        if !macs_equal(&mac, &client_mac(&opened.k_auth, &nonce_s, &nonce_c)) {
+        let expected = match flavor {
+            UnlockFlavor::Admin => client_mac(&opened.k_auth, &nonce_s, &nonce_c),
+            UnlockFlavor::Ctl => {
+                ctl_unlock_client_mac(&opened.k_auth, &nonce_s, &nonce_c, ttl_secs)
+            }
+        };
+        if !macs_equal(&mac, &expected) {
             self.record_failure();
             let _ = audit_in_state(
                 self.shared,
                 &guard,
                 AuditEvent::AdminAuth,
-                &auth_fields(Some(ErrorCode::WrongPasswordOrTampered)),
+                &fields(auth_fields(Some(ErrorCode::WrongPasswordOrTampered))),
             );
             return Err(err(
                 ErrorCode::WrongPasswordOrTampered,
                 "wrong password or tampered vault",
             ));
         }
-        let s_mac = server_mac(&opened.k_auth, &nonce_s, &nonce_c);
         let signing_key = SigningSecretKey::from_seed(SigningAlgorithm::MlDsa87, *body.signer_seed);
         let st = UnlockedState {
             salt: opened.header.salt,
@@ -1132,7 +1256,7 @@ impl AdminConn<'_> {
                     self.shared,
                     &guard,
                     AuditEvent::AdminAuth,
-                    &auth_fields(None),
+                    &fields(auth_fields(None)),
                 )
             })
             .and_then(|()| {
@@ -1140,10 +1264,10 @@ impl AdminConn<'_> {
                     self.shared,
                     &guard,
                     AuditEvent::Unlock,
-                    &AuditFields {
+                    &fields(AuditFields {
                         generation: Some(generation),
                         ..AuditFields::default()
-                    },
+                    }),
                 )
             });
         // Unlock step 7: eagerly verify the global policy. An invalid policy
@@ -1166,15 +1290,22 @@ impl AdminConn<'_> {
             };
             let ttl = clamp_ttl(st, ttl_secs);
             st.deadline = Instant::now() + Duration::from_secs(ttl);
-            let reply = DaemonMsg::AuthOk {
-                server_mac: hex_lower(&s_mac),
-                generation: Some(st.generation),
-                last_write_unix: Some(st.last_write_unix),
+            // After the clamp: `PNAVCTRL-V` binds the clamped TTL.
+            let k_auth = key32(&st.k_auth)?;
+            let server_mac = match flavor {
+                UnlockFlavor::Admin => server_mac(&k_auth, &nonce_s, &nonce_c),
+                UnlockFlavor::Ctl => ctl_unlock_server_mac(&k_auth, &nonce_s, &nonce_c, ttl),
             };
-            Ok((reply, verified))
+            let done = UnlockDone {
+                server_mac,
+                ttl_secs: ttl,
+                generation: st.generation,
+                last_write_unix: st.last_write_unix,
+            };
+            Ok((done, verified))
         });
-        let (reply, verified) = match audited {
-            Ok(reply) => reply,
+        let (done, verified) = match audited {
+            Ok(done) => done,
             Err(e) => {
                 let old = std::mem::replace(&mut *guard, VaultState::Locked);
                 self.shared.notify_ttl();
@@ -1191,10 +1322,7 @@ impl AdminConn<'_> {
         if let Some(policy) = verified {
             let _ = reconcile_named_sockets(self.shared, &policy);
         }
-        self.record_success();
-        self.authenticated = true;
-        write_control(w, &reply)?;
-        Ok(Flow::Continue)
+        Ok(Some(done))
     }
 
     fn passwd_rewrap(

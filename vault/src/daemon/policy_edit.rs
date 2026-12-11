@@ -70,7 +70,7 @@ fn err(code: ErrorCode, message: &str) -> PvError {
 }
 
 /// `vault_locked` unless `st` is the unlock the session authenticated in.
-fn check_epoch(st: &UnlockedState, epoch: u64) -> PvResult<()> {
+pub(crate) fn check_epoch(st: &UnlockedState, epoch: u64) -> PvResult<()> {
     if st.unlock_epoch != epoch {
         return Err(err(
             ErrorCode::VaultLocked,
@@ -208,7 +208,11 @@ impl AdminConn<'_> {
             | ClientMsg::AuthResponse { .. }
             | ClientMsg::AuthUnlock { .. }
             | ClientMsg::PolicyEditAuthInit
-            | ClientMsg::PolicyEditAuthResponse { .. } => Err(err(
+            | ClientMsg::PolicyEditAuthResponse { .. }
+            | ClientMsg::CtlAuthInit
+            | ClientMsg::CtlAuthResponse { .. }
+            | ClientMsg::CtlUnlock { .. }
+            | ClientMsg::Ctl { .. } => Err(err(
                 ErrorCode::ProtocolViolation,
                 "request not allowed in a policy-edit session",
             )),

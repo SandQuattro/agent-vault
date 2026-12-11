@@ -2,6 +2,14 @@
 //! control session on `admin.sock`. A child module of the `policy_edit`
 //! target, so it shares that harness.
 
+use pentimento_agent_vault::ctl::wire::{
+    ctl_client_mac, ctl_request_mac, ctl_server_mac, ctl_session_key, ctl_unlock_client_mac,
+    ctl_unlock_server_mac, open_ctl_reply, seal_ctl_request, CtlReply, CtlRequest,
+    CTL_AUDIT_LINE_MAX,
+};
+use pentimento_agent_vault::daemon::admin::AUTH_FAILURE_THRESHOLD;
+use pentimento_agent_vault::ipc::frame::MAX_FRAME_LEN;
+
 use super::*;
 
 /// Sends `status` and returns the reply.
@@ -49,4 +57,1061 @@ fn ctl_plain_approver_status_bytes_unchanged() {
         text.ends_with(&format!(r#""daemon_pid":{pid}}}"#)),
         "{text}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Control-session client.
+// ---------------------------------------------------------------------------
+
+/// A `ctl_challenge`.
+struct CtlCh {
+    nonce_s: [u8; 32],
+    salt: [u8; 16],
+    kdf_id: u8,
+    locked: bool,
+}
+
+impl CtlCh {
+    /// `ROOT` for `password` under the challenge's salt and KDF.
+    fn root_key(&self, password: &str) -> RootKey {
+        derive_root(password, &self.salt, KdfId::from_byte(self.kdf_id).unwrap()).unwrap()
+    }
+}
+
+/// `ctl_auth_init` on `c`: the challenge, or the daemon's reply.
+#[allow(clippy::result_large_err)] // Test helpers return the raw reply.
+fn ctl_challenge(c: &mut Conn) -> Result<CtlCh, DaemonMsg> {
+    c.send(&ClientMsg::CtlAuthInit).unwrap();
+    match c.recv().unwrap() {
+        DaemonMsg::CtlChallenge {
+            nonce_s,
+            salt,
+            kdf_id,
+            locked,
+        } => Ok(CtlCh {
+            nonce_s: hex_decode::<32>(&nonce_s).unwrap(),
+            salt: hex_decode::<16>(&salt).unwrap(),
+            kdf_id,
+            locked,
+        }),
+        other => Err(other),
+    }
+}
+
+/// Answers `ch` on `c` with a `PNAVCTRL-C` MAC for `password`.
+fn ctl_respond(c: &mut Conn, ch: &CtlCh, password: &str, nonce_c: [u8; 32]) -> DaemonMsg {
+    let k_auth = k_auth_for(password, &ch.salt, ch.kdf_id);
+    c.send(&ClientMsg::CtlAuthResponse {
+        nonce_c: hex_lower(&nonce_c),
+        client_mac: hex_lower(&ctl_client_mac(&k_auth, &ch.nonce_s, &nonce_c)),
+    })
+    .unwrap();
+    c.recv().unwrap()
+}
+
+/// An authenticated control session (`next_seq` is the next request's).
+struct CtlSess {
+    conn: Conn,
+    k_sess: Zeroizing<[u8; 32]>,
+    next_seq: u64,
+}
+
+impl CtlSess {
+    /// Sends `body` as request `seq` with a valid MAC.
+    fn send_body(&mut self, seq: u64, body: &[u8]) {
+        let msg = ClientMsg::Ctl {
+            seq,
+            body_b64: B64.encode(body),
+            mac: hex_lower(&ctl_request_mac(&self.k_sess, seq, body)),
+        };
+        self.conn.send(&msg).unwrap();
+    }
+
+    fn recv_raw(&mut self) -> DaemonMsg {
+        self.conn.recv().unwrap()
+    }
+
+    /// Verifies a `ctl_reply` for the current `seq` and advances it.
+    #[track_caller]
+    fn open(&mut self, msg: DaemonMsg) -> CtlReply {
+        match msg {
+            DaemonMsg::CtlReply { seq, body_b64, mac } => {
+                let reply =
+                    open_ctl_reply(&self.k_sess, self.next_seq, seq, &body_b64, &mac).unwrap();
+                self.next_seq += 1;
+                reply
+            }
+            other => panic!("expected ctl_reply, got {other:?}"),
+        }
+    }
+
+    #[track_caller]
+    fn call(&mut self, req: &CtlRequest) -> CtlReply {
+        let msg = seal_ctl_request(&self.k_sess, self.next_seq, req).unwrap();
+        self.conn.send(&msg).unwrap();
+        let reply = self.recv_raw();
+        self.open(reply)
+    }
+}
+
+/// Opens a control session with `password` on the unlocked daemon; on
+/// failure returns the daemon's reply.
+#[allow(clippy::result_large_err)] // Test helpers return the raw reply.
+fn ctl_auth(root: &TestRoot, password: &str) -> Result<CtlSess, DaemonMsg> {
+    let mut c = Conn::hello(&root.paths().admin_sock(), Role::Admin).unwrap();
+    let ch = ctl_challenge(&mut c)?;
+    assert!(!ch.locked);
+    let nonce_c = rand_nonce();
+    match ctl_respond(&mut c, &ch, password, nonce_c) {
+        DaemonMsg::CtlAuthOk { server_mac } => {
+            let k_auth = k_auth_for(password, &ch.salt, ch.kdf_id);
+            assert_eq!(
+                server_mac,
+                hex_lower(&ctl_server_mac(&k_auth, &ch.nonce_s, &nonce_c))
+            );
+            Ok(CtlSess {
+                conn: c,
+                k_sess: ctl_session_key(&k_auth, &ch.nonce_s, &nonce_c),
+                next_seq: 1,
+            })
+        }
+        other => Err(other),
+    }
+}
+
+/// [`ctl_auth`] with the right password.
+#[track_caller]
+fn ctl_session(root: &TestRoot) -> CtlSess {
+    match ctl_auth(root, PASSWORD) {
+        Ok(s) => s,
+        Err(other) => panic!("control auth failed: {other:?}"),
+    }
+}
+
+/// Expects a MAC'd `{"op":"error"}` with `want`; returns its message.
+#[track_caller]
+fn expect_ctl_error(reply: CtlReply, want: ErrorCode) -> String {
+    match reply {
+        CtlReply::Error { code, message } => {
+            assert_eq!(code, want, "{message}");
+            message
+        }
+        other => panic!("expected control error {want}, got {other:?}"),
+    }
+}
+
+/// A fresh vault with the daemon running and locked.
+fn ctl_locked() -> (TestRoot, DaemonGuard) {
+    let root = TestRoot::new();
+    init_fast(&root);
+    let daemon = start_daemon(&root);
+    (root, daemon)
+}
+
+/// The `nonce_c` every [`ctl_unlock_raw`] sends.
+const UNLOCK_NONCE_C: [u8; 32] = [0x5a; 32];
+
+/// `ctl_unlock{ttl_secs}` with a `PNAVCTRL-U` MAC over `mac_ttl`, then the
+/// `RootKey` frame; returns the reply.
+fn ctl_unlock_raw(
+    c: &mut Conn,
+    ch: &CtlCh,
+    root_key: &RootKey,
+    ttl_secs: u64,
+    mac_ttl: u64,
+) -> DaemonMsg {
+    let k_auth = derive_keys(root_key).k_auth;
+    let mac = ctl_unlock_client_mac(&k_auth, &ch.nonce_s, &UNLOCK_NONCE_C, mac_ttl);
+    c.send(&ClientMsg::CtlUnlock {
+        nonce_c: hex_lower(&UNLOCK_NONCE_C),
+        client_mac: hex_lower(&mac),
+        ttl_secs,
+    })
+    .unwrap();
+    write_frame(&mut c.stream, FrameType::RootKey, root_key.as_bytes()).unwrap();
+    c.recv().unwrap()
+}
+
+#[track_caller]
+fn expect_error_msg(msg: DaemonMsg, want: ErrorCode) -> String {
+    match msg {
+        DaemonMsg::Error { code, message } => {
+            assert_eq!(code, want, "{message}");
+            message
+        }
+        other => panic!("expected error {want}, got {other:?}"),
+    }
+}
+
+fn admin_conn(root: &TestRoot) -> Conn {
+    Conn::hello(&root.paths().admin_sock(), Role::Admin).unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// Control authentication.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ctl_auth_success_audits_ctl_auth_allowed() {
+    let (root, _d) = running();
+    let mut s = ctl_session(&root);
+    assert!(matches!(s.call(&CtlRequest::Ping {}), CtlReply::Pong {}));
+    let entries = events(&root, "ctl_auth");
+    let last = entries.last().expect("ctl_auth entry");
+    assert_eq!(last["decision"], "allowed");
+    assert!(last.get("code").is_none(), "{last:?}");
+    assert!(!last["mac"].is_null());
+}
+
+#[test]
+fn ctl_auth_wrong_password_auth_failed_audited_denied() {
+    let (root, _d) = running();
+    let mut c = admin_conn(&root);
+    let ch = ctl_challenge(&mut c).unwrap();
+    let message = expect_error_msg(
+        ctl_respond(&mut c, &ch, "not the password", rand_nonce()),
+        ErrorCode::AuthFailed,
+    );
+    assert_eq!(message, "control authentication failed");
+    c.expect_closed();
+    let entries = events(&root, "ctl_auth");
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["decision"], "denied");
+    assert_eq!(entries[0]["code"], "auth_failed");
+}
+
+#[test]
+fn ctl_auth_repeated_failures_rate_limited() {
+    let (root, _d) = running();
+    for _ in 0..AUTH_FAILURE_THRESHOLD {
+        match ctl_auth(&root, "not the password") {
+            Err(m) => {
+                expect_error_msg(m, ErrorCode::AuthFailed);
+            }
+            Ok(_) => panic!("wrong password authenticated"),
+        }
+    }
+    let mut c = admin_conn(&root);
+    match ctl_challenge(&mut c) {
+        Err(DaemonMsg::RateLimited { retry_after_secs }) => assert!(retry_after_secs >= 1),
+        Err(other) => panic!("expected rate_limited, got {other:?}"),
+        Ok(_) => panic!("rate limit ignored"),
+    }
+}
+
+#[test]
+fn ctl_auth_parallel_burst_serializes() {
+    let (root, _d) = running();
+    let mut pending = Vec::new();
+    for _ in 0..8 {
+        let mut c = admin_conn(&root);
+        let ch = ctl_challenge(&mut c).unwrap();
+        pending.push((c, ch));
+    }
+    let replies: Vec<DaemonMsg> = std::thread::scope(|s| {
+        let handles: Vec<_> = pending
+            .into_iter()
+            .map(|(mut c, ch)| {
+                s.spawn(move || ctl_respond(&mut c, &ch, "not the password", rand_nonce()))
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let failed = replies
+        .iter()
+        .filter(|m| {
+            matches!(
+                m,
+                DaemonMsg::Error {
+                    code: ErrorCode::AuthFailed,
+                    ..
+                }
+            )
+        })
+        .count();
+    let limited = replies
+        .iter()
+        .filter(|m| matches!(m, DaemonMsg::RateLimited { .. }))
+        .count();
+    assert_eq!(failed + limited, 8, "{replies:?}");
+    assert!(failed <= 5, "{replies:?}");
+}
+
+#[test]
+fn ctl_auth_locked_vault_challenge_locked_then_vault_locked() {
+    let (root, _d) = running();
+    lock(&root);
+    let header = parse_header(&read_vault_file(&root.paths().vault_pv()).unwrap()).unwrap();
+    let mut c = admin_conn(&root);
+    let ch = ctl_challenge(&mut c).unwrap();
+    assert!(ch.locked);
+    assert_eq!(ch.salt, header.salt);
+    assert_eq!(ch.kdf_id, header.kdf_id.as_byte());
+    expect_error_msg(
+        ctl_respond(&mut c, &ch, PASSWORD, rand_nonce()),
+        ErrorCode::VaultLocked,
+    );
+    c.expect_closed();
+    assert!(events(&root, "ctl_auth").is_empty());
+}
+
+#[test]
+fn ctl_auth_on_authenticated_connection_invalid_request() {
+    let (root, _d) = running();
+    let mut c = auth(&root);
+    c.send(&ClientMsg::CtlAuthInit).unwrap();
+    expect_error(&mut c, ErrorCode::InvalidRequest);
+    c.expect_closed();
+
+    let mut c = auth(&root);
+    c.send(&ClientMsg::CtlAuthResponse {
+        nonce_c: hex_lower(&[1u8; 32]),
+        client_mac: hex_lower(&[2u8; 32]),
+    })
+    .unwrap();
+    expect_error(&mut c, ErrorCode::InvalidRequest);
+    c.expect_closed();
+}
+
+#[test]
+fn ctl_auth_epoch_change_between_challenge_and_response_vault_locked() {
+    let (root, _d) = running();
+    let mut c = admin_conn(&root);
+    let ch = ctl_challenge(&mut c).unwrap();
+    lock(&root);
+    drop(unlock(&root));
+    expect_error_msg(
+        ctl_respond(&mut c, &ch, PASSWORD, rand_nonce()),
+        ErrorCode::VaultLocked,
+    );
+    c.expect_closed();
+    assert!(events(&root, "ctl_auth").is_empty());
+}
+
+#[test]
+fn ctl_auth_audit_unhealthy_is_audit_unavailable() {
+    let root = TestRoot::new();
+    init_fast(&root);
+    std::fs::create_dir(root.paths().audit_log()).unwrap();
+    let _d = start_daemon(&root);
+    let mut c = admin_conn(&root);
+    c.send(&ClientMsg::CtlAuthInit).unwrap();
+    expect_error(&mut c, ErrorCode::AuditUnavailable);
+    c.expect_closed();
+
+    let mut c = admin_conn(&root);
+    assert!(status(&mut c).locked);
+}
+
+// ---------------------------------------------------------------------------
+// Session scope.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ctl_scope_full_admin_messages_auth_failed() {
+    let (root, _d) = running();
+    let forbidden = [
+        ClientMsg::SecretGet { name: "tok".into() },
+        ClientMsg::SecretList,
+        ClientMsg::PolicySign {
+            scope: "global".into(),
+        },
+        ClientMsg::Approve {
+            id: "0000000000000000".into(),
+        },
+        ClientMsg::PasswdRewrap {
+            new_salt: hex_lower(&[0u8; 16]),
+            new_kdf_id: 254,
+            weak_password: true,
+        },
+        ClientMsg::ExtendTtl { ttl_secs: 60 },
+        ClientMsg::AuditTail { n: 5 },
+    ];
+    for msg in forbidden {
+        let mut s = ctl_session(&root);
+        s.conn.send(&msg).unwrap();
+        let message = expect_error(&mut s.conn, ErrorCode::AuthFailed);
+        assert!(message.contains("control session"), "{msg:?}: {message}");
+        s.conn.expect_closed();
+    }
+}
+
+#[test]
+fn ctl_scope_lifecycle_and_auth_messages_protocol_violation() {
+    let (root, _d) = running();
+    let before = events(&root, "protocol_violation").len();
+    let nonce = hex_lower(&[1u8; 32]);
+    let mac = hex_lower(&[2u8; 32]);
+    let forbidden = [
+        ClientMsg::Status,
+        ClientMsg::Lock,
+        ClientMsg::Stop,
+        ClientMsg::AuthInit,
+        ClientMsg::AuthResponse {
+            nonce_c: nonce.clone(),
+            client_mac: mac.clone(),
+        },
+        ClientMsg::AuthUnlock {
+            nonce_c: nonce.clone(),
+            client_mac: mac.clone(),
+            ttl_secs: 60,
+        },
+        ClientMsg::PolicyEditAuthInit,
+        ClientMsg::PolicyEditAuthResponse {
+            nonce_c: nonce.clone(),
+            client_mac: mac.clone(),
+        },
+        ClientMsg::CtlAuthInit,
+        ClientMsg::CtlAuthResponse {
+            nonce_c: nonce.clone(),
+            client_mac: mac.clone(),
+        },
+        ClientMsg::CtlUnlock {
+            nonce_c: nonce,
+            client_mac: mac,
+            ttl_secs: 60,
+        },
+    ];
+    let n = forbidden.len();
+    for msg in forbidden {
+        let mut s = ctl_session(&root);
+        s.conn.send(&msg).unwrap();
+        expect_error(&mut s.conn, ErrorCode::ProtocolViolation);
+        s.conn.expect_closed();
+    }
+    let violations = events(&root, "protocol_violation");
+    assert_eq!(violations.len(), before + n, "{violations:?}");
+    assert!(violations.iter().all(|v| v["socket"] == "admin"));
+    // Neither `lock` nor `stop` took effect.
+    assert!(!is_locked(&root));
+}
+
+#[test]
+fn ctl_scope_policy_edit_session_rejects_ctl_messages() {
+    let (root, _d) = running();
+    let forbidden = [
+        ClientMsg::CtlAuthInit,
+        ClientMsg::CtlAuthResponse {
+            nonce_c: hex_lower(&[1u8; 32]),
+            client_mac: hex_lower(&[2u8; 32]),
+        },
+        ClientMsg::CtlUnlock {
+            nonce_c: hex_lower(&[1u8; 32]),
+            client_mac: hex_lower(&[2u8; 32]),
+            ttl_secs: 60,
+        },
+        ClientMsg::Ctl {
+            seq: 1,
+            body_b64: B64.encode(br#"{"op":"ping"}"#),
+            mac: hex_lower(&[0u8; 32]),
+        },
+    ];
+    for msg in forbidden {
+        let mut s = pe_session(&root);
+        s.send_raw(&msg);
+        expect_error(&mut s.conn, ErrorCode::ProtocolViolation);
+        s.conn.expect_closed();
+    }
+}
+
+#[test]
+fn ctl_scope_ctl_without_session_invalid_request() {
+    let (root, _d) = running();
+    let msg = ClientMsg::Ctl {
+        seq: 1,
+        body_b64: B64.encode(br#"{"op":"ping"}"#),
+        mac: hex_lower(&[0u8; 32]),
+    };
+    for mut c in [admin_conn(&root), auth(&root)] {
+        c.send(&msg).unwrap();
+        let message = expect_error(&mut c, ErrorCode::InvalidRequest);
+        assert_eq!(message, "no control session");
+        c.expect_closed();
+    }
+}
+
+#[test]
+fn ctl_scope_unknown_or_malformed_op_macd_invalid_request() {
+    let (root, _d) = running();
+    let bodies: [&[u8]; 2] = [br#"{"op":"nope"}"#, br#"{"op":"status","x":1}"#];
+    for body in bodies {
+        let mut s = ctl_session(&root);
+        assert!(matches!(s.call(&CtlRequest::Ping {}), CtlReply::Pong {}));
+        let seq = s.next_seq;
+        s.send_body(seq, body);
+        let msg = s.recv_raw();
+        let message = expect_ctl_error(s.open(msg), ErrorCode::InvalidRequest);
+        assert_eq!(message, "unknown or malformed control op");
+        s.conn.expect_closed();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Splice: MACs of one handshake never answer another.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ctl_splice_ctl_client_mac_as_auth_response_fails() {
+    let (root, _d) = running();
+    let nonce_c = rand_nonce();
+    let mut c = admin_conn(&root);
+    let (nonce_s, root_key) = challenge(&mut c);
+    let k_auth = derive_keys(&root_key).k_auth;
+    c.send(&ClientMsg::AuthResponse {
+        nonce_c: hex_lower(&nonce_c),
+        client_mac: hex_lower(&ctl_client_mac(&k_auth, &nonce_s, &nonce_c)),
+    })
+    .unwrap();
+    expect_error(&mut c, ErrorCode::AuthFailed);
+    c.expect_closed();
+
+    let mut c = admin_conn(&root);
+    let (nonce_s, salt, kdf_id) = pe_challenge(&mut c).unwrap();
+    let k_auth = k_auth_for(PASSWORD, &salt, kdf_id);
+    c.send(&ClientMsg::PolicyEditAuthResponse {
+        nonce_c: hex_lower(&nonce_c),
+        client_mac: hex_lower(&ctl_client_mac(&k_auth, &nonce_s, &nonce_c)),
+    })
+    .unwrap();
+    expect_error(&mut c, ErrorCode::AuthFailed);
+    c.expect_closed();
+}
+
+#[test]
+fn ctl_splice_admin_and_pe_macs_as_ctl_auth_response_fail() {
+    let (root, _d) = running();
+    type HandshakeMac = fn(&[u8; 32], &[u8; 32], &[u8; 32]) -> [u8; 32];
+    let macs: [HandshakeMac; 2] = [client_mac, pe_client_mac];
+    for mac_fn in macs {
+        let mut c = admin_conn(&root);
+        let ch = ctl_challenge(&mut c).unwrap();
+        let k_auth = k_auth_for(PASSWORD, &ch.salt, ch.kdf_id);
+        let nonce_c = rand_nonce();
+        c.send(&ClientMsg::CtlAuthResponse {
+            nonce_c: hex_lower(&nonce_c),
+            client_mac: hex_lower(&mac_fn(&k_auth, &ch.nonce_s, &nonce_c)),
+        })
+        .unwrap();
+        expect_error(&mut c, ErrorCode::AuthFailed);
+        c.expect_closed();
+    }
+}
+
+#[test]
+fn ctl_splice_unlock_mac_as_ctl_auth_response_fails() {
+    let (root, _d) = running();
+    let mut c = admin_conn(&root);
+    let ch = ctl_challenge(&mut c).unwrap();
+    let k_auth = k_auth_for(PASSWORD, &ch.salt, ch.kdf_id);
+    let nonce_c = rand_nonce();
+    c.send(&ClientMsg::CtlAuthResponse {
+        nonce_c: hex_lower(&nonce_c),
+        client_mac: hex_lower(&ctl_unlock_client_mac(&k_auth, &ch.nonce_s, &nonce_c, 3600)),
+    })
+    .unwrap();
+    expect_error(&mut c, ErrorCode::AuthFailed);
+    c.expect_closed();
+}
+
+#[test]
+fn ctl_splice_unlock_mac_with_tampered_ttl_wrong_password_or_tampered() {
+    let (root, _d) = ctl_locked();
+    let mut c = admin_conn(&root);
+    let ch = ctl_challenge(&mut c).unwrap();
+    assert!(ch.locked);
+    let reply = ctl_unlock_raw(&mut c, &ch, &ch.root_key(PASSWORD), 3600, 7200);
+    expect_error_msg(reply, ErrorCode::WrongPasswordOrTampered);
+    c.expect_closed();
+    assert!(is_locked(&root));
+}
+
+// ---------------------------------------------------------------------------
+// Framing integrity.
+// ---------------------------------------------------------------------------
+
+/// Sends `msg` on `s` and expects a plain audited `protocol_violation` and
+/// a closed connection.
+#[track_caller]
+fn expect_ctl_integrity_violation(root: &TestRoot, s: &mut CtlSess, msg: &ClientMsg) {
+    let before = events(root, "protocol_violation").len();
+    s.conn.send(msg).unwrap();
+    expect_error(&mut s.conn, ErrorCode::ProtocolViolation);
+    s.conn.expect_closed();
+    assert_eq!(events(root, "protocol_violation").len(), before + 1);
+}
+
+#[test]
+fn ctl_integrity_bad_mac() {
+    let (root, _d) = running();
+    let mut s = ctl_session(&root);
+    let msg = match seal_ctl_request(&s.k_sess, 1, &CtlRequest::Ping {}).unwrap() {
+        ClientMsg::Ctl { seq, body_b64, mac } => {
+            let mut raw = hex_decode::<32>(&mac).unwrap();
+            raw[0] ^= 1;
+            ClientMsg::Ctl {
+                seq,
+                body_b64,
+                mac: hex_lower(&raw),
+            }
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    expect_ctl_integrity_violation(&root, &mut s, &msg);
+}
+
+#[test]
+fn ctl_integrity_bad_base64() {
+    let (root, _d) = running();
+    let mut s = ctl_session(&root);
+    let msg = ClientMsg::Ctl {
+        seq: 1,
+        body_b64: "!!not base64!!".into(),
+        mac: hex_lower(&ctl_request_mac(&s.k_sess, 1, b"!!not base64!!")),
+    };
+    expect_ctl_integrity_violation(&root, &mut s, &msg);
+}
+
+#[test]
+fn ctl_integrity_seq_replay() {
+    let (root, _d) = running();
+    let mut s = ctl_session(&root);
+    let first = seal_ctl_request(&s.k_sess, 1, &CtlRequest::Ping {}).unwrap();
+    s.conn.send(&first).unwrap();
+    let reply = s.recv_raw();
+    assert!(matches!(s.open(reply), CtlReply::Pong {}));
+    expect_ctl_integrity_violation(&root, &mut s, &first);
+}
+
+#[test]
+fn ctl_integrity_seq_skip() {
+    let (root, _d) = running();
+    let mut s = ctl_session(&root);
+    let skipped = seal_ctl_request(&s.k_sess, 2, &CtlRequest::Ping {}).unwrap();
+    expect_ctl_integrity_violation(&root, &mut s, &skipped);
+}
+
+// ---------------------------------------------------------------------------
+// `ping` / `status` / `extend_ttl` / epoch.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ctl_ops_ping_pong() {
+    let (root, _d) = running();
+    let mut s = ctl_session(&root);
+    for want_seq in 1..=3 {
+        assert_eq!(s.next_seq, want_seq);
+        assert!(matches!(s.call(&CtlRequest::Ping {}), CtlReply::Pong {}));
+    }
+}
+
+#[test]
+fn ctl_ops_status_includes_ttl_cap() {
+    let (root, _d) = running();
+    let mut s = ctl_session(&root);
+    match s.call(&CtlRequest::Status {}) {
+        CtlReply::Status { status } => {
+            assert!(!status.locked);
+            assert!(status.session_ttl_cap_secs.is_some(), "{status:?}");
+        }
+        other => panic!("expected status, got {other:?}"),
+    }
+}
+
+#[test]
+fn ctl_ops_extend_ttl_clamps_and_wakes_timer() {
+    let (root, _d) = running();
+    let mut s = ctl_session(&root);
+    match s.call(&CtlRequest::ExtendTtl {
+        ttl_secs: 10_000_000,
+    }) {
+        CtlReply::ExtendTtl { ttl_secs, status } => {
+            assert_eq!(Some(ttl_secs), status.session_ttl_cap_secs, "{status:?}");
+            assert!(ttl_secs < 10_000_000);
+        }
+        other => panic!("expected extend_ttl, got {other:?}"),
+    }
+    match s.call(&CtlRequest::ExtendTtl { ttl_secs: 1 }) {
+        CtlReply::ExtendTtl { ttl_secs, .. } => assert_eq!(ttl_secs, 1),
+        other => panic!("expected extend_ttl, got {other:?}"),
+    }
+    assert!(wait_until(Duration::from_secs(5), || is_locked(&root)));
+}
+
+#[test]
+fn ctl_ops_extend_ttl_zero_macd_invalid_request() {
+    let (root, _d) = running();
+    let mut s = ctl_session(&root);
+    let message = expect_ctl_error(
+        s.call(&CtlRequest::ExtendTtl { ttl_secs: 0 }),
+        ErrorCode::InvalidRequest,
+    );
+    assert_eq!(message, "ttl_secs must be at least 1");
+    s.conn.expect_closed();
+}
+
+#[test]
+fn ctl_epoch_lock_unlock_between_ops_vault_locked() {
+    let (root, _d) = running();
+    let mut s = ctl_session(&root);
+    assert!(matches!(s.call(&CtlRequest::Ping {}), CtlReply::Pong {}));
+    lock(&root);
+    drop(unlock(&root));
+    let message = expect_ctl_error(s.call(&CtlRequest::Ping {}), ErrorCode::VaultLocked);
+    assert_eq!(message, "vault was locked since this session started");
+    s.conn.expect_closed();
+}
+
+// ---------------------------------------------------------------------------
+// `ctl_unlock`.
+// ---------------------------------------------------------------------------
+
+/// Locks the vault and unlocks it with `ctl_unlock` on a new connection,
+/// which is returned.
+fn ctl_unlocked_conn(root: &TestRoot) -> Conn {
+    lock(root);
+    let mut c = admin_conn(root);
+    let ch = ctl_challenge(&mut c).unwrap();
+    assert!(ch.locked);
+    match ctl_unlock_raw(&mut c, &ch, &ch.root_key(PASSWORD), 600, 600) {
+        DaemonMsg::CtlUnlockOk { .. } => c,
+        other => panic!("ctl_unlock failed: {other:?}"),
+    }
+}
+
+#[test]
+fn ctl_unlock_unlocks_audits_and_binds_sockets() {
+    let (root, _d) = ctl_locked();
+    let exec = tool_copy(&root, "fake");
+    sign_offline(
+        &root,
+        PolicyScope::Global,
+        &policy_text_with(&exec, &root.project(), 2, &[]),
+    );
+    let mut c = admin_conn(&root);
+    let ch = ctl_challenge(&mut c).unwrap();
+    assert!(ch.locked);
+    let root_key = ch.root_key(PASSWORD);
+    let k_auth = derive_keys(&root_key).k_auth;
+    let ttl = match ctl_unlock_raw(&mut c, &ch, &root_key, 10_000_000, 10_000_000) {
+        DaemonMsg::CtlUnlockOk {
+            server_mac,
+            ttl_secs,
+        } => {
+            assert_eq!(
+                server_mac,
+                hex_lower(&ctl_unlock_server_mac(
+                    &k_auth,
+                    &ch.nonce_s,
+                    &UNLOCK_NONCE_C,
+                    ttl_secs
+                ))
+            );
+            ttl_secs
+        }
+        other => panic!("ctl_unlock failed: {other:?}"),
+    };
+    let st = status(&mut admin_conn(&root));
+    assert!(!st.locked);
+    assert_eq!(Some(ttl), st.session_ttl_cap_secs);
+    for event in ["admin_auth", "unlock"] {
+        let entries = events(&root, event);
+        let last = entries.last().expect(event);
+        assert_eq!(last["socket"], "admin:ctl", "{last:?}");
+    }
+    assert_eq!(
+        events(&root, "admin_auth").last().unwrap()["decision"],
+        "allowed"
+    );
+    assert!(wait_until(Duration::from_secs(10), || root
+        .named_sock()
+        .exists()));
+}
+
+#[test]
+fn ctl_unlock_connection_stays_unauthenticated() {
+    let (root, _d) = ctl_locked();
+    let mut c = ctl_unlocked_conn(&root);
+    assert!(!status(&mut c).locked);
+    c.send(&ClientMsg::Ctl {
+        seq: 1,
+        body_b64: B64.encode(br#"{"op":"ping"}"#),
+        mac: hex_lower(&[0u8; 32]),
+    })
+    .unwrap();
+    let message = expect_error(&mut c, ErrorCode::InvalidRequest);
+    assert_eq!(message, "no control session");
+    c.expect_closed();
+
+    let forbidden = [
+        ClientMsg::SecretList,
+        ClientMsg::ExtendTtl { ttl_secs: 60 },
+        ClientMsg::AuditTail { n: 5 },
+    ];
+    for msg in forbidden {
+        // Each error closes the connection: unlock again on a fresh one.
+        let mut c = ctl_unlocked_conn(&root);
+        c.send(&msg).unwrap();
+        expect_error(&mut c, ErrorCode::AuthFailed);
+        c.expect_closed();
+    }
+}
+
+#[test]
+fn ctl_unlock_with_unlocked_challenge_invalid_request() {
+    let (root, _d) = running();
+    let mut c = admin_conn(&root);
+    let ch = ctl_challenge(&mut c).unwrap();
+    assert!(!ch.locked);
+    let message = expect_error_msg(
+        ctl_unlock_raw(&mut c, &ch, &ch.root_key(PASSWORD), 600, 600),
+        ErrorCode::InvalidRequest,
+    );
+    assert_eq!(message, "challenge was issued while unlocked");
+    c.expect_closed();
+}
+
+#[test]
+fn ctl_unlock_on_unlocked_vault_invalid_request() {
+    let (root, _d) = ctl_locked();
+    let mut a = admin_conn(&root);
+    let ch = ctl_challenge(&mut a).unwrap();
+    assert!(ch.locked);
+    drop(unlock(&root));
+    let message = expect_error_msg(
+        ctl_unlock_raw(&mut a, &ch, &ch.root_key(PASSWORD), 600, 600),
+        ErrorCode::InvalidRequest,
+    );
+    assert_eq!(message, "vault already unlocked");
+    a.expect_closed();
+}
+
+#[test]
+fn ctl_unlock_wrong_root_wrong_password_or_tampered_null_mac_audit() {
+    let (root, _d) = ctl_locked();
+    let mut c = admin_conn(&root);
+    let ch = ctl_challenge(&mut c).unwrap();
+    let reply = ctl_unlock_raw(&mut c, &ch, &ch.root_key("not the password"), 600, 600);
+    expect_error_msg(reply, ErrorCode::WrongPasswordOrTampered);
+    c.expect_closed();
+    let entries = events(&root, "admin_auth");
+    let last = entries.last().expect("admin_auth entry");
+    assert_eq!(last["decision"], "denied");
+    assert_eq!(last["code"], "wrong_password_or_tampered");
+    assert_eq!(last["socket"], "admin:ctl");
+    assert!(
+        last["mac"].is_null() || last["mac"] == hex_lower(&[0u8; 32]),
+        "{last:?}"
+    );
+    assert!(is_locked(&root));
+}
+
+#[test]
+fn ctl_unlock_parallel_burst_serializes() {
+    let (root, _d) = ctl_locked();
+    let mut pending = Vec::new();
+    for _ in 0..8 {
+        let mut c = admin_conn(&root);
+        let ch = ctl_challenge(&mut c).unwrap();
+        assert!(ch.locked);
+        pending.push((c, ch));
+    }
+    let replies: Vec<DaemonMsg> = std::thread::scope(|s| {
+        let handles: Vec<_> = pending
+            .into_iter()
+            .map(|(mut c, ch)| {
+                s.spawn(move || {
+                    let rk = ch.root_key("not the password");
+                    ctl_unlock_raw(&mut c, &ch, &rk, 600, 600)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let failed = replies
+        .iter()
+        .filter(|m| {
+            matches!(
+                m,
+                DaemonMsg::Error {
+                    code: ErrorCode::WrongPasswordOrTampered,
+                    ..
+                }
+            )
+        })
+        .count();
+    let limited = replies
+        .iter()
+        .filter(|m| matches!(m, DaemonMsg::RateLimited { .. }))
+        .count();
+    assert_eq!(failed + limited, 8, "{replies:?}");
+    assert!(failed <= 5, "{replies:?}");
+}
+
+#[test]
+fn ctl_unlock_on_authenticated_connection_invalid_request_without_root_frame() {
+    let (root, _d) = running();
+    let mut c = auth(&root);
+    c.send(&ClientMsg::CtlUnlock {
+        nonce_c: hex_lower(&[1u8; 32]),
+        client_mac: hex_lower(&[2u8; 32]),
+        ttl_secs: 600,
+    })
+    .unwrap();
+    // No `RootKey` frame follows: the reply must not wait for one.
+    let message = expect_error(&mut c, ErrorCode::InvalidRequest);
+    assert_eq!(message, "already authenticated");
+    c.expect_closed();
+}
+
+// ---------------------------------------------------------------------------
+// `audit_tail` / `audit_verify`.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ctl_ops_audit_tail_returns_raw_json_lines() {
+    let (root, _d) = running();
+    let mut s = ctl_session(&root);
+    match s.call(&CtlRequest::AuditTail { n: 50 }) {
+        CtlReply::AuditTail {
+            lines,
+            cut,
+            requested,
+            truncated,
+        } => {
+            assert!(!lines.is_empty());
+            assert!(cut.is_empty());
+            assert_eq!(requested, 50);
+            assert!(!truncated);
+            let mut prev = None;
+            for line in &lines {
+                let v: serde_json::Value = serde_json::from_str(line).unwrap();
+                assert!(v.get("event").is_some(), "{line}");
+                let seq = v["seq"].as_u64().unwrap();
+                assert!(prev.is_none_or(|p| p < seq), "{lines:?}");
+                prev = Some(seq);
+            }
+        }
+        other => panic!("expected audit_tail, got {other:?}"),
+    }
+}
+
+#[test]
+fn ctl_ops_audit_tail_oversized_lines_cut_and_truncated_within_frame() {
+    let (root, _d) = running();
+    let mut s = ctl_session(&root);
+    let mut log = std::fs::OpenOptions::new()
+        .append(true)
+        .open(root.paths().audit_log())
+        .unwrap();
+    let mut line = vec![b'x'; 100_000];
+    line.push(b'\n');
+    for _ in 0..15 {
+        log.write_all(&line).unwrap();
+    }
+    drop(log);
+    let req = seal_ctl_request(&s.k_sess, s.next_seq, &CtlRequest::AuditTail { n: 2000 }).unwrap();
+    s.conn.send(&req).unwrap();
+    let frame = s
+        .conn
+        .reader
+        .read_frame(IdlePolicy::Deadline)
+        .unwrap()
+        .expect("reply");
+    assert!(frame.body.len() < MAX_FRAME_LEN, "{}", frame.body.len());
+    let msg = parse_control(&frame).unwrap();
+    match s.open(msg) {
+        CtlReply::AuditTail {
+            lines,
+            cut,
+            requested,
+            truncated,
+        } => {
+            assert!(truncated);
+            assert_eq!(requested, 2000);
+            assert!(!cut.is_empty());
+            assert!(cut.windows(2).all(|w| w[0] < w[1]), "{cut:?}");
+            for &i in &cut {
+                assert!(lines[i].len() <= CTL_AUDIT_LINE_MAX);
+            }
+        }
+        other => panic!("expected audit_tail, got {other:?}"),
+    }
+}
+
+#[test]
+fn ctl_ops_audit_tail_n_out_of_range_macd_invalid_request() {
+    let (root, _d) = running();
+    for n in [0, 2001] {
+        let mut s = ctl_session(&root);
+        let message = expect_ctl_error(
+            s.call(&CtlRequest::AuditTail { n }),
+            ErrorCode::InvalidRequest,
+        );
+        assert_eq!(message, "n must be in 1..=2000");
+        s.conn.expect_closed();
+    }
+}
+
+#[test]
+fn ctl_ops_audit_verify_matches_admin_audit_verify() {
+    let (root, _d) = running();
+    let mut s = ctl_session(&root);
+    let mut c = auth(&root);
+    let ctl = s.call(&CtlRequest::AuditVerify {});
+    c.send(&ClientMsg::AuditVerify).unwrap();
+    let admin = c.recv().unwrap();
+    match (ctl, admin) {
+        (
+            CtlReply::AuditVerify {
+                ok,
+                files,
+                entries,
+                checkpoints,
+                info,
+                warnings,
+                error,
+                ..
+            },
+            DaemonMsg::AuditVerifyReply {
+                ok: a_ok,
+                files: a_files,
+                entries: a_entries,
+                checkpoints: a_checkpoints,
+                info: a_info,
+                warnings: a_warnings,
+                error: a_error,
+            },
+        ) => {
+            assert!(ok, "{error:?}");
+            assert_eq!(
+                (ok, files, entries, checkpoints, &error),
+                (a_ok, a_files, a_entries, a_checkpoints, &a_error)
+            );
+            assert!(a_info.starts_with(&info), "{info:?} vs {a_info:?}");
+            assert!(
+                a_warnings.starts_with(&warnings),
+                "{warnings:?} vs {a_warnings:?}"
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn ctl_ops_audit_verify_detects_tampered_line() {
+    let (root, _d) = running();
+    let mut s = ctl_session(&root);
+    let path = root.paths().audit_log();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let at = text.find("\"ts\":\"").unwrap() + 6;
+    let mut bytes = text.into_bytes();
+    bytes[at] = if bytes[at] == b'2' { b'3' } else { b'2' };
+    std::fs::write(&path, bytes).unwrap();
+    match s.call(&CtlRequest::AuditVerify {}) {
+        CtlReply::AuditVerify { ok, error, .. } => {
+            assert!(!ok);
+            assert!(error.is_some());
+        }
+        other => panic!("expected audit_verify, got {other:?}"),
+    }
 }
