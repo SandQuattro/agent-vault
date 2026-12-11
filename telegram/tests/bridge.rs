@@ -47,12 +47,13 @@ fn parse_tg_html(html: &str) -> (String, Vec<MessageEntity>) {
             let end = rest.find('>').expect("unterminated tag");
             let tag = &rest[1..end];
             if let Some(name) = tag.strip_prefix('/') {
-                let (open_name, start) = open.pop().expect("unbalanced close tag");
-                assert_eq!(open_name, name, "mismatched tag");
-                let kind = match name {
+                let (open_tag, start) = open.pop().expect("unbalanced close tag");
+                assert_eq!(open_tag.split(' ').next(), Some(name), "mismatched tag");
+                let kind = match open_tag {
                     "b" => "bold",
                     "i" => "italic",
                     "code" => "code",
+                    "blockquote expandable" => "expandable_blockquote",
                     other => panic!("unsupported tag {other}"),
                 };
                 if units > start {
@@ -309,14 +310,17 @@ fn mock_telegram_reports_rendered_cards_like_telegram() {
     let kb = keyboard("K7Q2M9XD", true, card.truncated);
     let msg = api.send_message(42, &card.html, kb.as_ref()).unwrap();
     // What Telegram reports back is exactly the rendered plain text, with
-    // only bold / code / italic entities.
+    // only the allowed entity kinds.
     assert_eq!(msg.text.as_deref(), Some(card.plain_text.as_str()));
     assert_eq!(msg.reply_markup, kb);
     let entities = msg.entities.unwrap();
     assert!(entities
         .iter()
-        .all(|e| ["bold", "code", "italic"].contains(&e.kind.as_str())));
-    assert!(entities.iter().any(|e| e.kind == "italic"), "(empty) argv");
+        .all(|e| ALLOWED_ENTITY_TYPES.contains(&e.kind.as_str())));
+    assert!(
+        entities.iter().any(|e| e.kind == "expandable_blockquote"),
+        "collapsed details"
+    );
     let total = i64::try_from(card.plain_text.encode_utf16().count()).unwrap();
     assert!(entities.iter().all(|e| e.offset + e.length <= total));
 
@@ -604,7 +608,10 @@ fn outbound_cap_128_drops_excess() {
 
 #[test]
 fn send_card_rejects_unexpected_entity_types() {
-    assert_eq!(ALLOWED_ENTITY_TYPES, ["bold", "code", "italic"]);
+    assert_eq!(
+        ALLOWED_ENTITY_TYPES,
+        ["bold", "code", "italic", "expandable_blockquote"]
+    );
     let view = sample_view();
     let job = send_card_job(&view, 1_000);
     let OutboundJob::SendCard {
@@ -944,16 +951,15 @@ fn requested_card_renders_every_field_with_both_buttons() {
         "<code>K7Q2M9XD</code>",
         "<b>tool</b> <code>gh</code>",
         "<code>/usr/bin/gh</code>",
-        "<code>pr</code>",
-        "<i>(empty)</i>",
-        "<code>&lt;&amp;&quot;&gt;</code>",
+        "🔐 <code>gh pr '' '&lt;&amp;&quot;&gt;'</code>\n",
+        "<blockquote expandable>",
         "<code>/w</code>",
         "<code>host</code>",
         "pid=7",
         "😀",
         "<code>approve_prefixes: pr</code>",
         "<code>API ← api.dev</code>",
-        "<code>/w/.env</code> <code>absent</code> ⚠️ CHANGED",
+        "⚠️ CHANGED <b>config</b> <code>/w/.env</code> <code>absent</code>",
         "(180 s)",
     ] {
         assert!(html.contains(part), "{part} missing from {html}");
