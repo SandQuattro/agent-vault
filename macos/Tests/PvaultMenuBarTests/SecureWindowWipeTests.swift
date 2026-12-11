@@ -104,6 +104,37 @@ final class SecureWindowWipeTests: XCTestCase {
         XCTAssertEqual(h.reasons(), [.ttlExpired])
     }
 
+    func testLockWipesBeforeHelperStarts() throws {
+        let h = try makeHarness()
+        storePassword(h.cache)
+        XCTAssertTrue(h.cache.isWarm)
+
+        let runners = CtlRunnerLog(cache: h.cache)
+        let confirmer = FakeConfirmer()
+        let vault = VaultControlModel(
+            settings: h.model.settings,
+            cache: h.cache,
+            runnerFactory: { runners.make() },
+            touchID: FakeTouchID(),
+            confirmer: confirmer,
+            engineStatus: { nil },
+            canControl: { true },
+            pendingCount: { 0 },
+            now: Date.init
+        )
+        // The settings' host is left unchanged: the cache is bound to it (`.hostChanged`).
+
+        vault.requestLock()
+        XCTAssertEqual(confirmer.confirmations.count, 1)
+        guard let runner = runners.last else {
+            return XCTFail("no lock helper spawned")
+        }
+        XCTAssertEqual(runner.cacheWarmAtStart, false)
+        XCTAssertEqual(h.reasons(), [.vaultLocked])
+        XCTAssertEqual(runner.firstLineText, "{\"cmd\":\"init\"}\n")
+        XCTAssertEqual(vault.phase, .locking)
+    }
+
     func testDiscardTextMentionsWipeOnlyWhenLastWindow() throws {
         // `mentionsWipe == true` keeps today's strings unchanged.
         XCTAssertEqual(

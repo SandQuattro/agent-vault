@@ -17,6 +17,14 @@ struct PopoverView: View {
             statusBar
             Divider()
 
+            VaultControlSection(
+                model: model.vaultControl,
+                cache: model.passwordCache,
+                engine: model.engine,
+                canControl: model.canOpenPolicyEditor
+            )
+            Divider()
+
             Picker("", selection: $model.activeTab) {
                 Text("Approvals").tag(PopoverTab.approvals)
                 Text("Onboarding").tag(PopoverTab.onboarding)
@@ -75,7 +83,7 @@ struct PopoverView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
         }
-        .frame(width: 460, height: 580)
+        .frame(width: 460, height: 620)
     }
 
     private var statusBar: some View {
@@ -333,7 +341,7 @@ struct PopoverView: View {
                 return "Vault locked"
             }
             if let ttl {
-                return "Ready \u{00B7} unlocked (TTL \(formatTTL(ttl)))"
+                return "Ready \u{00B7} unlocked (TTL \(TTLFormat.short(ttl)))"
             }
             return "Ready \u{00B7} unlocked"
         case .disconnected(let reason, let retry):
@@ -341,19 +349,5 @@ struct PopoverView: View {
         case .authFailed(let reason, let retry):
             return "Auth failed: \(reason) (retry in \(retry)s)"
         }
-    }
-
-    private func formatTTL(_ secs: UInt64) -> String {
-        if secs >= 3600 {
-            let h = secs / 3600
-            let m = (secs % 3600) / 60
-            return "\(h)h \(m)m"
-        }
-        if secs >= 60 {
-            let m = secs / 60
-            let s = secs % 60
-            return "\(m)m \(s)s"
-        }
-        return "\(secs)s"
     }
 }
