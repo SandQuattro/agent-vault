@@ -15,6 +15,8 @@ struct ApprovalCard: View {
     /// approves or denies the request.
     let onEditRule: () -> Void
 
+    @State private var showDetails = false
+
     private var truncated: Bool {
         view.isDaemonTruncated
     }
@@ -30,62 +32,41 @@ struct ApprovalCard: View {
                 Divider()
 
                 VStack(alignment: .leading, spacing: 4) {
-                    fieldRow(label: "exec", value: view.exec)
-                    fieldRow(label: "rule", value: view.matchedRule)
-
-                    if view.argv.isEmpty {
-                        HStack(alignment: .top, spacing: 6) {
-                            Text("argv")
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                                .frame(width: 78, alignment: .trailing)
-                            Text("(none)")
-                                .font(.caption.monospaced())
-                                .italic()
-                                .foregroundStyle(.secondary)
-                        }
-                    } else {
-                        ForEach(Array(view.argv.enumerated()), id: \.offset) { idx, token in
-                            HStack(alignment: .top, spacing: 6) {
-                                Text(verbatim: "argv[\(idx)]")
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 78, alignment: .trailing)
-                                if token.isEmpty {
-                                    Text("(empty)")
-                                        .font(.caption.monospaced())
-                                        .italic()
-                                        .foregroundStyle(.secondary)
-                                } else {
-                                    Text(verbatim: token)
-                                        .font(.caption.monospaced())
-                                        .textSelection(.enabled)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                            }
+                    Text(verbatim: view.commandLine)
+                        .font(.callout.monospaced())
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    fieldRow(label: "cwd", value: view.cwd)
+                    ForEach(Array(view.configDigests.enumerated()), id: \.offset) { _, cfg in
+                        if cfg.changedSinceLastApproval {
+                            configDigestRow(cfg)
                         }
                     }
+                }
 
-                    fieldRow(label: "cwd", value: view.cwd)
-                    fieldRow(label: "workspace", value: view.workspace)
-                    fieldRow(label: "socket", value: view.socket)
-                    fieldRow(label: "peer", value: peerDescription)
-
-                    if !view.envSecrets.isEmpty {
+                DisclosureGroup("Details", isExpanded: $showDetails) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        fieldRow(label: "exec", value: view.exec)
+                        fieldRow(label: "rule", value: view.matchedRule)
+                        fieldRow(label: "workspace", value: view.workspace)
+                        fieldRow(label: "socket", value: view.socket)
+                        fieldRow(label: "peer", value: peerDescription)
                         ForEach(Array(view.envSecrets.enumerated()), id: \.offset) { _, ref in
                             fieldRow(
                                 label: "env",
                                 value: "\(ref.variable)=secret:\(ref.secret)"
                             )
                         }
-                    }
-
-                    if !view.configDigests.isEmpty {
                         ForEach(Array(view.configDigests.enumerated()), id: \.offset) { _, cfg in
-                            configDigestRow(cfg)
+                            if !cfg.changedSinceLastApproval {
+                                configDigestRow(cfg)
+                            }
                         }
                     }
+                    .padding(.top, 4)
                 }
+                .font(.caption)
 
                 if truncated {
                     let note = "Details truncated by daemon \u{2014} approve locally with pvault approve \(view.id) if trusted, otherwise Deny"

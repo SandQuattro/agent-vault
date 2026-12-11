@@ -91,6 +91,22 @@ struct ApprovalView: Codable, Equatable, Hashable, Identifiable, Sendable {
         return false
     }
 
+    /// The command as one line, `tool argv…`, one POSIX shell word per token
+    /// (mirrors `telegram/src/render.rs::command_line`).
+    var commandLine: String {
+        ([tool] + argv.map(Self.shellWord)).joined(separator: " ")
+    }
+
+    /// `token` unchanged when it has only `A-Z a-z 0-9 _ @ % + = : , . / -`,
+    /// otherwise single-quoted with `'` written as `'\''`.
+    static func shellWord(_ token: String) -> String {
+        let safe = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_@%+=:,./-")
+        if !token.isEmpty && token.allSatisfy(safe.contains) {
+            return token
+        }
+        return "'" + token.replacingOccurrences(of: "'", with: #"'\''"#) + "'"
+    }
+
     /// Returns true if `s` ends with `…(+<1+ ASCII digits> bytes)`.
     static func hasTruncationSuffix(_ s: String) -> Bool {
         let tail = " bytes)"
