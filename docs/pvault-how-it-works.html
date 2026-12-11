@@ -1119,7 +1119,7 @@
       link: '~/.pvault/shims/gh → ~/.pvault/bin/pvault',
       real: '/usr/bin/gh',
       secret: 'GH_TOKEN=secret:github-token',
-      rule: 'preset gh · allow: pr, issue, status · approve: pr merge, api · deny: auth'
+      rule: 'preset gh · allow: pr, issue, status · approve: pr merge --admin, api · deny: auth'
     },
     psql: {
       link: '~/.pvault/shims/psql → ~/.pvault/bin/pvault',

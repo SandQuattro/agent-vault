@@ -1916,7 +1916,7 @@ fn policy_check_runs_without_home() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut line = gh_check_input(&["pr", "merge", "12"]).to_string();
+    let mut line = gh_check_input(&["pr", "checkout", "12"]).to_string();
     line.push('\n');
     child
         .stdin
@@ -1934,7 +1934,7 @@ fn policy_check_runs_without_home() {
     );
     let v: serde_json::Value = serde_json::from_str(stdout.trim_end()).unwrap();
     assert_eq!(v["verdict"], "approve");
-    assert_eq!(v["rule"], "approve_prefix: pr merge");
+    assert_eq!(v["rule"], "approve_prefix: pr checkout");
     assert!(v["effective"]["deny_options"]
         .as_array()
         .unwrap()
