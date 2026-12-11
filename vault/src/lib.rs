@@ -23,6 +23,7 @@ pub mod commands {
     pub mod approver;
     pub mod audit;
     pub mod backup;
+    pub mod ctl;
     pub mod daemon;
     pub mod doctor;
     pub mod inbox;
@@ -38,7 +39,10 @@ pub mod commands {
     pub mod watch;
 }
 pub mod ctl {
-    //! macOS daemon control: the scoped control-session wire contracts.
+    //! macOS daemon control: the scoped control-session wire contracts,
+    //! the `ctl-client` NDJSON protocol and its session client.
+    pub mod client;
+    pub mod ndjson;
     pub mod wire;
 }
 pub mod daemon;
@@ -177,6 +181,19 @@ pub fn run(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                     }
                 };
             }
+            if let cli::Command::CtlClient(a) = &cli.command {
+                // With `--ssh` it needs no local `HOME` or vault.
+                if a.ssh.is_some() {
+                    return commands::ctl::run_client(a, None);
+                }
+                return match PvPaths::resolve() {
+                    Ok(paths) => commands::ctl::run_client(a, Some(&paths)),
+                    Err(err) => {
+                        eprintln!("pvault: {}: {}", err.code.as_str(), err.message);
+                        ExitCode::from(1)
+                    }
+                };
+            }
             if let cli::Command::ApproverClient(a) = &cli.command {
                 // With `--ssh` it needs no local `HOME` or vault.
                 if a.ssh.is_some() {
@@ -224,6 +241,7 @@ pub fn run(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                 cli::Command::Approver { cmd } => commands::approver::run(&paths, cmd),
                 cli::Command::ApproverStdio => commands::approver::run_stdio(&paths),
                 cli::Command::PolicyStdio => commands::policy_edit::run_stdio(&paths),
+                cli::Command::CtlStdio(a) => commands::ctl::run_stdio(&paths, a.control_only),
                 cli::Command::AgentEnv(a) => commands::agent::run_agent_env(&paths, a),
                 cli::Command::AgentLaunch(a) => {
                     match commands::agent::run_agent_launch(&paths, a) {
@@ -244,6 +262,9 @@ pub fn run(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                     ErrorCode::Usage,
                     "policy-client not dispatched",
                 )),
+                cli::Command::CtlClient(_) => {
+                    Err(PvError::new(ErrorCode::Usage, "ctl-client not dispatched"))
+                }
                 cli::Command::PolicyCheck => Err(PvError::new(
                     ErrorCode::Usage,
                     "policy-check not dispatched",

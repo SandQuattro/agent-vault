@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::approver::engine::{validate_remote_bin, validate_ssh_target};
 use crate::cli::PolicyClientArgs;
-use crate::commands::approver::{die, relay_stdio};
+use crate::commands::approver::{die, relay_stdio, CONTROL_ONLY};
 use crate::ipc::frame::MAX_FRAME_LEN;
 use crate::paths::PvPaths;
 use crate::policy::eval::{check_args, effective_rules, ModeKind};
@@ -22,7 +22,7 @@ use crate::shim::{self, PeerTrust, STALE_BINARY_MESSAGE};
 use crate::{ErrorCode, PvError, PvResult};
 
 /// Default `--remote-bin`.
-const DEFAULT_REMOTE_BIN: &str = "pvault";
+pub(crate) const DEFAULT_REMOTE_BIN: &str = "pvault";
 
 /// `pvault policy-stdio`: requires the daemon behind `admin.sock` to be
 /// the trusted, current binary, then relays whole control frames between
@@ -42,7 +42,7 @@ pub fn run_stdio(paths: &PvPaths) -> ! {
         )
     });
     match shim::verify_admin_peer(&stream, paths, &exe) {
-        Ok(PeerTrust::Trusted) => relay_stdio(stream),
+        Ok(PeerTrust::Trusted) => relay_stdio(stream, CONTROL_ONLY),
         Ok(PeerTrust::StaleBinary) => die(ErrorCode::DaemonStaleBinary, STALE_BINARY_MESSAGE),
         Err(e) => die(ErrorCode::AdminSocketUntrusted, &e.message),
     }

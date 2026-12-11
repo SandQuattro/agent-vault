@@ -12,7 +12,7 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -20,9 +20,11 @@ use base64::Engine as _;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::approver::engine::{
-    drain_stderr, ssh_args, ssh_program, validate_remote_bin, validate_ssh_target,
+    drain_stderr_sticky, ssh_args_extra, ssh_program, validate_remote_bin, validate_ssh_target,
 };
-use crate::ipc::frame::{parse_control, read_frame_blocking, write_control};
+use crate::ipc::frame::{
+    parse_control, read_frame_blocking, write_control, write_frame, FrameType,
+};
 use crate::ipc::proto::{client_id, ClientMsg, DaemonMsg, Role, PROTO_VERSION};
 use crate::paths::PvPaths;
 use crate::policy::edit::{apply_tool_edits, ToolEdit, MAX_TOOL_EDITS};
@@ -186,7 +188,49 @@ pub struct Conn {
     reply_deadline: Duration,
     socket: Option<UnixStream>,
     child: Option<Child>,
-    stderr: Option<Arc<Mutex<Option<String>>>>,
+    stderr: Option<Arc<StderrDiag>>,
+}
+
+/// The relay's (`ssh`'s) stderr diagnostics: the last (or sticky) line and
+/// whether the drainer has reached EOF.
+struct StderrDiag {
+    last: Mutex<Option<String>>,
+    done: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl StderrDiag {
+    fn new() -> Self {
+        Self {
+            last: Mutex::new(None),
+            done: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Marks the drainer finished and wakes every [`Self::settle`].
+    fn finish(&self) {
+        if let Ok(mut done) = self.done.lock() {
+            *done = true;
+        }
+        self.cv.notify_all();
+    }
+
+    /// Waits up to `max` for the drainer to record the relay's last words.
+    fn settle(&self, max: Duration) {
+        if let Ok(done) = self.done.lock() {
+            let _ = self.cv.wait_timeout_while(done, max, |d| !*d);
+        }
+    }
+
+    fn line(&self) -> Option<String> {
+        self.last.lock().ok().and_then(|g| g.clone())
+    }
+}
+
+/// Relay diagnostics that later stderr lines must not overwrite.
+fn is_diag_line(line: &str) -> bool {
+    line.contains("pvault: daemon_stale_binary:") || line.contains("unrecognized subcommand")
 }
 
 impl std::fmt::Debug for Conn {
@@ -245,11 +289,18 @@ impl Conn {
         })
     }
 
-    fn ssh(target: &str, remote_bin: &str, timing: ClientTiming) -> PvResult<Conn> {
+    /// `ssh … <target> <remote_bin> <remote_args…>` with the relay's stderr
+    /// drained into sticky diagnostics.
+    pub(crate) fn ssh(
+        target: &str,
+        remote_bin: &str,
+        remote_args: &[&str],
+        timing: ClientTiming,
+    ) -> PvResult<Conn> {
         validate_ssh_target(target)?;
         validate_remote_bin(remote_bin)?;
         let mut child = Command::new(ssh_program())
-            .args(ssh_args(target, remote_bin, "policy-stdio"))
+            .args(ssh_args_extra(target, remote_bin, remote_args))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -264,20 +315,18 @@ impl Conn {
             let _ = child.wait();
             return Err(PvError::new(ErrorCode::IoError, "ssh pipes unavailable"));
         };
-        let last = Arc::new(Mutex::new(None));
-        let drain_last = Arc::clone(&last);
-        let (settled_tx, settled_rx) = mpsc::channel::<()>();
+        let diag = Arc::new(StderrDiag::new());
+        let drain_diag = Arc::clone(&diag);
+        let read_diag = Arc::clone(&diag);
         let (tx, inbound) = mpsc::channel();
         let spawned = spawn_named("pvault-pe-ssh-stderr", move || {
-            drain_stderr(stderr, &drain_last);
-            drop(settled_tx);
+            drain_stderr_sticky(stderr, &drain_diag.last, is_diag_line);
+            drain_diag.finish();
         })
         .and_then(|()| {
             spawn_named("pvault-pe-ssh-read", move || {
                 // Let the drainer record ssh's last words first.
-                read_frames(stdout, &tx, || {
-                    let _ = settled_rx.recv_timeout(STDERR_SETTLE);
-                })
+                read_frames(stdout, &tx, || read_diag.settle(STDERR_SETTLE))
             })
         });
         if let Err(e) = spawned {
@@ -291,20 +340,20 @@ impl Conn {
             reply_deadline: timing.reply_deadline,
             socket: None,
             child: Some(child),
-            stderr: Some(last),
+            stderr: Some(diag),
         })
     }
 
-    /// A transport failure, described by `ssh`'s last stderr line if any.
+    /// A transport failure, described by `ssh`'s last (or sticky) stderr
+    /// line if any; the relay's `daemon_stale_binary` keeps its code.
     fn transport_error(&self, e: PvError) -> PvError {
         if !matches!(e.code, ErrorCode::DaemonUnreachable | ErrorCode::IoError) {
             return e;
         }
-        match self
-            .stderr
-            .as_ref()
-            .and_then(|s| s.lock().ok().and_then(|g| g.clone()))
-        {
+        match self.stderr.as_ref().and_then(|s| s.line()) {
+            Some(line) if line.starts_with("pvault: daemon_stale_binary:") => {
+                PvError::new(ErrorCode::DaemonStaleBinary, format!("ssh: {line}"))
+            }
             Some(line) => PvError::new(ErrorCode::DaemonUnreachable, format!("ssh: {line}")),
             None if e.code == ErrorCode::IoError => PvError::new(
                 ErrorCode::DaemonUnreachable,
@@ -314,26 +363,52 @@ impl Conn {
         }
     }
 
-    fn send(&mut self, msg: &ClientMsg) -> PvResult<()> {
+    /// A write failure: lets the relay's stderr settle first, so a fast
+    /// `BrokenPipe` still reports the relay's diagnostic.
+    fn write_error(&self, e: PvError) -> PvError {
+        if matches!(e.code, ErrorCode::DaemonUnreachable | ErrorCode::IoError) {
+            if let Some(d) = &self.stderr {
+                d.settle(STDERR_SETTLE);
+            }
+        }
+        self.transport_error(e)
+    }
+
+    /// Writes one control message.
+    pub(crate) fn send(&mut self, msg: &ClientMsg) -> PvResult<()> {
         let Some(w) = self.writer.as_mut() else {
             return Err(PvError::new(
                 ErrorCode::DaemonUnreachable,
                 "connection closed",
             ));
         };
-        write_control(w, msg).map_err(|e| self.transport_error(e))
+        write_control(w, msg).map_err(|e| self.write_error(e))
     }
 
-    fn recv(&mut self) -> PvResult<DaemonMsg> {
-        match self.inbound.recv_timeout(self.reply_deadline) {
+    /// Writes one `RootKey` frame (only after `ctl_unlock`).
+    pub(crate) fn send_root(&mut self, root: &[u8; 32]) -> PvResult<()> {
+        let Some(w) = self.writer.as_mut() else {
+            return Err(PvError::new(
+                ErrorCode::DaemonUnreachable,
+                "connection closed",
+            ));
+        };
+        write_frame(w, FrameType::RootKey, root).map_err(|e| self.write_error(e))
+    }
+
+    /// The next daemon message within the connection's reply deadline.
+    pub(crate) fn recv(&mut self) -> PvResult<DaemonMsg> {
+        self.recv_within(self.reply_deadline)
+    }
+
+    /// The next daemon message within `deadline`.
+    pub(crate) fn recv_within(&mut self, deadline: Duration) -> PvResult<DaemonMsg> {
+        match self.inbound.recv_timeout(deadline) {
             Ok(Ok(msg)) => Ok(msg),
             Ok(Err(e)) => Err(self.transport_error(e)),
             Err(RecvTimeoutError::Timeout) => Err(PvError::new(
                 ErrorCode::DaemonUnreachable,
-                format!(
-                    "no reply from daemon within {}s",
-                    self.reply_deadline.as_secs()
-                ),
+                format!("no reply from daemon within {}s", deadline.as_secs()),
             )),
             Err(RecvTimeoutError::Disconnected) => Err(self.transport_error(PvError::new(
                 ErrorCode::DaemonUnreachable,
@@ -412,7 +487,9 @@ pub fn open(transport: &Transport, timing: ClientTiming) -> PvResult<Conn> {
             }
             Conn::from_stream(stream, timing)?
         }
-        Transport::Ssh { target, remote_bin } => Conn::ssh(target, remote_bin, timing)?,
+        Transport::Ssh { target, remote_bin } => {
+            Conn::ssh(target, remote_bin, &["policy-stdio"], timing)?
+        }
     };
     hello(&mut conn)?;
     Ok(conn)
@@ -453,12 +530,21 @@ pub fn auth_init(conn: &mut Conn) -> Result<Challenge, ClientError> {
 /// Checks the challenge's KDF parameters before any derivation: the id
 /// must be supported by this build and, with a pin, match it exactly.
 pub fn check_kdf(ch: &Challenge, pin: Option<&KdfPin>) -> Result<KdfId, ClientError> {
-    let kdf = KdfId::from_byte(ch.kdf_id)?;
+    check_kdf_params(&ch.salt, ch.kdf_id, pin)
+}
+
+/// [`check_kdf`] on raw challenge values (shared with `ctl-client`).
+pub(crate) fn check_kdf_params(
+    salt: &[u8; 16],
+    kdf_id: u8,
+    pin: Option<&KdfPin>,
+) -> Result<KdfId, ClientError> {
+    let kdf = KdfId::from_byte(kdf_id)?;
     if let Some(pin) = pin {
-        if pin.salt != ch.salt || pin.kdf_id != ch.kdf_id {
+        if pin.salt != *salt || pin.kdf_id != kdf_id {
             return Err(ClientError::KdfPinMismatch {
-                salt: ch.salt,
-                kdf_id: ch.kdf_id,
+                salt: *salt,
+                kdf_id,
             });
         }
     }
@@ -770,15 +856,22 @@ fn invalid_command() -> PolicyClientEvent {
     PolicyClientEvent::error(ErrorCode::InvalidRequest.as_str(), INVALID_COMMAND)
 }
 
-/// Reads one line of at most [`MAX_COMMAND_LINE`] bytes into the caller's
-/// preallocated zeroized buffer (capacity `>= MAX_COMMAND_LINE + 1`, so
-/// `read_until` never reallocates and leaves unzeroized slices behind) and
-/// parses it; `None` at EOF or on a read error.
-fn read_command(r: &mut impl BufRead, buf: &mut Zeroizing<Vec<u8>>) -> Option<CmdItem> {
+/// Reads one line of at most `max_len` bytes (without its `\n`) into the
+/// caller's preallocated zeroized buffer (capacity `>= max_len + 1`, so
+/// `read_until` never reallocates and leaves unzeroized slices behind).
+///
+/// `None` at EOF or on a read error; `Some(true)` with the line in `buf`;
+/// `Some(false)` when the line is too long (`buf` is zeroized and the rest
+/// of the line is never read).
+pub(crate) fn read_bounded_line(
+    r: &mut impl BufRead,
+    buf: &mut Zeroizing<Vec<u8>>,
+    max_len: usize,
+) -> Option<bool> {
     buf.zeroize();
     let n = r
         .by_ref()
-        .take(MAX_COMMAND_LINE as u64 + 1)
+        .take(max_len as u64 + 1)
         .read_until(b'\n', buf)
         .ok()?;
     if n == 0 {
@@ -786,7 +879,17 @@ fn read_command(r: &mut impl BufRead, buf: &mut Zeroizing<Vec<u8>>) -> Option<Cm
     }
     if buf.last() == Some(&b'\n') {
         buf.pop();
-    } else if buf.len() > MAX_COMMAND_LINE {
+    } else if buf.len() > max_len {
+        buf.zeroize();
+        return Some(false);
+    }
+    Some(true)
+}
+
+/// Reads one line of at most [`MAX_COMMAND_LINE`] bytes (see
+/// [`read_bounded_line`]) and parses it; `None` at EOF or on a read error.
+fn read_command(r: &mut impl BufRead, buf: &mut Zeroizing<Vec<u8>>) -> Option<CmdItem> {
+    if !read_bounded_line(r, buf, MAX_COMMAND_LINE)? {
         // Every error is fatal: the rest of the line is never read.
         return Some(Err(invalid_command()));
     }
@@ -798,7 +901,7 @@ fn read_command(r: &mut impl BufRead, buf: &mut Zeroizing<Vec<u8>>) -> Option<Cm
 }
 
 /// Hex of the password into a zeroized buffer.
-fn decode_password_hex(s: &str) -> Option<Zeroizing<Vec<u8>>> {
+pub(crate) fn decode_password_hex(s: &str) -> Option<Zeroizing<Vec<u8>>> {
     fn nibble(c: u8) -> Option<u8> {
         match c {
             b'0'..=b'9' => Some(c - b'0'),
@@ -818,11 +921,16 @@ fn decode_password_hex(s: &str) -> Option<Zeroizing<Vec<u8>>> {
     Some(out)
 }
 
-/// Writes `ev` as one NDJSON line and flushes.
-fn emit(out: &mut impl Write, ev: &PolicyClientEvent) -> bool {
-    out.write_all(event_line(ev).as_bytes())
+/// Writes `line` verbatim (the caller includes the `\n`) and flushes.
+pub(crate) fn write_ndjson_line(out: &mut impl Write, line: &str) -> bool {
+    out.write_all(line.as_bytes())
         .and_then(|()| out.flush())
         .is_ok()
+}
+
+/// Writes `ev` as one NDJSON line and flushes.
+fn emit(out: &mut impl Write, ev: &PolicyClientEvent) -> bool {
+    write_ndjson_line(out, &event_line(ev))
 }
 
 /// Emits the fatal `error` event; the exit code is `1`.
@@ -1605,6 +1713,118 @@ mod tests {
             "{err}"
         );
         drop(b);
+    }
+
+    #[test]
+    fn read_bounded_line_limits() {
+        let max = 8;
+        let mut buf = Zeroizing::new(Vec::with_capacity(max + 1));
+        let mut r = std::io::Cursor::new(b"12345678\n123456789\nrest".to_vec());
+        assert_eq!(read_bounded_line(&mut r, &mut buf, max), Some(true));
+        assert_eq!(buf.as_slice(), b"12345678");
+        assert_eq!(read_bounded_line(&mut r, &mut buf, max), Some(false));
+        assert!(buf.is_empty());
+        let mut r = std::io::Cursor::new(b"last".to_vec());
+        assert_eq!(read_bounded_line(&mut r, &mut buf, max), Some(true));
+        assert_eq!(buf.as_slice(), b"last");
+        assert_eq!(read_bounded_line(&mut r, &mut buf, max), None);
+        let mut r = std::io::Cursor::new(Vec::new());
+        assert_eq!(read_bounded_line(&mut r, &mut buf, max), None);
+    }
+
+    #[test]
+    fn write_ndjson_line_verbatim_and_flushed() {
+        struct Sink {
+            data: Vec<u8>,
+            flushed: usize,
+        }
+        impl Write for Sink {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.data.extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushed = self.data.len();
+                Ok(())
+            }
+        }
+        let mut sink = Sink {
+            data: Vec::new(),
+            flushed: 0,
+        };
+        assert!(write_ndjson_line(&mut sink, "{\"event\":\"ready\"}\n"));
+        assert_eq!(sink.data, b"{\"event\":\"ready\"}\n");
+        assert_eq!(sink.flushed, sink.data.len());
+    }
+
+    #[test]
+    fn check_kdf_params_matches_check_kdf() {
+        let ch = Challenge {
+            nonce_s: [0; 32],
+            salt: SALT,
+            kdf_id: FAST,
+        };
+        assert_eq!(
+            check_kdf_params(&SALT, 0x07, None).unwrap_err(),
+            pv(ErrorCode::InvalidRequest, "unsupported kdf id 0x07")
+        );
+        let pin = KdfPin {
+            salt: [0; 16],
+            kdf_id: FAST,
+        };
+        let want = ClientError::KdfPinMismatch {
+            salt: SALT,
+            kdf_id: FAST,
+        };
+        assert_eq!(check_kdf_params(&SALT, FAST, Some(&pin)).unwrap_err(), want);
+        assert_eq!(check_kdf(&ch, Some(&pin)).unwrap_err(), want);
+        let ok = KdfPin {
+            salt: SALT,
+            kdf_id: FAST,
+        };
+        assert_eq!(
+            check_kdf_params(&SALT, FAST, Some(&ok)).unwrap(),
+            KdfId::FastTest
+        );
+        assert_eq!(check_kdf(&ch, None).unwrap(), KdfId::FastTest);
+    }
+
+    #[test]
+    fn recv_within_overrides_reply_deadline() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let mut conn = Conn::from_stream(a, timing()).unwrap();
+        let start = Instant::now();
+        let err = conn.recv_within(Duration::from_millis(50)).unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(err.code, ErrorCode::DaemonUnreachable);
+        assert_eq!(err.message, "no reply from daemon within 0s");
+        drop(b);
+    }
+
+    #[test]
+    fn transport_error_maps_stale_binary_line() {
+        let conn_with = |line: &str| {
+            let (a, b) = UnixStream::pair().unwrap();
+            let mut conn = Conn::from_stream(a, timing()).unwrap();
+            let diag = StderrDiag::new();
+            *diag.last.lock().unwrap() = Some(line.to_owned());
+            diag.finish();
+            conn.stderr = Some(Arc::new(diag));
+            (conn, b)
+        };
+        let lost = || PvError::new(ErrorCode::DaemonUnreachable, "connection closed");
+        let stale = "pvault: daemon_stale_binary: daemon is running an older build; run pvault daemon --stop";
+        let (conn, _b) = conn_with(stale);
+        let err = conn.transport_error(lost());
+        assert_eq!(err.code, ErrorCode::DaemonStaleBinary);
+        assert_eq!(err.message, format!("ssh: {stale}"));
+        let (conn, _b) = conn_with("ssh: connect to host");
+        let err = conn.transport_error(lost());
+        assert_eq!(err.code, ErrorCode::DaemonUnreachable);
+        assert_eq!(err.message, "ssh: ssh: connect to host");
+        assert!(is_diag_line(stale));
+        assert!(is_diag_line("error: unrecognized subcommand 'ctl-stdio'"));
+        assert!(!is_diag_line("ssh: connect to host"));
     }
 
     #[test]

@@ -1115,3 +1115,597 @@ fn ctl_ops_audit_verify_detects_tampered_line() {
         other => panic!("expected audit_verify, got {other:?}"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// `pvault ctl-stdio [--control-only]`.
+// ---------------------------------------------------------------------------
+
+const CONTROL_ONLY_WARNING: &str =
+    "pvault: warning: the running daemon is a different pvault binary; relaying control frames only";
+
+fn spawn_ctl_stdio(root: &TestRoot, exe: &Path, control_only: bool) -> Child {
+    let mut cmd = pvault_at(root, exe);
+    cmd.arg("ctl-stdio");
+    if control_only {
+        cmd.arg("--control-only");
+    }
+    spawn_retry(
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+}
+
+/// A daemon running from copy A of the binary (initialized `root`); the
+/// test gets copy B's path (a different, "newer" `pvault`).
+fn stale_daemon(root: &TestRoot) -> (tempfile::TempDir, PathBuf, DaemonGuard) {
+    let bins = tempfile::Builder::new()
+        .prefix("pvbin")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let bin_a = copy_binary(&bins.path().join("a"));
+    let bin_b = copy_binary(&bins.path().join("b"));
+    let mut cmd = pvault_at(root, &bin_a);
+    cmd.arg("daemon")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let child = spawn_retry(&mut cmd);
+    let admin_sock = root.paths().admin_sock();
+    let guard = DaemonGuard {
+        child: Some(child),
+        admin_sock: admin_sock.clone(),
+    };
+    assert!(
+        wait_until(Duration::from_secs(15), || Conn::hello(
+            &admin_sock,
+            Role::Admin
+        )
+        .is_ok()),
+        "daemon A did not come up"
+    );
+    (bins, bin_b, guard)
+}
+
+/// Waits for the relay to exit; returns its exit code, stderr and stdout.
+fn relay_exit(child: &mut Child) -> (Option<i32>, String, Vec<u8>) {
+    let status = wait_with_timeout(child, Duration::from_secs(10)).expect("relay hung");
+    let err = child_stderr(child);
+    let mut out = Vec::new();
+    child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+    (status.code(), err, out)
+}
+
+#[test]
+fn ctl_stdio_rejects_secret_in_and_stdin_frames() {
+    let (root, _d) = running();
+    for ty in [FrameType::SecretIn, FrameType::Stdin] {
+        let mut child = spawn_ctl_stdio(&root, Path::new(BIN), false);
+        let mut w = child.stdin.take().unwrap();
+        write_frame(&mut w, ty, b"not forwarded").unwrap();
+        let (code, err, out) = relay_exit(&mut child);
+        assert_eq!(code, Some(1), "{ty:?}: {err}");
+        assert!(err.contains("pvault: protocol_violation: "), "{err}");
+        assert!(!err.contains("not forwarded"), "{err}");
+        assert!(out.is_empty(), "{ty:?}");
+        drop(w);
+    }
+}
+
+#[test]
+fn ctl_stdio_relays_root_key_to_trusted_daemon() {
+    let (root, _d) = running();
+    lock(&root);
+    let mut child = spawn_ctl_stdio(&root, Path::new(BIN), false);
+    let mut w = child.stdin.take().unwrap();
+    let mut r = child.stdout.take().unwrap();
+    write_control(&mut w, &hello_msg(Role::Admin)).unwrap();
+    assert!(matches!(recv_over(&mut r), DaemonMsg::HelloOk { proto: 1 }));
+    write_control(&mut w, &ClientMsg::CtlAuthInit).unwrap();
+    let ch = match recv_over(&mut r) {
+        DaemonMsg::CtlChallenge {
+            nonce_s,
+            salt,
+            kdf_id,
+            locked,
+        } => CtlCh {
+            nonce_s: hex_decode::<32>(&nonce_s).unwrap(),
+            salt: hex_decode::<16>(&salt).unwrap(),
+            kdf_id,
+            locked,
+        },
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(ch.locked);
+    let root_key = ch.root_key(PASSWORD);
+    let k_auth = derive_keys(&root_key).k_auth;
+    let mac = ctl_unlock_client_mac(&k_auth, &ch.nonce_s, &UNLOCK_NONCE_C, 600);
+    write_control(
+        &mut w,
+        &ClientMsg::CtlUnlock {
+            nonce_c: hex_lower(&UNLOCK_NONCE_C),
+            client_mac: hex_lower(&mac),
+            ttl_secs: 600,
+        },
+    )
+    .unwrap();
+    write_frame(&mut w, FrameType::RootKey, root_key.as_bytes()).unwrap();
+    match recv_over(&mut r) {
+        DaemonMsg::CtlUnlockOk {
+            server_mac,
+            ttl_secs,
+        } => assert_eq!(
+            server_mac,
+            hex_lower(&ctl_unlock_server_mac(
+                &k_auth,
+                &ch.nonce_s,
+                &UNLOCK_NONCE_C,
+                ttl_secs
+            ))
+        ),
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(!is_locked(&root));
+    drop(w);
+    let status = wait_with_timeout(&mut child, Duration::from_secs(5)).expect("relay hung");
+    let err = child_stderr(&mut child);
+    assert_eq!(status.code(), Some(0), "{err}");
+}
+
+#[test]
+fn ctl_stdio_stale_binary_exits_daemon_stale_binary() {
+    let root = TestRoot::new();
+    init_fast(&root);
+    let (_bins, bin_b, _d) = stale_daemon(&root);
+    let mut relay = spawn_ctl_stdio(&root, &bin_b, false);
+    let (code, err, out) = relay_exit(&mut relay);
+    assert_eq!(code, Some(1), "{err}");
+    assert_eq!(
+        err,
+        "pvault: daemon_stale_binary: daemon is running an older build; run pvault daemon --stop\n"
+    );
+    assert!(out.is_empty());
+}
+
+#[test]
+fn ctl_stdio_control_only_stale_relays_lock_with_warning() {
+    let root = TestRoot::new();
+    init_fast(&root);
+    let (_bins, bin_b, _d) = stale_daemon(&root);
+    drop(unlock(&root));
+    assert!(!is_locked(&root));
+    let mut child = spawn_ctl_stdio(&root, &bin_b, true);
+    let mut w = child.stdin.take().unwrap();
+    let mut r = child.stdout.take().unwrap();
+    write_control(&mut w, &hello_msg(Role::Admin)).unwrap();
+    assert!(matches!(recv_over(&mut r), DaemonMsg::HelloOk { proto: 1 }));
+    write_control(&mut w, &ClientMsg::Lock).unwrap();
+    assert!(matches!(recv_over(&mut r), DaemonMsg::Ok));
+    assert!(is_locked(&root));
+    drop(w);
+    let status = wait_with_timeout(&mut child, Duration::from_secs(5)).expect("relay hung");
+    let err = child_stderr(&mut child);
+    assert_eq!(status.code(), Some(0), "{err}");
+    assert!(err.starts_with(CONTROL_ONLY_WARNING), "{err}");
+}
+
+#[test]
+fn ctl_stdio_control_only_rejects_root_key() {
+    let (root, _d) = running();
+    let mut child = spawn_ctl_stdio(&root, Path::new(BIN), true);
+    let mut w = child.stdin.take().unwrap();
+    write_frame(&mut w, FrameType::RootKey, &[7u8; 32]).unwrap();
+    let (code, err, out) = relay_exit(&mut child);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("pvault: protocol_violation: "), "{err}");
+    assert!(out.is_empty());
+    drop(w);
+}
+
+// ---------------------------------------------------------------------------
+// Golden NDJSON fixture.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn swift_fixture_matches_ctl_client_ndjson() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let rust_fixture = manifest_dir.join("tests/fixtures/ctl-client.ndjson");
+    let swift_fixture =
+        manifest_dir.join("../macos/Tests/PvaultMenuBarTests/Fixtures/ctl-client.ndjson");
+    let rust_bytes = std::fs::read(&rust_fixture)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", rust_fixture.display()));
+    let swift_bytes = std::fs::read(&swift_fixture)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", swift_fixture.display()));
+    assert!(!rust_bytes.is_empty());
+    assert!(
+        swift_bytes == rust_bytes,
+        "{} differs from {}",
+        swift_fixture.display(),
+        rust_fixture.display()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// `pvault ctl-client` with the local transport.
+// ---------------------------------------------------------------------------
+
+/// A running `pvault ctl-client`: its stdin and a channel of the NDJSON
+/// events it prints.
+struct CtlClientProc {
+    child: Child,
+    stdin: Option<std::process::ChildStdin>,
+    events: std::sync::mpsc::Receiver<serde_json::Value>,
+}
+
+impl CtlClientProc {
+    fn spawn(root: &TestRoot, args: &[&str], env: &[(&str, &str)]) -> Self {
+        Self::spawn_at(root, Path::new(BIN), args, env)
+    }
+
+    fn spawn_at(root: &TestRoot, exe: &Path, args: &[&str], env: &[(&str, &str)]) -> Self {
+        let mut cmd = pvault_at(root, exe);
+        cmd.arg("ctl-client")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let mut child = spawn_retry(&mut cmd);
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, events) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                let v: serde_json::Value = serde_json::from_str(&line)
+                    .unwrap_or_else(|e| panic!("stdout line is not JSON ({e}): {line}"));
+                if tx.send(v).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            stdin,
+            events,
+        }
+    }
+
+    fn send(&mut self, line: &str) {
+        let w = self.stdin.as_mut().unwrap();
+        w.write_all(line.as_bytes()).unwrap();
+        w.write_all(b"\n").unwrap();
+        w.flush().unwrap();
+    }
+
+    /// The next event.
+    #[track_caller]
+    fn next(&self) -> serde_json::Value {
+        self.events
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|e| panic!("no event: {e}"))
+    }
+
+    /// Closes stdin and waits for exit; returns the exit code and stderr.
+    /// No further events may follow.
+    fn finish(mut self) -> (i32, String) {
+        drop(self.stdin.take());
+        let status = wait_with_timeout(&mut self.child, Duration::from_secs(15))
+            .expect("ctl-client did not exit");
+        let err = child_stderr(&mut self.child);
+        let rest: Vec<_> = self.events.iter().collect();
+        assert!(rest.is_empty(), "unexpected events {rest:?}");
+        (status.code().expect("exit code"), err)
+    }
+}
+
+fn hex(s: &str) -> String {
+    hex_lower(s.as_bytes())
+}
+
+/// The next event must be of kind `kind`.
+#[track_caller]
+fn expect_event(c: &CtlClientProc, kind: &str) -> serde_json::Value {
+    let v = c.next();
+    assert_eq!(v["event"], kind, "{v}");
+    v
+}
+
+/// The next event must be `error{code}`.
+#[track_caller]
+fn expect_ctl_client_error(c: &CtlClientProc, code: &str) -> serde_json::Value {
+    let v = expect_event(c, "error");
+    assert_eq!(v["code"], code, "{v}");
+    v
+}
+
+fn init_line(password: &str) -> String {
+    format!(
+        "{{\"cmd\":\"init\",\"password_hex\":\"{}\"}}",
+        hex(password)
+    )
+}
+
+fn unlock_line(password: &str, ttl_secs: u64) -> String {
+    format!(
+        "{{\"cmd\":\"unlock\",\"password_hex\":\"{}\",\"ttl_secs\":{ttl_secs}}}",
+        hex(password)
+    )
+}
+
+/// `kdf` then `ready{session}`; returns the `kdf` event.
+#[track_caller]
+fn expect_session_ready(c: &CtlClientProc) -> serde_json::Value {
+    let kdf = expect_event(c, "kdf");
+    assert_eq!(kdf["locked"], false, "{kdf}");
+    let ready = expect_event(c, "ready");
+    assert_eq!(ready["auth"], "session", "{ready}");
+    kdf
+}
+
+#[test]
+fn ctl_client_plain_status_and_lock() {
+    let (root, _d) = running();
+    let mut c = CtlClientProc::spawn(&root, &[], &[]);
+    c.send(r#"{"cmd":"init"}"#);
+    assert_eq!(expect_event(&c, "ready")["auth"], "none");
+    c.send(r#"{"cmd":"status"}"#);
+    let st = expect_event(&c, "status");
+    assert_eq!(st["authenticated"], false, "{st}");
+    assert_eq!(st["status"]["locked"], false, "{st}");
+    c.send(r#"{"cmd":"lock"}"#);
+    let locked = expect_event(&c, "locked");
+    assert_eq!(locked["status"]["locked"], true, "{locked}");
+    let (code, err) = c.finish();
+    assert_eq!(code, 0, "{err}");
+    assert!(is_locked(&root));
+}
+
+#[test]
+fn ctl_client_session_extend_tail_verify() {
+    let (root, _d) = running();
+    let mut c = CtlClientProc::spawn(&root, &[], &[]);
+    c.send(&init_line(PASSWORD));
+    let kdf = expect_session_ready(&c);
+    assert_eq!(kdf["kdf_id"], 254);
+    assert_eq!(kdf["salt"].as_str().unwrap().len(), 32);
+
+    c.send(r#"{"cmd":"extend_ttl","ttl_secs":3600}"#);
+    let ext = expect_event(&c, "ttl_extended");
+    assert_eq!(ext["ttl_secs"], 3600, "{ext}");
+    assert_eq!(ext["status"]["locked"], false, "{ext}");
+
+    c.send(r#"{"cmd":"audit_tail","n":50}"#);
+    let tail = expect_event(&c, "audit_tail");
+    assert_eq!(tail["requested"], 50);
+    let lines = tail["lines"].as_array().unwrap();
+    assert!(!lines.is_empty());
+    for line in lines {
+        let v: serde_json::Value = serde_json::from_str(line.as_str().unwrap()).unwrap();
+        assert!(v.get("event").is_some(), "{v}");
+    }
+
+    c.send(r#"{"cmd":"audit_verify"}"#);
+    let verify = expect_event(&c, "audit_verify");
+    assert_eq!(verify["ok"], true, "{verify}");
+
+    c.send(r#"{"cmd":"status"}"#);
+    let st = expect_event(&c, "status");
+    assert_eq!(st["authenticated"], true, "{st}");
+    assert!(st["status"]["session_ttl_cap_secs"].is_u64(), "{st}");
+    let (code, err) = c.finish();
+    assert_eq!(code, 0, "{err}");
+}
+
+#[test]
+fn ctl_client_unlock_locked_vault() {
+    let (root, _d) = running();
+    lock(&root);
+    let mut c = CtlClientProc::spawn(&root, &[], &[]);
+    c.send(&unlock_line(PASSWORD, 3600));
+    let kdf = expect_event(&c, "kdf");
+    assert_eq!(kdf["locked"], true, "{kdf}");
+    let unlocked = expect_event(&c, "unlocked");
+    assert_eq!(unlocked["ttl_secs"], 3600, "{unlocked}");
+    assert_eq!(unlocked["status"]["locked"], false, "{unlocked}");
+    c.send(r#"{"cmd":"status"}"#);
+    let st = expect_event(&c, "status");
+    assert_eq!(st["authenticated"], false, "{st}");
+    assert_eq!(st["status"]["locked"], false, "{st}");
+    let (code, err) = c.finish();
+    assert_eq!(code, 0, "{err}");
+    assert!(!is_locked(&root));
+    let last = events(&root, "unlock").pop().expect("unlock entry");
+    assert_eq!(last["socket"], "admin:ctl", "{last}");
+}
+
+#[test]
+fn ctl_client_unlock_already_unlocked_sends_no_root() {
+    let (root, _d) = running();
+    let unlocks = events(&root, "unlock").len();
+    let ctl_auths = events(&root, "ctl_auth").len();
+    let mut c = CtlClientProc::spawn(&root, &[], &[]);
+    c.send(&unlock_line(PASSWORD, 3600));
+    let kdf = expect_event(&c, "kdf");
+    assert_eq!(kdf["locked"], false, "{kdf}");
+    let already = expect_event(&c, "already_unlocked");
+    assert_eq!(already["status"]["locked"], false, "{already}");
+    let auths = events(&root, "ctl_auth");
+    assert_eq!(auths.len(), ctl_auths + 1, "{auths:?}");
+    assert_eq!(auths.last().unwrap()["decision"], "allowed");
+    assert_eq!(events(&root, "unlock").len(), unlocks);
+    c.send(r#"{"cmd":"lock"}"#);
+    let err = expect_ctl_client_error(&c, "invalid_request");
+    assert_eq!(err["message"], "command not allowed in this mode");
+    let (code, stderr) = c.finish();
+    assert_eq!(code, 1, "{stderr}");
+    assert!(!is_locked(&root));
+}
+
+#[test]
+fn ctl_client_init_password_on_locked_vault_is_vault_locked_without_ctl_auth() {
+    let (root, _d) = running();
+    lock(&root);
+    let mut c = CtlClientProc::spawn(&root, &[], &[]);
+    c.send(&init_line(PASSWORD));
+    let kdf = expect_event(&c, "kdf");
+    assert_eq!(kdf["locked"], true, "{kdf}");
+    expect_ctl_client_error(&c, "vault_locked");
+    let (code, stderr) = c.finish();
+    assert_eq!(code, 1, "{stderr}");
+    assert!(events(&root, "ctl_auth").is_empty());
+}
+
+#[test]
+fn ctl_client_kdf_pin_mismatch_exits_1_before_auth() {
+    let (root, _d) = running();
+    let pin = format!("{}:254", "0".repeat(32));
+    let mut c = CtlClientProc::spawn(&root, &["--kdf-pin", &pin], &[]);
+    c.send(&init_line(PASSWORD));
+    let kdf = expect_event(&c, "kdf");
+    let err = expect_ctl_client_error(&c, "kdf_pin_mismatch");
+    assert_eq!(err["salt"], kdf["salt"]);
+    assert_ne!(err["salt"], "0".repeat(32));
+    assert_eq!(err["kdf_id"], 254);
+    let (code, stderr) = c.finish();
+    assert_eq!(code, 1, "{stderr}");
+    assert!(events(&root, "ctl_auth").is_empty());
+}
+
+#[test]
+fn ctl_client_wrong_password_session_auth_failed() {
+    let (root, _d) = running();
+    let mut c = CtlClientProc::spawn(&root, &[], &[]);
+    c.send(&init_line("not the password"));
+    expect_event(&c, "kdf");
+    let err = expect_ctl_client_error(&c, "auth_failed");
+    assert_eq!(err["message"], "control authentication failed");
+    let (code, stderr) = c.finish();
+    assert_eq!(code, 1, "{stderr}");
+    let auths = events(&root, "ctl_auth");
+    assert_eq!(auths.len(), 1, "{auths:?}");
+    assert_eq!(auths[0]["decision"], "denied");
+}
+
+#[test]
+fn ctl_client_wrong_password_unlock_wrong_password_or_tampered() {
+    let (root, _d) = running();
+    lock(&root);
+    let mut c = CtlClientProc::spawn(&root, &[], &[]);
+    c.send(&unlock_line("not the password", 3600));
+    assert_eq!(expect_event(&c, "kdf")["locked"], true);
+    expect_ctl_client_error(&c, "wrong_password_or_tampered");
+    let (code, stderr) = c.finish();
+    assert_eq!(code, 1, "{stderr}");
+    assert!(is_locked(&root));
+}
+
+#[test]
+fn ctl_client_keepalive_survives_idle() {
+    let root = TestRoot::new();
+    init_fast(&root);
+    let _d = start_daemon_with_env(&root, &[("PVAULT_TEST_FRAME_TIMEOUT_MS", "500")]);
+    drop(unlock(&root));
+    let mut c = CtlClientProc::spawn(&root, &[], &[("PVAULT_TEST_PE_KEEPALIVE_MS", "150")]);
+    c.send(&init_line(PASSWORD));
+    expect_session_ready(&c);
+    std::thread::sleep(Duration::from_secs(2));
+    c.send(r#"{"cmd":"status"}"#);
+    let st = expect_event(&c, "status");
+    assert_eq!(st["authenticated"], true, "{st}");
+    let (code, stderr) = c.finish();
+    assert_eq!(code, 0, "{stderr}");
+}
+
+#[test]
+fn ctl_client_session_expired() {
+    let (root, _d) = running();
+    let mut c = CtlClientProc::spawn(&root, &[], &[("PVAULT_TEST_PE_SESSION_MAX_MS", "200")]);
+    c.send(&init_line(PASSWORD));
+    expect_session_ready(&c);
+    std::thread::sleep(Duration::from_secs(1));
+    let err = expect_ctl_client_error(&c, "session_expired");
+    assert_eq!(err["message"], "control session expired");
+    let (code, stderr) = c.finish();
+    assert_eq!(code, 1, "{stderr}");
+}
+
+#[test]
+fn ctl_client_first_command_must_be_init_or_unlock() {
+    let root = TestRoot::new();
+    init_fast(&root);
+    let mut c = CtlClientProc::spawn(&root, &[], &[]);
+    c.send(r#"{"cmd":"status"}"#);
+    let err = expect_ctl_client_error(&c, "invalid_request");
+    assert_eq!(err["message"], "first command must be init or unlock");
+    let (code, stderr) = c.finish();
+    assert_eq!(code, 1, "{stderr}");
+}
+
+#[test]
+fn ctl_client_command_outside_mode_invalid_request() {
+    let (root, _d) = running();
+    let mut c = CtlClientProc::spawn(&root, &[], &[]);
+    c.send(r#"{"cmd":"init"}"#);
+    assert_eq!(expect_event(&c, "ready")["auth"], "none");
+    c.send(r#"{"cmd":"extend_ttl","ttl_secs":60}"#);
+    let err = expect_ctl_client_error(&c, "invalid_request");
+    assert_eq!(err["message"], "command not allowed in this mode");
+    let (code, stderr) = c.finish();
+    assert_eq!(code, 1, "{stderr}");
+}
+
+#[test]
+fn ctl_client_stdin_eof_exits_0() {
+    let (root, _d) = running();
+    // EOF before any command.
+    let c = CtlClientProc::spawn(&root, &[], &[]);
+    let (code, stderr) = c.finish();
+    assert_eq!(code, 0, "{stderr}");
+    // EOF after `ready{none}`.
+    let mut c = CtlClientProc::spawn(&root, &[], &[]);
+    c.send(r#"{"cmd":"init"}"#);
+    expect_event(&c, "ready");
+    let (code, stderr) = c.finish();
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    // EOF after `ready{session}`.
+    let mut c = CtlClientProc::spawn(&root, &[], &[]);
+    c.send(&init_line(PASSWORD));
+    expect_session_ready(&c);
+    let (code, stderr) = c.finish();
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+}
+
+#[test]
+fn ctl_client_stale_daemon_plain_ok_unlock_refused() {
+    let root = TestRoot::new();
+    init_fast(&root);
+    let (_bins, bin_b, _d) = stale_daemon(&root);
+
+    let mut c = CtlClientProc::spawn_at(&root, &bin_b, &[], &[]);
+    c.send(r#"{"cmd":"init"}"#);
+    assert_eq!(expect_event(&c, "ready")["auth"], "none");
+    c.send(r#"{"cmd":"status"}"#);
+    let st = expect_event(&c, "status");
+    assert_eq!(st["authenticated"], false, "{st}");
+    let (code, stderr) = c.finish();
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stderr.contains(CONTROL_ONLY_WARNING), "{stderr}");
+
+    let mut c = CtlClientProc::spawn_at(&root, &bin_b, &[], &[]);
+    c.send(&unlock_line(PASSWORD, 3600));
+    // No `kdf` event: refused before any challenge or derivation.
+    let err = expect_ctl_client_error(&c, "daemon_stale_binary");
+    assert_eq!(
+        err["message"],
+        "daemon is running an older build; run pvault daemon --stop"
+    );
+    let (code, stderr) = c.finish();
+    assert_eq!(code, 1, "{stderr}");
+    assert!(is_locked(&root));
+}
