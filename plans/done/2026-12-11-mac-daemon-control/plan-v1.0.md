@@ -1,7 +1,7 @@
 # macOS Daemon Control Implementation Plan v1.0
 
 **Date:** 2026-12-11
-**Status:** in-progress
+**Status:** done
 **Spec:** ./spec.md
 **Goal:** Let an operator see vault status, lock, unlock, extend the TTL and read or verify the audit log from `PvaultMenuBar.app`. A scoped, MAC-protected control session on `admin.sock` never sets `AdminConn::authenticated` and sends `ROOT` only on an explicit Unlock.
 **Architecture:** P1 adds a control session to `pvaultd`'s existing `admin.sock` (`ctl_*` messages, `PNAVCTRL-*` BLAKE3 MACs under a per-session `K_sess`, strict `seq`, bounded `audit_tail` / `audit_verify` replies), a separate `ctl_unlock` path that shares one unlock core with `auth_unlock`, the relays `pvault ctl-stdio [--control-only]` and the Mac helper `pvault ctl-client` (NDJSON). P2 adds the popover Vault strip (`VaultControlModel`), a shared `PasswordCache` with a `wipes` subject, the secure-window wipe rule, Touch ID and KDF-pin wiring and new prompt texts. P3 adds the native Audit window (`AuditViewerModel`, filters, Verify Chain banner).
