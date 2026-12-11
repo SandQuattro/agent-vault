@@ -299,7 +299,7 @@ final class VaultControlModel: ObservableObject {
         return pendingCount()
     }
 
-    /// `"● Unlocked · TTL 7h 42m · cap 24h 0m · 1 pending"`, `"● Locked · 0 pending"` or
+    /// `"● Unlocked · TTL 7h 42m · cap 24h · 1 pending"`, `"● Locked · 0 pending"` or
     /// `"Status unknown"`.
     var statusLine: String {
         guard let locked = displayedLocked else {

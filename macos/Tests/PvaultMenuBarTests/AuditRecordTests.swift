@@ -36,6 +36,9 @@ final class AuditRecordTests: XCTestCase {
 
     private func verifyResult(
         ok: Bool,
+        files: Int = 2,
+        entries: UInt64 = 12345,
+        checkpoints: UInt64 = 41,
         warnings: [String] = [],
         error: String? = nil,
         infoTruncated: Bool = false,
@@ -43,9 +46,9 @@ final class AuditRecordTests: XCTestCase {
     ) -> VerifyResult {
         VerifyResult(
             ok: ok,
-            files: 2,
-            entries: 12345,
-            checkpoints: 41,
+            files: files,
+            entries: entries,
+            checkpoints: checkpoints,
             info: [],
             warnings: warnings,
             error: error,
@@ -185,6 +188,9 @@ final class AuditRecordTests: XCTestCase {
         let ok = AuditBanner.verify(verifyResult(ok: true), at: at)
         XCTAssertTrue(ok.ok)
         XCTAssertEqual(ok.text, "Chain OK \u{00B7} 12345 entries \u{00B7} 2 files \u{00B7} 41 checkpoints \u{00B7} verified 14:05")
+
+        let single = AuditBanner.verify(verifyResult(ok: true, files: 1, entries: 1, checkpoints: 1), at: at)
+        XCTAssertEqual(single.text, "Chain OK \u{00B7} 1 entry \u{00B7} 1 file \u{00B7} 1 checkpoint \u{00B7} verified 14:05")
 
         let failed = AuditBanner.verify(
             verifyResult(ok: false, warnings: ["entry 17: bad mac", "entry 18: bad prev"], error: "chain broken at seq 17"),
