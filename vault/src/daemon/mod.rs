@@ -9,6 +9,7 @@ pub mod admin;
 pub mod agent;
 pub mod approval;
 pub mod approver;
+pub mod ctl;
 pub mod exec;
 pub mod notify;
 pub mod policy_edit;
