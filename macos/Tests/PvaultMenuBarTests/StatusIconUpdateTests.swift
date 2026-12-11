@@ -40,7 +40,8 @@ final class StatusIconUpdateTests: XCTestCase {
             settings: AppSettings(defaults: defaults),
             keychain: KeychainStore(),
             engine: EngineController(),
-            notifications: NotificationManager()
+            notifications: NotificationManager(),
+            passwordCache: PasswordCache()
         )
         var seenCounts: [Int] = []
         model.onStatusAppearanceChanged = { [weak model] in
