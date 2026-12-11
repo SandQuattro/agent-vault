@@ -1254,6 +1254,7 @@ mod tests {
             signer_fingerprint: None,
             generation: None,
             daemon_pid: 1,
+            session_ttl_cap_secs: None,
         }
     }
 

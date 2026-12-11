@@ -485,7 +485,7 @@ impl AdminConn<'_> {
             // An active policy-edit session reaches only `policy_edit`.
             msg if self.policy_edit.is_some() => self.pe_session_dispatch(w, msg),
             ClientMsg::Status => {
-                write_control(w, &DaemonMsg::StatusReply(self.shared.status_info()))?;
+                write_control(w, &DaemonMsg::StatusReply(self.shared.admin_status_info()))?;
                 Ok(Flow::Continue)
             }
             ClientMsg::Lock => {

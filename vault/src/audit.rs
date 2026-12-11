@@ -59,7 +59,7 @@ macro_rules! audit_events {
 
         impl AuditEvent {
             /// Every event, in declaration order.
-            pub const ALL: [AuditEvent; 26] = [$(AuditEvent::$variant,)+];
+            pub const ALL: [AuditEvent; 27] = [$(AuditEvent::$variant,)+];
 
             /// The stable wire string (identical to the serde form).
             pub fn as_str(&self) -> &'static str {
@@ -98,6 +98,7 @@ audit_events! {
     ApproverAuth => "approver_auth",
     ApproverResolve => "approver_resolve",
     PolicyEditAuth => "policy_edit_auth",
+    CtlAuth => "ctl_auth",
 }
 
 impl AuditEvent {
@@ -987,13 +988,13 @@ fn escape_line(line: &str) -> String {
     out
 }
 
-/// The last `n` complete lines across rotated files and `audit.log`, oldest
-/// first, each escaped for terminal display. A torn trailing line is skipped.
-pub fn tail_lines(pvault_home: &Path, n: usize) -> PvResult<Vec<String>> {
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-    let mut out: Vec<String> = Vec::new();
+/// Calls `visit` on every complete line across `audit.log` and the rotated
+/// files, newest first, until it returns `false`. A torn trailing line is
+/// skipped.
+fn walk_tail_newest_first(
+    pvault_home: &Path,
+    mut visit: impl FnMut(&[u8]) -> bool,
+) -> PvResult<()> {
     for path in list_audit_files(pvault_home)?.iter().rev() {
         let bytes = read_audit_file(path)?;
         let complete = match bytes.iter().rposition(|&b| b == b'\n') {
@@ -1001,20 +1002,109 @@ pub fn tail_lines(pvault_home: &Path, n: usize) -> PvResult<Vec<String>> {
             None => continue,
         };
         for line in complete.split(|&b| b == b'\n').rev() {
-            out.push(escape_line(&String::from_utf8_lossy(line)));
-            if out.len() == n {
-                out.reverse();
-                return Ok(out);
+            if !visit(line) {
+                return Ok(());
             }
         }
     }
+    Ok(())
+}
+
+/// The last `n` complete lines across rotated files and `audit.log`, oldest
+/// first, each escaped for terminal display. A torn trailing line is skipped.
+pub fn tail_lines(pvault_home: &Path, n: usize) -> PvResult<Vec<String>> {
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let mut out: Vec<String> = Vec::new();
+    walk_tail_newest_first(pvault_home, |line| {
+        out.push(escape_line(&String::from_utf8_lossy(line)));
+        out.len() < n
+    })?;
     out.reverse();
     Ok(out)
+}
+
+/// Raw (unescaped) audit lines returned by [`tail_raw`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawTail {
+    /// Lines oldest first, decoded with `String::from_utf8_lossy`.
+    pub lines: Vec<String>,
+    /// Ascending indices into `lines` of lines cut to `line_max` bytes.
+    pub cut: Vec<usize>,
+    /// Whether older lines were dropped to fit the byte budget.
+    pub truncated: bool,
+}
+
+/// Truncates `s` to the largest char boundary `<= max_bytes`. Returns
+/// whether anything was removed.
+pub(crate) fn truncate_at_char_boundary(s: &mut String, max_bytes: usize) -> bool {
+    if s.len() <= max_bytes {
+        return false;
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    true
+}
+
+/// The last `n` complete lines like [`tail_lines`], but raw: never escaped.
+/// A line above `line_max` bytes is cut on a char boundary and listed in
+/// `cut`. Each line costs its JSON string length plus one; the walk stops
+/// before the line that would push the total above `budget` and then sets
+/// `truncated`.
+pub fn tail_raw(pvault_home: &Path, n: usize, line_max: usize, budget: usize) -> PvResult<RawTail> {
+    let mut picked: Vec<(String, bool)> = Vec::new();
+    let mut truncated = false;
+    if n > 0 {
+        let mut used = 0usize;
+        let mut failure = None;
+        walk_tail_newest_first(pvault_home, |raw| {
+            let mut line = String::from_utf8_lossy(raw).into_owned();
+            let was_cut = truncate_at_char_boundary(&mut line, line_max);
+            let cost = match serde_json::to_string(&line) {
+                Ok(json) => json.len() + 1,
+                Err(e) => {
+                    failure = Some(unavailable(format!("cannot encode audit line: {e}")));
+                    return false;
+                }
+            };
+            match used.checked_add(cost) {
+                Some(total) if total <= budget => used = total,
+                _ => {
+                    truncated = true;
+                    return false;
+                }
+            }
+            picked.push((line, was_cut));
+            picked.len() < n
+        })?;
+        if let Some(e) = failure {
+            return Err(e);
+        }
+    }
+    picked.reverse();
+    let mut lines = Vec::with_capacity(picked.len());
+    let mut cut = Vec::new();
+    for (i, (line, was_cut)) in picked.into_iter().enumerate() {
+        if was_cut {
+            cut.push(i);
+        }
+        lines.push(line);
+    }
+    Ok(RawTail {
+        lines,
+        cut,
+        truncated,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ctl::wire::{CTL_AUDIT_LINES_BUDGET, CTL_AUDIT_LINE_MAX, CTL_MAX_AUDIT_TAIL};
     use crate::{hex_lower, ErrorCode};
     use std::fs;
     use std::io::Write;
@@ -1216,7 +1306,7 @@ mod tests {
 
     #[test]
     fn approver_events_have_wire_names() {
-        assert_eq!(AuditEvent::ALL.len(), 26);
+        assert_eq!(AuditEvent::ALL.len(), 27);
         assert_eq!(AuditEvent::ApproverAuth.as_str(), "approver_auth");
         assert_eq!(AuditEvent::ApproverResolve.as_str(), "approver_resolve");
         for e in AuditEvent::ALL {
@@ -1225,6 +1315,21 @@ mod tests {
                 format!("\"{}\"", e.as_str())
             );
         }
+    }
+
+    #[test]
+    fn ctl_auth_event_wire_name_and_mac_policy() {
+        assert_eq!(AuditEvent::CtlAuth.as_str(), "ctl_auth");
+        assert_eq!(
+            serde_json::to_string(&AuditEvent::CtlAuth).unwrap(),
+            "\"ctl_auth\""
+        );
+        assert!(!AuditEvent::CtlAuth.null_mac_allowed());
+        let i = AuditEvent::ALL
+            .iter()
+            .position(|e| *e == AuditEvent::CtlAuth)
+            .unwrap();
+        assert_eq!(AuditEvent::ALL[i - 1], AuditEvent::PolicyEditAuth);
     }
 
     #[test]
@@ -1810,6 +1915,160 @@ mod tests {
         let long = "x".repeat(600);
         fs::write(active(dir.path()), format!("{long}\n")).unwrap();
         assert_eq!(tail_lines(dir.path(), 1).unwrap(), vec![long]);
+    }
+
+    fn raw_tail(dir: &Path, n: usize, line_max: usize, budget: usize) -> RawTail {
+        tail_raw(dir, n, line_max, budget).unwrap()
+    }
+
+    #[test]
+    fn tail_raw_returns_unescaped_lines_oldest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            raw_tail(dir.path(), 5, 100, 1000),
+            RawTail {
+                lines: Vec::new(),
+                cut: Vec::new(),
+                truncated: false,
+            }
+        );
+        fs::write(dir.path().join(rotated_name(1, 2)), b"one \\ \"q\"\ntwo\n").unwrap();
+        fs::write(active(dir.path()), b"three \x1b[31mred\nfour\\x\n").unwrap();
+        let tail = raw_tail(dir.path(), 3, 100, 1000);
+        assert_eq!(
+            tail.lines,
+            vec![
+                "two".to_owned(),
+                "three \x1b[31mred".to_owned(),
+                "four\\x".to_owned()
+            ]
+        );
+        assert!(tail.cut.is_empty());
+        assert!(!tail.truncated);
+        let all = raw_tail(dir.path(), 100, 100, 1000);
+        assert_eq!(all.lines[0], "one \\ \"q\"");
+        assert_eq!(all.lines.len(), 4);
+        assert!(!all.truncated);
+    }
+
+    #[test]
+    fn tail_raw_cuts_long_lines_on_char_boundary_with_ascending_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        // '€' is 3 bytes at 9..12, straddling the 10-byte limit.
+        let long = format!("{}€tail", "a".repeat(9));
+        fs::write(active(dir.path()), format!("{long}\nshort\n{long}\n")).unwrap();
+        let tail = raw_tail(dir.path(), 10, 10, 10_000);
+        assert_eq!(tail.cut, vec![0, 2]);
+        assert_eq!(tail.lines.len(), 3);
+        assert_eq!(tail.lines[0], "a".repeat(9));
+        assert_eq!(tail.lines[1], "short");
+        assert_eq!(tail.lines[2], "a".repeat(9));
+        for line in &tail.lines {
+            assert!(line.len() <= 10);
+        }
+        assert!(!tail.truncated);
+        // Only the newest line requested: its index is 0.
+        let tail = raw_tail(dir.path(), 1, 10, 10_000);
+        assert_eq!(tail.cut, vec![0]);
+        assert_eq!(tail.lines.len(), 1);
+    }
+
+    #[test]
+    fn tail_raw_budget_stops_before_overflow_and_sets_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut text = String::new();
+        for i in 0..50 {
+            text.push_str(&format!("{i:03}{}\n", "x".repeat(97)));
+        }
+        fs::write(active(dir.path()), text).unwrap();
+        // Each line costs 100 + 2 quotes + 1 = 103; 9 × 103 = 927 <= 1000.
+        let tail = raw_tail(dir.path(), 500, CTL_AUDIT_LINE_MAX, 1000);
+        assert_eq!(tail.lines.len(), 9);
+        assert!(tail.truncated);
+        assert!(tail.cut.is_empty());
+        let first: Vec<String> = tail.lines.iter().map(|l| l[..3].to_owned()).collect();
+        let want: Vec<String> = (41..50).map(|i| format!("{i:03}")).collect();
+        assert_eq!(first, want);
+        // Exactly `n` lines within budget is not truncated.
+        let tail = raw_tail(dir.path(), 9, CTL_AUDIT_LINE_MAX, 1000);
+        assert_eq!(tail.lines.len(), 9);
+        assert!(!tail.truncated);
+    }
+
+    #[test]
+    fn tail_raw_max_control_line_fits_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = vec![0x01u8; CTL_AUDIT_LINE_MAX];
+        bytes.push(b'\n');
+        fs::write(active(dir.path()), &bytes).unwrap();
+        let tail = raw_tail(
+            dir.path(),
+            CTL_MAX_AUDIT_TAIL,
+            CTL_AUDIT_LINE_MAX,
+            CTL_AUDIT_LINES_BUDGET,
+        );
+        assert_eq!(tail.lines.len(), 1);
+        assert_eq!(tail.lines[0].len(), CTL_AUDIT_LINE_MAX);
+        assert!(tail.cut.is_empty());
+        assert!(!tail.truncated);
+    }
+
+    #[test]
+    fn tail_raw_skips_torn_trailing_line() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(active(dir.path()), b"one\ntwo\ntorn").unwrap();
+        let tail = raw_tail(dir.path(), 5, 100, 1000);
+        assert_eq!(tail.lines, vec!["one".to_owned(), "two".to_owned()]);
+        assert!(!tail.truncated);
+        fs::write(active(dir.path()), b"only torn").unwrap();
+        assert!(raw_tail(dir.path(), 5, 100, 1000).lines.is_empty());
+    }
+
+    #[test]
+    fn tail_raw_zero_n_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(active(dir.path()), b"one\ntwo\n").unwrap();
+        assert_eq!(
+            raw_tail(dir.path(), 0, 100, 1000),
+            RawTail {
+                lines: Vec::new(),
+                cut: Vec::new(),
+                truncated: false,
+            }
+        );
+    }
+
+    #[test]
+    fn tail_raw_short_log_is_not_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(active(dir.path()), b"a\nb\nc\n").unwrap();
+        let tail = raw_tail(dir.path(), 500, CTL_AUDIT_LINE_MAX, CTL_AUDIT_LINES_BUDGET);
+        assert_eq!(tail.lines, vec!["a", "b", "c"]);
+        assert!(tail.cut.is_empty());
+        assert!(!tail.truncated);
+    }
+
+    #[test]
+    fn truncate_at_char_boundary_cases() {
+        let mut s = "abcdef".to_owned();
+        assert!(truncate_at_char_boundary(&mut s, 4));
+        assert_eq!(s, "abcd");
+        // '€' (3 bytes) at 2..5: cutting at 3 or 4 backs off to 2.
+        for max in [3, 4] {
+            let mut s = "ab€c".to_owned();
+            assert!(truncate_at_char_boundary(&mut s, max));
+            assert_eq!(s, "ab");
+        }
+        let mut s = "ab€c".to_owned();
+        assert!(truncate_at_char_boundary(&mut s, 5));
+        assert_eq!(s, "ab€");
+        let mut s = "ab€c".to_owned();
+        assert!(!truncate_at_char_boundary(&mut s, 6));
+        assert!(!truncate_at_char_boundary(&mut s, 100));
+        assert_eq!(s, "ab€c");
+        let mut s = "€".to_owned();
+        assert!(truncate_at_char_boundary(&mut s, 0));
+        assert_eq!(s, "");
     }
 
     #[test]

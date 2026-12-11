@@ -1033,6 +1033,7 @@ mod tests {
             signer_fingerprint: None,
             generation: Some(1),
             daemon_pid: 1,
+            session_ttl_cap_secs: None,
         }
     }
 

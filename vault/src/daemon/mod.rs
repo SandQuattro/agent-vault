@@ -637,7 +637,6 @@ impl DaemonShared {
     /// [`Self::status_info`] for a caller already holding `state` (`state`
     /// is never re-locked) with an explicit pending-approval count.
     pub fn status_info_locked(&self, state: &VaultState, pending_approvals: u32) -> StatusInfo {
-        let daemon_pid = std::process::id();
         match state {
             VaultState::Locked => StatusInfo {
                 locked: true,
@@ -648,29 +647,65 @@ impl DaemonShared {
                 weak_password: None,
                 signer_fingerprint: None,
                 generation: None,
-                daemon_pid,
+                daemon_pid: std::process::id(),
+                session_ttl_cap_secs: None,
             },
-            VaultState::Unlocked(s) => StatusInfo {
-                locked: false,
-                ttl_remaining_secs: Some(
-                    s.deadline
-                        .saturating_duration_since(Instant::now())
-                        .as_secs(),
-                ),
-                mlock: s.mlock_state(),
-                pending_approvals,
-                kdf_id: Some(s.kdf_id.as_byte()),
-                weak_password: s
-                    .body
-                    .as_slice()
-                    .get(1)
-                    .map(|flags| flags & FLAG_WEAK_PASSWORD != 0),
-                signer_fingerprint: Some(format_fingerprint(
-                    &s.signing_key.public_key().fingerprint(),
-                )),
-                generation: Some(s.generation),
-                daemon_pid,
-            },
+            VaultState::Unlocked(s) => self.status_info_unlocked(s, pending_approvals),
+        }
+    }
+
+    /// The unlocked arm of [`Self::status_info_locked`]; never sets
+    /// `session_ttl_cap_secs`, so `approver.sock` replies keep their bytes.
+    pub(crate) fn status_info_unlocked(
+        &self,
+        st: &UnlockedState,
+        pending_approvals: u32,
+    ) -> StatusInfo {
+        StatusInfo {
+            locked: false,
+            ttl_remaining_secs: Some(
+                st.deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_secs(),
+            ),
+            mlock: st.mlock_state(),
+            pending_approvals,
+            kdf_id: Some(st.kdf_id.as_byte()),
+            weak_password: st
+                .body
+                .as_slice()
+                .get(1)
+                .map(|flags| flags & FLAG_WEAK_PASSWORD != 0),
+            signer_fingerprint: Some(format_fingerprint(
+                &st.signing_key.public_key().fingerprint(),
+            )),
+            generation: Some(st.generation),
+            daemon_pid: std::process::id(),
+            session_ttl_cap_secs: None,
+        }
+    }
+
+    /// `admin.sock` status of an unlocked vault: [`Self::status_info_unlocked`]
+    /// plus the session TTL cap. The caller holds `state`; this takes
+    /// `approvals` (lock order `state` → `approvals`).
+    pub(crate) fn admin_status_info_unlocked(&self, st: &UnlockedState) -> StatusInfo {
+        let pending = u32::try_from(self.approvals.pending_count()).unwrap_or(u32::MAX);
+        StatusInfo {
+            session_ttl_cap_secs: Some(session_ttl_cap(st)),
+            ..self.status_info_unlocked(st, pending)
+        }
+    }
+
+    /// `admin.sock` status: [`Self::status_info`] plus the session TTL cap
+    /// while unlocked.
+    pub(crate) fn admin_status_info(&self) -> StatusInfo {
+        let state = lock_ignore_poison(&self.state);
+        match &*state {
+            VaultState::Unlocked(st) => self.admin_status_info_unlocked(st),
+            VaultState::Locked => {
+                let pending = u32::try_from(self.approvals.pending_count()).unwrap_or(u32::MAX);
+                self.status_info_locked(&state, pending)
+            }
         }
     }
 
@@ -1359,6 +1394,75 @@ pub fn run_daemon(paths: PvPaths) -> PvResult<()> {
     Ok(())
 }
 
+/// Unit-test fixtures shared by daemon modules.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::os::unix::fs::DirBuilderExt;
+
+    use pentimento_core::crypto::pqc::ml_kem_1024_keygen;
+    use pentimento_core::{SigningAlgorithm, SigningSecretKey};
+
+    use super::*;
+    use crate::vault::format::{derive_root, open_vault, read_vault_file, seal_full};
+
+    pub(crate) const TEST_PASSWORD: &str = "pw";
+    pub(crate) const TEST_SALT: [u8; 16] = [7; 16];
+
+    /// A [`DaemonShared`] over a fresh fast-KDF vault, unlocked until
+    /// `deadline` exactly as `auth_unlock` would leave it.
+    pub(crate) fn unlocked_shared(deadline: Instant) -> (tempfile::TempDir, Arc<DaemonShared>) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("pv");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&home)
+            .unwrap();
+        let paths = PvPaths::new(home, dir.path().to_path_buf());
+        let root = derive_root(TEST_PASSWORD, &TEST_SALT, KdfId::FastTest).unwrap();
+        let (ek, dk) = ml_kem_1024_keygen(&mut getrandom::SysRng).unwrap();
+        let body = VaultBody::new([3; 32], [5; 32], false, 0).encode();
+        let file = seal_full(
+            &root,
+            KdfId::FastTest,
+            &TEST_SALT,
+            &ek,
+            &dk,
+            1,
+            &body,
+            &mut getrandom::SysRng,
+        )
+        .unwrap();
+        std::fs::write(paths.vault_pv(), file).unwrap();
+        let bytes = read_vault_file(&paths.vault_pv()).unwrap();
+        let opened = open_vault(&bytes, root).unwrap();
+        let body = VaultBody::decode(&opened.body_plain).unwrap();
+        let shared = Arc::new(DaemonShared::new(paths));
+        let st = UnlockedState {
+            salt: opened.header.salt,
+            kdf_id: opened.header.kdf_id,
+            k_auth: LockedBuf::from_slice(&*opened.k_auth).unwrap(),
+            k_pwbody: LockedBuf::from_slice(&*opened.k_pwbody).unwrap(),
+            dk: LockedBuf::from_slice(opened.dk.as_bytes()).unwrap(),
+            body: LockedBuf::from_slice(&opened.body_plain).unwrap(),
+            ek: opened.header.ek.clone(),
+            stable_prefix: opened.stable_prefix.clone(),
+            generation: opened.header.generation,
+            last_vault_digest: opened.file_digest,
+            last_write_unix: body.last_write_unix,
+            signing_key: SigningSecretKey::from_seed(SigningAlgorithm::MlDsa87, *body.signer_seed),
+            audit_mac_key: LockedBuf::from_slice(&*body.audit_mac_key).unwrap(),
+            deadline,
+            policy_cache: Default::default(),
+            accepted: BTreeMap::new(),
+            scrubber: Arc::new(Scrubber::empty()),
+            unlock_epoch: 1,
+        };
+        shared.unlock_epoch.store(1, Ordering::SeqCst);
+        *lock_ignore_poison(&shared.state) = VaultState::Unlocked(Box::new(st));
+        (dir, shared)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1435,6 +1539,68 @@ mod tests {
         let state = lock_ignore_poison(&s.state);
         assert_eq!(s.status_info_locked(&state, 7).pending_approvals, 7);
         assert_eq!(s.unlock_epoch.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn status_info_locked_has_no_ttl_cap() {
+        let s = shared();
+        assert_eq!(s.status_info().session_ttl_cap_secs, None);
+        assert_eq!(s.admin_status_info().session_ttl_cap_secs, None);
+        let state = lock_ignore_poison(&s.state);
+        assert_eq!(s.status_info_locked(&state, 3).session_ttl_cap_secs, None);
+    }
+
+    #[test]
+    fn admin_status_info_fills_ttl_cap_only_while_unlocked() {
+        let (_dir, s) = test_support::unlocked_shared(Instant::now() + Duration::from_secs(3600));
+        let admin = s.admin_status_info();
+        assert!(!admin.locked);
+        assert_eq!(admin.session_ttl_cap_secs, Some(DEFAULT_SESSION_TTL_CAP));
+        let plain = s.status_info();
+        assert!(!plain.locked);
+        assert_eq!(plain.session_ttl_cap_secs, None);
+        // Apart from the cap, both views agree (the TTL may tick by a second).
+        assert_eq!(
+            StatusInfo {
+                session_ttl_cap_secs: None,
+                ttl_remaining_secs: plain.ttl_remaining_secs,
+                ..admin
+            },
+            plain
+        );
+        lock_now(&s, LockReason::Command);
+        assert!(s.admin_status_info().locked);
+        assert_eq!(s.admin_status_info().session_ttl_cap_secs, None);
+        assert_eq!(s.status_info().session_ttl_cap_secs, None);
+    }
+
+    #[test]
+    fn status_info_unlocked_matches_locked_arm() {
+        let (_dir, s) = test_support::unlocked_shared(Instant::now() + Duration::from_secs(3600));
+        let state = lock_ignore_poison(&s.state);
+        let VaultState::Unlocked(st) = &*state else {
+            panic!("fixture is locked");
+        };
+        let mut via_state = s.status_info_locked(&state, 3);
+        let mut direct = s.status_info_unlocked(st, 3);
+        // The two calls may straddle a second boundary.
+        assert!(
+            via_state
+                .ttl_remaining_secs
+                .unwrap()
+                .abs_diff(direct.ttl_remaining_secs.unwrap())
+                <= 1
+        );
+        via_state.ttl_remaining_secs = None;
+        direct.ttl_remaining_secs = None;
+        assert_eq!(via_state, direct);
+        assert_eq!(direct.pending_approvals, 3);
+        assert_eq!(direct.session_ttl_cap_secs, None);
+        assert_eq!(direct.generation, Some(1));
+        assert!(!direct.locked);
+        let admin = s.admin_status_info_unlocked(st);
+        assert_eq!(admin.session_ttl_cap_secs, Some(DEFAULT_SESSION_TTL_CAP));
+        assert_eq!(admin.pending_approvals, 0);
     }
 
     fn approver_entry(name: &str) -> crate::policy::schema::ApproverEntry {

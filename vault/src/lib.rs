@@ -37,6 +37,10 @@ pub mod commands {
     pub mod unlock;
     pub mod watch;
 }
+pub mod ctl {
+    //! macOS daemon control: the scoped control-session wire contracts.
+    pub mod wire;
+}
 pub mod daemon;
 pub mod fs_io;
 pub mod ipc {

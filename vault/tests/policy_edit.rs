@@ -42,6 +42,8 @@ use pentimento_core::{
 };
 use zeroize::Zeroizing;
 
+mod ctl;
+
 const BIN: &str = env!("CARGO_BIN_EXE_pentimento-agent-vault");
 const FAKE: &str = env!("CARGO_BIN_EXE_pvault-fake-tool");
 const PASSWORD: &str = "policy edit password";
