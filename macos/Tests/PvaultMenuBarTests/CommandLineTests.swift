@@ -28,8 +28,14 @@ final class CommandLineTests: XCTestCase {
             (["issue", "create", "--title", "fix bug"], "gh issue create --title 'fix bug'"),
             (["it's"], #"gh 'it'\''s'"#),
             ([""], "gh ''"),
-            (["é"], "gh 'é'"),
+            (["é"], "gh \u{2066}'é'\u{2069}"),
             (["a;rm -rf /", "$HOME"], "gh 'a;rm -rf /' '$HOME'"),
+            // A quote followed by a combining mark is still escaped.
+            (["a'\u{301}b"], "gh \u{2066}'a'\\''\u{301}b'\u{2069}"),
+            // KELVIN SIGN is not the ASCII letter K.
+            (["\u{212A}"], "gh \u{2066}'\u{212A}'\u{2069}"),
+            // Right-to-left words keep their order.
+            (["א", "ב"], "gh \u{2066}'א'\u{2069} \u{2066}'ב'\u{2069}"),
         ]
         for (argv, want) in cases {
             XCTAssertEqual(view(argv: argv).commandLine, want, "\(argv)")
