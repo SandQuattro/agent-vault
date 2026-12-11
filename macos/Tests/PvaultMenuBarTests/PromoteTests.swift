@@ -339,6 +339,23 @@ final class PromoteTests: XCTestCase {
         XCTAssertEqual(PromoteBlock.backslashToken.displayMessage, "A selected token contains '\\' (possible display escape)")
     }
 
+    func testDraftEffectiveLeadingOptionsBlocksPromote() {
+        let baseTool = PF.tool(leadingOptions: [])
+        let request = PF.request(argv: ["pr", "merge"])
+        XCTAssertNil(PromotePlanner.block(request: request, tool: baseTool, prefix: ["pr", "merge"]))
+
+        let draftEffective = PF.tool(leadingOptions: ["-R"]).effective
+        XCTAssertEqual(
+            PromotePlanner.block(
+                request: request,
+                tool: baseTool,
+                prefix: ["pr", "merge"],
+                effective: draftEffective
+            ),
+            .leadingOptions
+        )
+    }
+
     func testPromoteRequestFromView() {
         let request = PromoteRequest(view: PF.approvalView(argv: ["pr", "merge", "12"]))
         XCTAssertEqual(request.tool, "gh")

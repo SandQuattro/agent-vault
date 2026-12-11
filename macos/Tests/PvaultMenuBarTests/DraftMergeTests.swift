@@ -439,15 +439,66 @@ final class DraftMergeTests: XCTestCase {
         XCTAssertTrue(h.cache.isWarm)
         XCTAssertEqual(h.model.state, .locked)
 
-        // Trust & Retry: no --kdf-pin, then re-pin after ready.
+        // Trust & Retry: pins to the exact accepted KDF values, then saves the pin after ready.
         h.model.trustAndRetry()
         XCTAssertNil(h.model.kdfMismatch)
         let retry = h.runners.last
         XCTAssertEqual(h.runners.runners.count, 2)
-        XCTAssertFalse(retry?.arguments.contains("--kdf-pin") ?? true)
+        XCTAssertEqual(retry.map { Array($0.arguments.suffix(2)) }, ["--kdf-pin", "\(EditorHarness.saltB):1"])
         retry?.emit(.kdf(salt: EditorHarness.saltB, kdfId: 1))
         retry?.emit(.ready)
         XCTAssertEqual(h.settings.kdfPin(for: EditorHarness.host), "\(EditorHarness.saltB):1")
+    }
+
+    @MainActor
+    func testTrustAndRetryRejectsSwappedKdfAndCancelClearsOverride() async {
+        let h = EditorHarness(requireTouchID: false)
+        defer { h.cleanUp() }
+        let pinned = "\(EditorHarness.saltA):2"
+        h.settings.setKdfPin(pinned, for: EditorHarness.host)
+
+        h.model.submitPassword(h.password("fixture-password"))
+        h.runners.last?.emit(.error(PolicyClientErrorInfo(
+            code: "kdf_pin_mismatch",
+            message: "host KDF parameters differ from the pinned values",
+            salt: EditorHarness.saltB,
+            kdfId: 2
+        )))
+
+        // If the cache went cold before Trust & Retry and the user cancels the password
+        // prompt, the next load must still use the original stored pin.
+        h.cache.wipe(.ttlExpired)
+        h.model.trustAndRetry()
+        XCTAssertTrue(h.model.needsPassword)
+        h.model.cancelPasswordPrompt()
+        XCTAssertFalse(h.model.needsPassword)
+
+        h.model.submitPassword(h.password("fixture-password"))
+        let afterCancel = h.runners.last
+        XCTAssertEqual(afterCancel.map { Array($0.arguments.suffix(2)) }, ["--kdf-pin", pinned])
+        XCTAssertEqual(h.settings.kdfPin(for: EditorHarness.host), pinned)
+
+        // If the host swaps KDF params again on a Trust & Retry, the helper rejects it
+        // because the retry is pinned to the accepted values, and the stored pin stays intact.
+        afterCancel?.emit(.error(PolicyClientErrorInfo(
+            code: "kdf_pin_mismatch",
+            message: "host KDF parameters differ from the pinned values",
+            salt: EditorHarness.saltB,
+            kdfId: 2
+        )))
+        h.model.trustAndRetry()
+        let retry = h.runners.last
+        XCTAssertEqual(retry.map { Array($0.arguments.suffix(2)) }, ["--kdf-pin", "\(EditorHarness.saltB):2"])
+        let saltC = String(repeating: "c", count: 32)
+        retry?.emit(.error(PolicyClientErrorInfo(
+            code: "kdf_pin_mismatch",
+            message: "host KDF parameters differ from the pinned values",
+            salt: saltC,
+            kdfId: 1
+        )))
+        XCTAssertEqual(h.settings.kdfPin(for: EditorHarness.host), pinned)
+        XCTAssertEqual(h.model.kdfMismatch?.observedSalt, saltC)
+        XCTAssertEqual(h.model.kdfMismatch?.observedKdfId, 1)
     }
 
     // MARK: Errors and wipes

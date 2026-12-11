@@ -122,7 +122,9 @@ final class PolicyEditorModel: ObservableObject {
     private var stateBeforeSession: PolicyEditorState = .locked
     private var sawReady = false
     private var observedPin: String?
-    private var trustNextKdf = false
+    /// Exact `"<salt_hex>:<kdf_id>"` the user accepted in the KDF mismatch sheet;
+    /// passed as `--kdf-pin` on the retry so a changed host/relay cannot swap it.
+    private var trustedPinOverride: String?
     private var trustingThisSession = false
     private var lastOperation: SessionKind = .load
     private var gateTask: Task<Void, Never>?
@@ -246,6 +248,12 @@ final class PolicyEditorModel: ObservableObject {
         }
     }
 
+    /// Dismisses the password prompt and clears any pending KDF trust override.
+    func cancelPasswordPrompt() {
+        needsPassword = false
+        trustedPinOverride = nil
+    }
+
     /// Takes ownership of the typed password, caches it and starts a load.
     func submitPassword(_ buffer: SeedBuffer) {
         needsPassword = false
@@ -335,11 +343,12 @@ final class PolicyEditorModel: ObservableObject {
         reviewAndSign()
     }
 
-    /// Accepts the host's new KDF parameters: re-runs without `--kdf-pin` and re-pins after `ready`.
+    /// Accepts the host's observed KDF parameters: re-runs pinned to those exact
+    /// values (`--kdf-pin <observed>`) and saves the pin after `ready`.
     func trustAndRetry() {
-        guard kdfMismatch != nil else { return }
+        guard let mismatch = kdfMismatch else { return }
         kdfMismatch = nil
-        trustNextKdf = true
+        trustedPinOverride = mismatch.observedPin
         if lastOperation == .save && canReview {
             reviewAndSign()
         } else {
@@ -376,6 +385,13 @@ final class PolicyEditorModel: ObservableObject {
         return loaded?.tools.first(where: { $0.name == request.tool })
     }
 
+    /// Effective rules for the pending promote's tool, preferring the draft's latest
+    /// `policy-check` result over the loaded base.
+    var promoteEffectiveRules: EffectiveRulesModel? {
+        guard let tool = promoteToolView else { return nil }
+        return effectiveByTool[tool.name] ?? tool.effective
+    }
+
     /// Stages the promote into the tool's draft only; nothing is signed or sent to the
     /// daemon, and the pending approval is neither approved nor denied. Then runs the
     /// advisory `policy-check` with the request's argv.
@@ -385,7 +401,12 @@ final class PolicyEditorModel: ObservableObject {
         let path = PromotePlanner.leadingPath(request.argv)
         guard let range = PromotePlanner.stepperRange(path), range.contains(length) else { return }
         let prefix = Array(path.prefix(length))
-        guard PromotePlanner.block(request: request, tool: loadedTool, prefix: prefix) == nil,
+        guard PromotePlanner.block(
+                request: request,
+                tool: loadedTool,
+                prefix: prefix,
+                effective: promoteEffectiveRules
+              ) == nil,
               let toolView = loadedTool,
               let current = currentRules(for: toolView.name)
         else {
@@ -479,6 +500,7 @@ final class PolicyEditorModel: ObservableObject {
         preview = nil
         readyAt = nil
         sessionExpired = false
+        trustedPinOverride = nil
         state = .locked
         if reason == .windowClosed || reason == .hostChanged || reason == .appTerminating {
             pendingPromote = nil
@@ -495,7 +517,6 @@ final class PolicyEditorModel: ObservableObject {
             notices = []
             errorMessage = nil
             needsPassword = false
-            trustNextKdf = false
         }
     }
 
@@ -624,6 +645,7 @@ final class PolicyEditorModel: ObservableObject {
             case .success:
                 self.perform(op)
             case .failure(let error):
+                self.trustedPinOverride = nil
                 self.errorMessage = error.userMessage
             }
         }
@@ -680,9 +702,10 @@ final class PolicyEditorModel: ObservableObject {
         }
 
         let host = settings.sshTarget
-        let trusting = trustNextKdf
-        trustNextKdf = false
-        let pin = trusting ? nil : settings.kdfPin(for: host)
+        let overridePin = trustedPinOverride
+        trustedPinOverride = nil
+        let trusting = overridePin != nil
+        let pin = overridePin ?? settings.kdfPin(for: host)
         let arguments = PolicyClientArgs.arguments(
             sshTarget: host,
             remoteBin: settings.remoteBin,
@@ -1086,11 +1109,20 @@ enum PromotePlanner {
     }
 
     /// The first reason (in contract order) that staging `prefix` must be refused.
-    static func block(request: PromoteRequest, tool: PolicyToolView?, prefix: [String]) -> PromoteBlock? {
+    ///
+    /// Pass `effective` when the tool has a draft whose `policy-check` effective rules
+    /// may differ from `tool.effective` (the base loaded from the daemon).
+    static func block(
+        request: PromoteRequest,
+        tool: PolicyToolView?,
+        prefix: [String],
+        effective: EffectiveRulesModel? = nil
+    ) -> PromoteBlock? {
         guard let tool else {
             return .toolMissing(request.tool)
         }
-        if !tool.effective.leadingOptions.isEmpty {
+        let eff = effective ?? tool.effective
+        if !eff.leadingOptions.isEmpty {
             return .leadingOptions
         }
         if prefix.isEmpty || leadingPath(request.argv).isEmpty {
@@ -1117,8 +1149,13 @@ enum PromotePlanner {
         return nil
     }
 
-    static func blockReason(request: PromoteRequest, tool: PolicyToolView?, prefix: [String]) -> String? {
-        block(request: request, tool: tool, prefix: prefix)?.message
+    static func blockReason(
+        request: PromoteRequest,
+        tool: PolicyToolView?,
+        prefix: [String],
+        effective: EffectiveRulesModel? = nil
+    ) -> String? {
+        block(request: request, tool: tool, prefix: prefix, effective: effective)?.message
     }
 
     static let alreadyPresentNotice = "Prefix already present"

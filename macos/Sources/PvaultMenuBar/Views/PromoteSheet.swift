@@ -45,7 +45,12 @@ struct PromoteSheet: View {
     }
 
     private var block: PromoteBlock? {
-        PromotePlanner.block(request: request, tool: model.promoteToolView, prefix: prefix)
+        PromotePlanner.block(
+            request: request,
+            tool: model.promoteToolView,
+            prefix: prefix,
+            effective: model.promoteEffectiveRules
+        )
     }
 
     private var approveMatch: ApproveRuleMatch {

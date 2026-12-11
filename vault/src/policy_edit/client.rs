@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::approver::engine::{
     drain_stderr, ssh_args, ssh_program, validate_remote_bin, validate_ssh_target,
@@ -770,14 +770,16 @@ fn invalid_command() -> PolicyClientEvent {
     PolicyClientEvent::error(ErrorCode::InvalidRequest.as_str(), INVALID_COMMAND)
 }
 
-/// Reads one line of at most [`MAX_COMMAND_LINE`] bytes into a zeroized
-/// buffer and parses it; `None` at EOF or on a read error.
-fn read_command(r: &mut impl BufRead) -> Option<CmdItem> {
-    let mut buf = Zeroizing::new(Vec::with_capacity(256));
+/// Reads one line of at most [`MAX_COMMAND_LINE`] bytes into the caller's
+/// preallocated zeroized buffer (capacity `>= MAX_COMMAND_LINE + 1`, so
+/// `read_until` never reallocates and leaves unzeroized slices behind) and
+/// parses it; `None` at EOF or on a read error.
+fn read_command(r: &mut impl BufRead, buf: &mut Zeroizing<Vec<u8>>) -> Option<CmdItem> {
+    buf.zeroize();
     let n = r
         .by_ref()
         .take(MAX_COMMAND_LINE as u64 + 1)
-        .read_until(b'\n', &mut buf)
+        .read_until(b'\n', buf)
         .ok()?;
     if n == 0 {
         return None;
@@ -788,11 +790,11 @@ fn read_command(r: &mut impl BufRead) -> Option<CmdItem> {
         // Every error is fatal: the rest of the line is never read.
         return Some(Err(invalid_command()));
     }
-    Some(
-        std::str::from_utf8(&buf)
-            .map_err(|_| invalid_command())
-            .and_then(parse_command),
-    )
+    let item = std::str::from_utf8(buf)
+        .map_err(|_| invalid_command())
+        .and_then(parse_command);
+    buf.zeroize();
+    Some(item)
 }
 
 /// Hex of the password into a zeroized buffer.
@@ -853,7 +855,8 @@ fn coordinate(
     let reader = std::thread::Builder::new()
         .name("pvault-pe-stdin".to_owned())
         .spawn(move || {
-            while let Some(item) = read_command(&mut input) {
+            let mut buf = Zeroizing::new(Vec::with_capacity(MAX_COMMAND_LINE + 1));
+            while let Some(item) = read_command(&mut input, &mut buf) {
                 let fatal = item.is_err();
                 if tx.send(item).is_err() || fatal {
                     return;
