@@ -16,7 +16,6 @@ final class FakeCtlRunner: CtlClientRunning {
     private(set) var commands: [CtlClientCommand] = []
     private(set) var stdinClosed = false
     private(set) var terminated = false
-    private(set) var isRunning = false
     var startError: Error?
 
     private let cache: PasswordCache?
@@ -42,7 +41,6 @@ final class FakeCtlRunner: CtlClientRunning {
         cacheWarmAtStart = cache?.isWarm
         self.onEvent = onEvent
         self.onExit = onExit
-        isRunning = true
     }
 
     func send(_ command: CtlClientCommand) {
@@ -55,7 +53,6 @@ final class FakeCtlRunner: CtlClientRunning {
 
     func terminate() {
         terminated = true
-        isRunning = false
     }
 
     var firstLineText: String {
@@ -67,7 +64,6 @@ final class FakeCtlRunner: CtlClientRunning {
     }
 
     func exit(status: Int32 = 0, stderr: String? = nil) {
-        isRunning = false
         onExit?(status, stderr)
     }
 }

@@ -56,14 +56,12 @@ struct VaultControlSection: View {
 
             HStack(spacing: 8) {
                 Menu("Unlock\u{2026}") {
-                    Button("15 min") {
-                        model.requestUnlock(ttlSecs: 900)
-                    }
-                    Button("1 hour") {
-                        model.requestUnlock(ttlSecs: 3600)
-                    }
-                    Button("8 hours") {
-                        model.requestUnlock(ttlSecs: 28800)
+                    ForEach(VaultControlModel.ttlChoices, id: \.self) { ttl in
+                        Button {
+                            model.requestUnlock(ttlSecs: ttl)
+                        } label: {
+                            Text(verbatim: TTLFormat.duration(ttl))
+                        }
                     }
                 }
                 .fixedSize()
@@ -72,14 +70,12 @@ struct VaultControlSection: View {
                 .help("Unlock the vault on the SSH host (sends a derived key through the host relay)")
 
                 Menu("+TTL") {
-                    Button("Keep unlocked 15 min") {
-                        model.requestExtend(ttlSecs: 900)
-                    }
-                    Button("Keep unlocked 1 hour") {
-                        model.requestExtend(ttlSecs: 3600)
-                    }
-                    Button("Keep unlocked 8 hours") {
-                        model.requestExtend(ttlSecs: 28800)
+                    ForEach(VaultControlModel.ttlChoices, id: \.self) { ttl in
+                        Button {
+                            model.requestExtend(ttlSecs: ttl)
+                        } label: {
+                            Text(verbatim: "Keep unlocked " + TTLFormat.duration(ttl))
+                        }
                     }
                 }
                 .fixedSize()

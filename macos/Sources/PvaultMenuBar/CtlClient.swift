@@ -17,7 +17,6 @@ protocol CtlClientRunning: AnyObject {
     func send(_ command: CtlClientCommand)
     func closeStdin()
     func terminate()
-    var isRunning: Bool { get }
 }
 
 // MARK: - ctl-client runner
@@ -48,10 +47,6 @@ final class CtlClientRunner: CtlClientRunning {
                 ))
             }
         )
-    }
-
-    var isRunning: Bool {
-        process.isRunning
     }
 
     func start(

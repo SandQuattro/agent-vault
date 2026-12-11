@@ -22,7 +22,10 @@ use zeroize::Zeroizing;
 
 use super::admin::{auth_fields, clamp_ttl, with_unlocked, AdminConn, Flow, UnlockFlavor};
 use super::policy_edit::{check_epoch, reply_fits};
-use super::{audit_unlocked, key32, lock_ignore_poison, lock_state, LockReason, VaultState};
+use super::{
+    audit_unlocked, key32, lock_ignore_poison, lock_state, DaemonShared, LockReason, UnlockedState,
+    VaultState,
+};
 use crate::audit::{
     tail_raw, truncate_at_char_boundary, verify_audit, AuditEvent, RawTail, VerifyReport,
 };
@@ -468,8 +471,7 @@ impl AdminConn<'_> {
     fn ctl_ping(&mut self, seq: u64) -> PvResult<DaemonMsg> {
         let shared = self.shared;
         let session = self.ctl_session()?;
-        let epoch = session.unlock_epoch;
-        with_unlocked(shared, |st| check_epoch(st, epoch))?;
+        with_session_unlocked(shared, session, |_| Ok(()))?;
         seal_ctl_reply(&session.k_sess, seq, &CtlReply::Pong {})
     }
 
@@ -477,9 +479,7 @@ impl AdminConn<'_> {
     fn ctl_status(&mut self, seq: u64) -> PvResult<DaemonMsg> {
         let shared = self.shared;
         let session = self.ctl_session()?;
-        let epoch = session.unlock_epoch;
-        let status = with_unlocked(shared, |st| {
-            check_epoch(st, epoch)?;
+        let status = with_session_unlocked(shared, session, |st| {
             Ok(shared.admin_status_info_unlocked(st))
         })?;
         seal_ctl_reply(&session.k_sess, seq, &CtlReply::Status { status })
@@ -496,9 +496,7 @@ impl AdminConn<'_> {
                 "ttl_secs must be at least 1",
             ));
         }
-        let epoch = session.unlock_epoch;
-        let (ttl, status) = with_unlocked(shared, |st| {
-            check_epoch(st, epoch)?;
+        let (ttl, status) = with_session_unlocked(shared, session, |st| {
             let ttl = clamp_ttl(st, ttl_secs);
             st.deadline = Instant::now() + Duration::from_secs(ttl);
             Ok((ttl, shared.admin_status_info_unlocked(st)))
@@ -525,8 +523,7 @@ impl AdminConn<'_> {
                 format!("n must be in 1..={CTL_MAX_AUDIT_TAIL}"),
             ));
         }
-        let epoch = session.unlock_epoch;
-        with_unlocked(shared, |st| check_epoch(st, epoch))?;
+        with_session_unlocked(shared, session, |_| Ok(()))?;
         let tail = {
             let _audit = lock_ignore_poison(&shared.audit);
             tail_raw(
@@ -544,9 +541,7 @@ impl AdminConn<'_> {
     fn ctl_audit_verify(&mut self, seq: u64) -> PvResult<DaemonMsg> {
         let shared = self.shared;
         let session = self.ctl_session()?;
-        let epoch = session.unlock_epoch;
-        let report = with_unlocked(shared, |st| {
-            check_epoch(st, epoch)?;
+        let report = with_session_unlocked(shared, session, |st| {
             let key = key32(&st.audit_mac_key)?;
             // state -> audit: no append can interleave with the scan.
             let _audit = lock_ignore_poison(&shared.audit);
@@ -558,6 +553,20 @@ impl AdminConn<'_> {
         })?;
         seal_audit_verify(&session.k_sess, seq, report, MAX_FRAME_LEN)
     }
+}
+
+/// Runs `f` under `state` for an op of `session`, after the unlock-epoch check
+/// every control op needs (a lock since authentication ends the session).
+fn with_session_unlocked<T>(
+    shared: &DaemonShared,
+    session: &CtlSession,
+    f: impl FnOnce(&mut UnlockedState) -> PvResult<T>,
+) -> PvResult<T> {
+    let epoch = session.unlock_epoch;
+    with_unlocked(shared, |st| {
+        check_epoch(st, epoch)?;
+        f(st)
+    })
 }
 
 #[cfg(test)]

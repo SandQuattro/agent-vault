@@ -165,6 +165,26 @@ final class VaultControlModel: ObservableObject {
                 return nil
             }
         }
+
+        /// Sent after `ready{none}` (plain mode).
+        var plainCommand: CtlClientCommand? {
+            switch self {
+            case .status:
+                return .status
+            case .lock:
+                return .lock
+            case .unlock, .extend:
+                return nil
+            }
+        }
+
+        /// Sent after `ready{session}` (MAC'd session). Unlock's first line is the command.
+        var sessionCommand: CtlClientCommand? {
+            if case .extend(let ttl) = self {
+                return .extendTtl(ttl)
+            }
+            return nil
+        }
     }
 
     /// One `ctl-client` process.
@@ -173,10 +193,6 @@ final class VaultControlModel: ObservableObject {
         let host: String
         /// The run used the KDF pin accepted in the mismatch sheet (Trust & Retry).
         let trusting: Bool
-        /// Sent after `ready{none}` (plain mode).
-        let plainCommand: CtlClientCommand?
-        /// Sent after `ready{session}` (MAC'd session).
-        let sessionCommand: CtlClientCommand?
         var observedPin: String?
         var sawReady = false
         /// The final event (or an `error`) arrived.
@@ -428,7 +444,7 @@ final class VaultControlModel: ObservableObject {
         guard canControl(), phase == .idle else { return }
         lastRefreshAt = now()
         var line = CtlInitLine.plain()
-        startRun(.status, firstLine: &line, plainCommand: .status, sessionCommand: nil)
+        startRun(.status, firstLine: &line)
     }
 
     func requestUnlock(ttlSecs: UInt64) {
@@ -480,9 +496,8 @@ final class VaultControlModel: ObservableObject {
         stopRunner()
         panel = nil
         trustedPinOverride = nil
-        phase = .locking
         var line = CtlInitLine.plain()
-        startRun(.lock, firstLine: &line, plainCommand: .lock, sessionCommand: nil)
+        startRun(.lock, firstLine: &line)
     }
 
     /// Popover **Forget**: wipes the shared cached password (every consumer reacts).
@@ -743,9 +758,9 @@ final class VaultControlModel: ObservableObject {
         }
         switch op {
         case .unlock(let ttl):
-            startRun(.unlock(ttl), firstLine: &line, plainCommand: nil, sessionCommand: nil)
+            startRun(.unlock(ttl), firstLine: &line)
         case .extend(let ttl):
-            startRun(.extend(ttl), firstLine: &line, plainCommand: nil, sessionCommand: .extendTtl(ttl))
+            startRun(.extend(ttl), firstLine: &line)
         }
     }
 
@@ -753,12 +768,7 @@ final class VaultControlModel: ObservableObject {
 
     /// Starts one helper (terminating any previous one). `firstLine` is zeroed right after
     /// `start`.
-    private func startRun(
-        _ kind: RunKind,
-        firstLine: inout [UInt8],
-        plainCommand: CtlClientCommand?,
-        sessionCommand: CtlClientCommand?
-    ) {
+    private func startRun(_ kind: RunKind, firstLine: inout [UInt8]) {
         defer { KeychainStore.zeroBytes(&firstLine) }
         stopRunner()
 
@@ -778,9 +788,7 @@ final class VaultControlModel: ObservableObject {
         currentRun = Run(
             kind: kind,
             host: host,
-            trusting: overridePin != nil,
-            plainCommand: plainCommand,
-            sessionCommand: sessionCommand
+            trusting: overridePin != nil
         )
         switch kind {
         case .status:
@@ -866,12 +874,12 @@ final class VaultControlModel: ObservableObject {
             currentRun?.sawReady = true
             switch auth {
             case .none:
-                if let command = run.plainCommand {
+                if let command = run.kind.plainCommand {
                     runner?.send(command)
                 }
             case .session:
                 applyPinRule()
-                if let command = run.sessionCommand {
+                if let command = run.kind.sessionCommand {
                     runner?.send(command)
                 }
             }

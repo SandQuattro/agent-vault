@@ -36,7 +36,11 @@ final class AuditViewerModel: ObservableObject {
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var tail: AuditTailResult?
-    @Published private(set) var rows: [AuditRow] = []
+    @Published private(set) var rows: [AuditRow] = [] {
+        didSet { facets = AuditFacets.from(rows) }
+    }
+    /// The picker values, rebuilt when `rows` changes (not on every filter keystroke).
+    @Published private(set) var facets = AuditFacets(events: [], tools: [], outcomes: [])
     @Published private(set) var verify: VerifyResult?
     @Published private(set) var verifiedAt: Date?
     /// Already escaped.
@@ -44,7 +48,6 @@ final class AuditViewerModel: ObservableObject {
     /// `"Vault is locked on <host>"` (already escaped); the view offers Unlock….
     @Published private(set) var lockedBanner: String?
     @Published private(set) var kdfMismatch: KdfMismatchInfo?
-    @Published private(set) var needsPassword: Bool = false
     @Published var filter = AuditFilter()
     @Published var lineCount = 500
 
@@ -123,8 +126,12 @@ final class AuditViewerModel: ObservableObject {
         filter.apply(rows)
     }
 
-    var facets: AuditFacets {
-        AuditFacets.from(rows)
+    /// The password sheet is shown while the model waits for the password.
+    var needsPassword: Bool {
+        if case .awaitingPassword = phase {
+            return true
+        }
+        return false
     }
 
     /// The SSH target, escaped for display.
@@ -179,24 +186,14 @@ final class AuditViewerModel: ObservableObject {
         }
         errorMessage = nil
         cache.store(buffer)
-        needsPassword = false
         runGated(action)
     }
 
     /// Closes the password sheet. Clears any KDF trust override; never wipes the cache.
     func cancelPassword() {
-        let awaiting: Bool
-        if case .awaitingPassword = phase {
-            awaiting = true
-        } else {
-            awaiting = false
-        }
-        guard awaiting || needsPassword else { return }
-        needsPassword = false
+        guard needsPassword else { return }
         trustedPinOverride = nil
-        if awaiting {
-            phase = .idle
-        }
+        phase = .idle
     }
 
     /// Accepts the host's observed KDF parameters and re-runs the same action with
@@ -245,7 +242,6 @@ final class AuditViewerModel: ObservableObject {
     func shutdown() {
         cancelGate()
         stopRunner()
-        needsPassword = false
         kdfMismatch = nil
         mismatchAction = nil
         trustedPinOverride = nil
@@ -268,7 +264,6 @@ final class AuditViewerModel: ObservableObject {
         mismatchAction = nil
         trustedPinOverride = nil
         phase = .idle
-        needsPassword = false
     }
 
     /// `sshTarget` / `remoteBin` changed: stop the helper and clear everything, as
@@ -296,7 +291,6 @@ final class AuditViewerModel: ObservableObject {
         lockedBanner = nil
         kdfMismatch = nil
         mismatchAction = nil
-        needsPassword = false
         trustedPinOverride = nil
         phase = .idle
     }
@@ -317,13 +311,11 @@ final class AuditViewerModel: ObservableObject {
             if case .awaitingPassword = phase {
                 phase = .idle
             }
-            needsPassword = false
             errorMessage = "Set a valid SSH target and remote pvault path in Settings"
             return
         }
         guard touchIDUsable() else { return }
         if cache.isWarm {
-            needsPassword = false
             runGated(action)
         } else {
             askPassword(action)
@@ -332,7 +324,6 @@ final class AuditViewerModel: ObservableObject {
 
     private func askPassword(_ action: Action) {
         phase = .awaitingPassword(action)
-        needsPassword = true
     }
 
     /// With Touch ID required but unavailable, refuses with the control message before
@@ -343,7 +334,6 @@ final class AuditViewerModel: ObservableObject {
             if case .awaitingPassword = phase {
                 phase = .idle
             }
-            needsPassword = false
             errorMessage = TouchIDGate.controlUnavailableMessage
             return false
         }
@@ -532,9 +522,6 @@ final class AuditViewerModel: ObservableObject {
         switch info.code {
         case "vault_locked":
             lockedBanner = "Vault is locked on " + host
-
-        case "audit_unavailable":
-            errorMessage = "Audit log unavailable on " + host + "; run `pvault doctor` there"
 
         case "auth_failed", "wrong_password_or_tampered":
             stopRunner()
