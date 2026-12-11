@@ -853,7 +853,7 @@ final class VaultControlTests: XCTestCase {
         XCTAssertTrue(runner.stdinClosed)
         runner.exit(status: 0)
         XCTAssertEqual(h.model.phase, .idle)
-        XCTAssertEqual(h.model.statusLine, "\u{25CF} Unlocked \u{00B7} TTL 1h 0m \u{00B7} cap 24h 0m \u{00B7} 0 pending")
+        XCTAssertEqual(h.model.statusLine, "\u{25CF} Unlocked \u{00B7} TTL 1h \u{00B7} cap 24h \u{00B7} 0 pending")
         XCTAssertEqual(h.model.detailLines.last?.hasSuffix(" (authenticated)"), true)
 
         // The Unlock reason (warm, confirmed).

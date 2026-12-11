@@ -214,17 +214,17 @@ enum CtlClientCommand: Equatable, Sendable {
 // MARK: - TTL formatting
 
 enum TTLFormat {
-    /// `"Xh Ym"`, `"Xm Ys"` or `"Xs"`.
+    /// `"Xh Ym"`, `"Xm Ys"` or `"Xs"`; a trailing zero unit is dropped (`"24h"`, `"5m"`).
     static func short(_ secs: UInt64) -> String {
         if secs >= 3600 {
             let h = secs / 3600
             let m = (secs % 3600) / 60
-            return "\(h)h \(m)m"
+            return m == 0 ? "\(h)h" : "\(h)h \(m)m"
         }
         if secs >= 60 {
             let m = secs / 60
             let s = secs % 60
-            return "\(m)m \(s)s"
+            return s == 0 ? "\(m)m" : "\(m)m \(s)s"
         }
         return "\(secs)s"
     }
@@ -383,8 +383,9 @@ enum AuditBanner {
     static func verify(_ r: VerifyResult, at: Date) -> (ok: Bool, text: String) {
         var text: String
         if r.ok {
-            text = "Chain OK \u{00B7} " + String(r.entries) + " entries \u{00B7} " + String(r.files)
-                + " files \u{00B7} " + String(r.checkpoints) + " checkpoints \u{00B7} verified "
+            text = "Chain OK \u{00B7} " + count(r.entries, "entry", "entries") + " \u{00B7} "
+                + count(r.files, "file", "files") + " \u{00B7} "
+                + count(r.checkpoints, "checkpoint", "checkpoints") + " \u{00B7} verified "
                 + timeFormatter.string(from: at)
         } else {
             text = "Chain FAILED: " + DisplayEscaping.visible(r.error ?? "unknown error")
@@ -396,5 +397,9 @@ enum AuditBanner {
             text += " (list cut)"
         }
         return (r.ok, text)
+    }
+
+    private static func count<N: BinaryInteger>(_ n: N, _ one: String, _ many: String) -> String {
+        String(n) + " " + (n == 1 ? one : many)
     }
 }
