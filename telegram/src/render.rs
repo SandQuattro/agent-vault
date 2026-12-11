@@ -1,8 +1,10 @@
 //! Approval card rendering.
 //!
-//! A card shows every [`ApprovalView`] field bound by the view digest, one
-//! dynamic value per `<code>` element, so the operator never signs details
-//! they cannot see and Telegram never auto-links a value. Cards are built
+//! A card leads with the full command (`tool` plus POSIX-quoted `argv`),
+//! `cwd` and any changed config; every other [`ApprovalView`] field bound by
+//! the view digest is one tap away in a collapsed `<blockquote expandable>`,
+//! so the operator never signs details they cannot open. Each dynamic value
+//! sits in its own `<code>` element so Telegram never auto-links it. Cards are built
 //! as structured lines, from which both the HTML (`parse_mode = "HTML"`)
 //! and the plain text Telegram will report back are derived, so the two
 //! always agree.
@@ -14,6 +16,8 @@
 //! a final hard cap drops or slices trailing lines. A shortened card, or one
 //! the daemon already truncated, is marked `truncated`: it offers Deny only
 //! and says how to approve locally.
+
+use std::ops::Range;
 
 use pentimento_agent_vault::approver::wire::{is_valid_approval_id, is_view_truncated};
 use pentimento_agent_vault::ipc::proto::{ApprovalOutcome, ApprovalView};
@@ -156,17 +160,44 @@ fn join_plain(lines: &[Line]) -> String {
     out
 }
 
-fn join_html(lines: &[Line]) -> String {
+/// The HTML of `lines`; the lines in `quoted` render inside one
+/// `<blockquote expandable>`.
+fn join_html(lines: &[Line], quoted: Range<usize>) -> String {
     let mut out = String::new();
     for (i, line) in lines.iter().enumerate() {
         if i > 0 {
             out.push('\n');
         }
+        if i == quoted.start && !quoted.is_empty() {
+            out.push_str("<blockquote expandable>");
+        }
         for seg in &line.0 {
             seg.push_html(&mut out);
         }
+        if i + 1 == quoted.end && !quoted.is_empty() {
+            out.push_str("</blockquote>");
+        }
     }
     out
+}
+
+/// `token` as one POSIX shell word: unchanged when it has only
+/// `A-Z a-z 0-9 _ @ % + = : , . / -`, otherwise single-quoted.
+fn shell_word(token: &str) -> String {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c);
+    if !token.is_empty() && token.chars().all(safe) {
+        token.to_owned()
+    } else {
+        format!("'{}'", token.replace('\'', r"'\''"))
+    }
+}
+
+/// The command line `tool argv…`, one shell word per token.
+fn command_line(tool: &str, argv: &[String]) -> String {
+    std::iter::once(tool.to_owned())
+        .chain(argv.iter().map(|a| shell_word(a)))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Plain length of `lines` joined with `\n`.
@@ -283,9 +314,10 @@ impl Fields {
         }
     }
 
-    /// The body lines (header to the last config) and the tail lines
-    /// (expiry footer, plus the notice when `truncated`).
-    fn lines(&self, truncated: bool, now_unix: u64) -> (Vec<Line>, Vec<Line>) {
+    /// The body lines, the index of the first body line inside the
+    /// collapsed details, and the tail lines (expiry footer, plus the notice
+    /// when `truncated`).
+    fn lines(&self, truncated: bool, now_unix: u64) -> (Vec<Line>, usize, Vec<Line>) {
         let label = |s: &str| Seg::Label(s.to_owned());
         let text = |s: &str| Seg::Text(s.to_owned());
         let code = |s: &str| Seg::Code(s.to_owned());
@@ -296,30 +328,43 @@ impl Fields {
                 Seg::Italic(format!("(+{n} more)")),
             ])
         };
-        let mut body = vec![
-            Line(vec![text("🔐 pvault approval "), code(&self.id)]),
-            Line(vec![
-                label("tool"),
+        let config = |path: &str, digest: &str| {
+            vec![
+                label("config"),
                 text(" "),
-                code(&self.tool),
-                text(" · "),
-                label("exec"),
+                code(path),
                 text(" "),
-                code(&self.exec),
-            ]),
-            Line(vec![label("rule"), text(" "), code(&self.rule)]),
-        ];
-        for (i, arg) in self.argv.iter().enumerate() {
-            body.push(Line(vec![
-                Seg::Label(format!("argv[{i}]")),
-                text(" "),
-                code(arg),
-            ]));
-        }
+                code(digest),
+            ]
+        };
+
+        let mut command = vec![text("🔐 "), Seg::Code(command_line(&self.tool, &self.argv))];
         if self.argv_more > 0 {
-            body.push(more("argv", self.argv_more));
+            command.push(text(" "));
+            command.push(Seg::Italic(format!("(+{} more)", self.argv_more)));
         }
-        body.push(Line(vec![label("cwd"), text(" "), code(&self.cwd)]));
+        let mut body = vec![
+            Line(command),
+            Line(vec![label("cwd"), text(" "), code(&self.cwd)]),
+        ];
+        for (path, digest, _) in self.configs.iter().filter(|c| c.2) {
+            let mut line = vec![text("⚠️ CHANGED ")];
+            line.extend(config(path, digest));
+            body.push(Line(line));
+        }
+
+        let quote_start = body.len();
+        body.push(Line(vec![label("approval"), text(" "), code(&self.id)]));
+        body.push(Line(vec![label("rule"), text(" "), code(&self.rule)]));
+        body.push(Line(vec![
+            label("tool"),
+            text(" "),
+            code(&self.tool),
+            text(" · "),
+            label("exec"),
+            text(" "),
+            code(&self.exec),
+        ]));
         body.push(Line(vec![
             label("workspace"),
             text(" "),
@@ -349,18 +394,8 @@ impl Fields {
         if self.secrets_more > 0 {
             body.push(more("secrets", self.secrets_more));
         }
-        for (path, digest, changed) in &self.configs {
-            let mut line = vec![
-                label("config"),
-                text(" "),
-                code(path),
-                text(" "),
-                code(digest),
-            ];
-            if *changed {
-                line.push(text(" ⚠️ CHANGED"));
-            }
-            body.push(Line(line));
+        for (path, digest, _) in self.configs.iter().filter(|c| !c.2) {
+            body.push(Line(config(path, digest)));
         }
         if self.configs_more > 0 {
             body.push(more("config", self.configs_more));
@@ -381,11 +416,11 @@ impl Fields {
                 text(TRUNCATED_NOTICE_SUFFIX),
             ]));
         }
-        (body, tail)
+        (body, quote_start, tail)
     }
 
     fn plain_len(&self, truncated: bool) -> usize {
-        let (body, tail) = self.lines(truncated, self.deadline_unix);
+        let (body, _, tail) = self.lines(truncated, self.deadline_unix);
         // The countdown's width depends on `now`; reserve its widest form.
         lines_len(&body) + 1 + lines_len(&tail) + u64::MAX.to_string().len()
     }
@@ -464,14 +499,15 @@ fn shrink(f: &mut Fields) {
     reduce_count(f, |f| (&mut f.configs, &mut f.configs_more));
 }
 
-/// The card lines for `fields`, hard-capped; the flag is true if the hard
-/// cap cut anything.
-fn assemble(fields: &Fields, truncated: bool, now_unix: u64) -> (Vec<Line>, bool) {
-    let (mut body, tail) = fields.lines(truncated, now_unix);
+/// The card lines for `fields`, hard-capped, with the range of lines inside
+/// the collapsed details; the flag is true if the hard cap cut anything.
+fn assemble(fields: &Fields, truncated: bool, now_unix: u64) -> (Vec<Line>, Range<usize>, bool) {
+    let (mut body, quote_start, tail) = fields.lines(truncated, now_unix);
     let body_budget = PLAIN_TEXT_BUDGET_UTF16.saturating_sub(lines_len(&tail) + 1);
     let cut = hard_cap(&mut body, body_budget);
+    let quoted = quote_start.min(body.len())..body.len();
     body.extend(tail);
-    (body, cut)
+    (body, quoted, cut)
 }
 
 /// Renders the card for `view`, with the countdown relative to `now_unix`.
@@ -483,15 +519,15 @@ pub fn render_card(view: &ApprovalView, now_unix: u64) -> RenderedCard {
         truncated = true;
         shrink(&mut fields);
     }
-    let (mut lines, cut) = assemble(&fields, truncated, now_unix);
+    let (mut lines, mut quoted, cut) = assemble(&fields, truncated, now_unix);
     if cut && !truncated {
         // Unreachable in practice (shrinking runs whenever the card does not
         // fit), but a cut card always carries the notice.
         truncated = true;
-        lines = assemble(&fields, true, now_unix).0;
+        (lines, quoted, _) = assemble(&fields, true, now_unix);
     }
     RenderedCard {
-        html: join_html(&lines),
+        html: join_html(&lines, quoted),
         plain_text: join_plain(&lines),
         truncated,
     }
@@ -623,9 +659,14 @@ mod tests {
             .replace("&amp;", "&")
     }
 
-    /// Every tag is one of `b`, `i`, `code`, properly nested and closed, and
-    /// no raw `<`, `>` or `"` appears outside a tag.
+    /// Every tag is one of `b`, `i`, `code`, or one outer
+    /// `<blockquote expandable>`; tags are properly nested and closed, and no
+    /// raw `<`, `>` or `"` appears outside a tag.
     fn assert_well_formed(html: &str) {
+        assert!(
+            html.matches("<blockquote expandable>").count() <= 1,
+            "{html}"
+        );
         let mut stack: Vec<String> = Vec::new();
         let mut rest = html;
         while let Some(start) = rest.find('<') {
@@ -637,9 +678,12 @@ mod tests {
             let tag = &rest[start + 1..end];
             if let Some(name) = tag.strip_prefix('/') {
                 assert_eq!(stack.pop().as_deref(), Some(name), "{html}");
+            } else if tag == "blockquote expandable" {
+                assert!(stack.is_empty(), "nested blockquote");
+                stack.push("blockquote".to_owned());
             } else {
                 assert!(["b", "i", "code"].contains(&tag), "unexpected tag {tag}");
-                assert!(stack.is_empty(), "nested tag {tag}");
+                assert!(stack.iter().all(|t| t == "blockquote"), "nested tag {tag}");
                 stack.push(tag.to_owned());
             }
             rest = &rest[end + 1..];
@@ -669,38 +713,59 @@ mod tests {
         let card = render_card(&v, DEADLINE - 10);
         assert!(
             card.html
-                .contains("<code>&lt;script&gt;&amp;&quot;x&quot;</code>"),
+                .contains("<code>gh '&lt;script&gt;&amp;&quot;x&quot;'</code>"),
             "{}",
             card.html
         );
         assert!(card.html.contains("<code>/tmp/&lt;b&gt;</code>"));
-        assert!(card.plain_text.contains("argv[0] <script>&\"x\""));
+        assert!(card.plain_text.starts_with("🔐 gh '<script>&\"x\"'\n"));
         check_consistent(&card);
     }
 
     #[test]
-    fn renders_every_view_field() {
+    fn command_line_quotes_tokens() {
+        let cases: [(&[&str], &str); 8] = [
+            (&[], "gh"),
+            (&["api", "/user"], "gh api /user"),
+            (
+                &["pr", "merge", "42", "--admin=true"],
+                "gh pr merge 42 --admin=true",
+            ),
+            (
+                &["issue", "create", "--title", "fix bug"],
+                "gh issue create --title 'fix bug'",
+            ),
+            (&["it's"], r"gh 'it'\''s'"),
+            (&[""], "gh ''"),
+            (&["é"], "gh 'é'"),
+            (&["a;rm -rf /", "$HOME"], "gh 'a;rm -rf /' '$HOME'"),
+        ];
+        for (argv, want) in cases {
+            let argv: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
+            assert_eq!(command_line("gh", &argv), want, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn renders_compact_card() {
         let card = render_card(&spec_view(), DEADLINE - 180);
         let expected = "\
-🔐 pvault approval <code>K7Q2M9XD</code>
-<b>tool</b> <code>gh</code> · <b>exec</b> <code>/usr/bin/gh</code>
-<b>rule</b> <code>approve_prefixes: pr merge</code>
-<b>argv[0]</b> <code>pr</code>
-<b>argv[1]</b> <code>merge</code>
-<b>argv[2]</b> <code>42</code>
-<b>argv[3]</b> <code>--squash</code>
+🔐 <code>gh pr merge 42 --squash</code>
 <b>cwd</b> <code>/home/me/src/shop</code>
+⚠️ CHANGED <b>config</b> <code>/home/me/src/shop/.git/config</code> <code>c0ff0123456789ab</code>
+<blockquote expandable><b>approval</b> <code>K7Q2M9XD</code>
+<b>rule</b> <code>approve_prefixes: pr merge</code>
+<b>tool</b> <code>gh</code> · <b>exec</b> <code>/usr/bin/gh</code>
 <b>workspace</b> <code>/home/me/src/shop</code>
 <b>socket</b> <code>host</code> · <b>peer</b> <code>uid=1000 pid=31337 exe=/usr/bin/node</code>
 <b>secrets</b> <code>GH_TOKEN ← gh.token</code>
-<b>config</b> <code>/home/me/src/shop/.git/config</code> <code>c0ff0123456789ab</code> ⚠️ CHANGED
-<b>config</b> <code>/home/me/src/shop/.env</code> <code>absent</code>
+<b>config</b> <code>/home/me/src/shop/.env</code> <code>absent</code></blockquote>
 ⏱ expires 14:08:01 UTC (180 s)";
         assert_eq!(card.html, expected);
         assert!(!card.truncated);
         assert!(card
             .plain_text
-            .starts_with("🔐 pvault approval K7Q2M9XD\ntool gh · exec /usr/bin/gh\n"));
+            .starts_with("🔐 gh pr merge 42 --squash\ncwd /home/me/src/shop\n"));
         assert!(card
             .plain_text
             .ends_with("\n⏱ expires 14:08:01 UTC (180 s)"));
@@ -724,16 +789,16 @@ mod tests {
     }
 
     #[test]
-    fn empty_argv_token_renders_italic_empty() {
+    fn empty_argv_token_renders_quoted_empty() {
         let mut v = spec_view();
         v.argv = vec!["".into(), "x".into()];
         let card = render_card(&v, DEADLINE);
         assert!(
-            card.html.contains("<b>argv[0]</b> <i>(empty)</i>\n"),
+            card.html.starts_with("🔐 <code>gh '' x</code>\n"),
             "{}",
             card.html
         );
-        assert!(card.plain_text.contains("argv[0] (empty)\n"));
+        assert!(card.plain_text.starts_with("🔐 gh '' x\n"));
         assert!(!card.html.contains("<code></code>"));
         check_consistent(&card);
     }
@@ -781,14 +846,17 @@ mod tests {
         ];
         let card = render_card(&v, DEADLINE);
         assert!(
-            card.html
-                .contains("<b>config</b> <code>/a</code> <code>absent</code> ⚠️ CHANGED\n"),
+            card.html.contains(
+                "<b>cwd</b> <code>/home/me/src/shop</code>\n\
+                 ⚠️ CHANGED <b>config</b> <code>/a</code> <code>absent</code>\n\
+                 <blockquote expandable>"
+            ),
             "{}",
             card.html
         );
         assert!(card
             .html
-            .contains("<b>config</b> <code>/b</code> <code>0123</code>\n"));
+            .contains("<b>config</b> <code>/b</code> <code>0123</code></blockquote>\n"));
         check_consistent(&card);
     }
 
@@ -812,7 +880,9 @@ mod tests {
             .html
             .contains("approve locally with pvault approve <code>K7Q2M9XD</code> if trusted"));
         // Nothing else was shortened.
-        assert!(card.plain_text.contains("argv[2] aaaa…(+1234 bytes)\n"));
+        assert!(card
+            .plain_text
+            .starts_with("🔐 gh pr merge 'aaaa…(+1234 bytes)' --squash\n"));
         check_consistent(&card);
         assert!(!render_card(&spec_view(), DEADLINE)
             .plain_text
@@ -863,6 +933,8 @@ mod tests {
         let card = render_card(&v, 0);
         assert!(card.truncated);
         check_consistent(&card);
+        let first = card.plain_text.lines().next().unwrap();
+        assert!(first.ends_with(" more)"), "{first}");
         assert!(card.plain_text.contains(TRUNCATED_NOTICE_PREFIX));
         assert!(card.plain_text.contains("⏱ expires "));
 
@@ -906,8 +978,31 @@ mod tests {
         let plain = join_plain(&lines);
         assert_eq!(plain, "head\nargv[0] 😀😀…");
         assert!(plain.encode_utf16().count() <= 19);
-        let html = join_html(&lines);
+        let html = join_html(&lines, 0..0);
         assert_eq!(html, "head\n<b>argv[0]</b> <code>😀😀…</code>");
+    }
+
+    #[test]
+    fn hard_cap_inside_details_closes_blockquote() {
+        let mut lines = vec![
+            Line(vec![Seg::Code("gh api /user".into())]),
+            Line(vec![Seg::Label("rule".into()), Seg::Text(" r".into())]),
+            Line(vec![
+                Seg::Label("exec".into()),
+                Seg::Code(" /usr/bin/gh".into()),
+            ]),
+            Line(vec![Seg::Text("dropped".into())]),
+        ];
+        // "gh api /user\nrule r\n" is 20 units; 5 more slice the exec line.
+        assert!(hard_cap(&mut lines, 25));
+        assert_eq!(lines.len(), 3);
+        let html = join_html(&lines, 1..lines.len());
+        assert_eq!(
+            html,
+            "<code>gh api /user</code>\n<blockquote expandable><b>rule</b> r\n<b>exec</b><code>…</code></blockquote>"
+        );
+        assert_well_formed(&html);
+        assert_eq!(html_to_plain(&html), join_plain(&lines));
     }
 
     #[test]

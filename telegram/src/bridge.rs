@@ -49,8 +49,9 @@ use crate::telegram::{
 /// Upper bound on queued non-callback outbound jobs (and, separately, on
 /// queued callback answers).
 pub const OUTBOUND_CAP: usize = 128;
-/// The only entity kinds a sent card may come back with.
-pub const ALLOWED_ENTITY_TYPES: [&str; 3] = ["bold", "code", "italic"];
+/// The only entity kinds a sent card may come back with
+/// (`expandable_blockquote` holds the collapsed details).
+pub const ALLOWED_ENTITY_TYPES: [&str; 4] = ["bold", "code", "italic", "expandable_blockquote"];
 /// Outbound network-error backoff; the job is dropped after the last one.
 pub const OUTBOUND_RETRY_SECS: [u64; 4] = [1, 2, 5, 30];
 /// Bounds applied to a `retry_after` before sleeping.
