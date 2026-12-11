@@ -318,6 +318,48 @@ The **Rules…** button in the menu bar popover (next to Quit) opens a window th
 
 **Threat model.** Mode H rules apply: an agent running as your UID on the host can replace or watch the `policy-stdio` relay. It then sees the policy text (already readable on disk) and the vault's **secret names** (never secret values), and it can drop or delay traffic. It cannot learn the password, escalate the session beyond `read` / `preview` / `commit` of the global policy, or alter or replay messages (they are MAC'd end to end between the helper and `pvaultd`), so the daemon only signs bytes the Mac built and you reviewed. Full same-UID compromise of `pvaultd` itself stays out of scope, as above.
 
+### Vault control and audit from the Mac
+
+A **Vault** strip in the menu bar popover (between the connection line and the tabs) shows the vault status on the SSH host and controls it. Like **Rules…**, it needs only a valid `sshTarget` and `remoteBin`, not a registered approver key. Each action runs the bundled `pvault ctl-client` once, which spawns `ssh -T … <host> pvault ctl-stdio` (a frame relay to `admin.sock` on the host).
+
+- **Unlock…** (15 min, 1 hour or 8 hours; 8 hours matches `pvault unlock`) unlocks a locked vault with the master password.
+- **+TTL** ("Keep unlocked 15 min / 1 hour / 8 hours") sets how long an unlocked vault stays unlocked, clamped by the host's session cap.
+- **Lock** locks the vault at once.
+- **Forget** wipes the cached password on this Mac (the vault is not locked). The line "Password cached · N min left" and its **Forget** button show only while a password is cached.
+- **Details** lists the last status: mlock, KDF, weak-password flag, signer fingerprint, policy generation, `pvaultd` pid and the time it was fetched, marked "(authenticated)" when it came from a MAC'd session op and "(unauthenticated)" otherwise. The status refreshes when the popover opens (at most every 10 s), after every action and on ⟳; while the approver stream is connected, its live locked/TTL values take precedence.
+- **Audit…** (next to **Rules…**) opens a read-only window over the host's audit log, with filters, search and **Verify Chain**.
+
+**Lock** needs only a confirmation, never the password or Touch ID. The confirmation says how many pending approvals it cancels; locking cancels every pending approval, cuts agents off at once and wipes the cached password on this Mac before the request is sent. Because a plain lock request is not authenticated, the result is shown as "(unauthenticated)"; if the request fails or times out the strip says in red that the vault may still be unlocked.
+
+**The Unlock trade-off (Mode H).** **Unlock** sends `ROOT`, the key derived from your password, through the host relay, the same trust as typing the password into `ssh <host> pvault unlock`. A same-UID adversary on the host that replaces or watches the relay can capture `ROOT`, which opens `vault.pv`: every secret value, the policy signing key (`signer_seed`) and the audit MAC key (`audit_mac_key`). `pvault passwd` re-keys the vault but does **not** rotate `signer_seed`, `audit_mac_key` or existing secrets: after a suspected compromise, rotate the secrets and re-create the vault. With a cached password, Unlock asks for an explicit confirmation before sending `ROOT`; if the live approver stream says the vault is unlocked while the relay says it is locked, the confirmation and the password prompt lead with a warning that the relay may be forging "locked". If the vault turns out to be already unlocked, no `ROOT` is sent and the strip suggests **+TTL**.
+
+**+TTL and Audit never send `ROOT` or `K_auth`.** They authenticate a session with a MAC derived from the password on the Mac; the password and the keys derived from it never cross SSH, and a relay that has not captured `ROOT` can drop or delay these requests but not read keys or forge replies.
+
+**Touch ID.** With **Require Touch ID (approve, vault control, audit and rules)** enabled, **Unlock**, **+TTL**, reading the audit log and **Verify Chain** each need Touch ID, even with a cached password; if Touch ID is unavailable the action is refused before any password prompt, without a password fallback. **Lock**, status refresh, **Forget** and **Deny** never need Touch ID. Cancelling Touch ID keeps the cached password and starts nothing.
+
+**Shared password cache.** Rules, Unlock, +TTL and Audit share one RAM-only password cache with a 10-minute absolute TTL (use does not extend it). It is wiped on:
+
+| Trigger | Reason |
+|---|---|
+| 10 minutes after the password was entered | TTL |
+| The Mac goes to sleep | sleep |
+| The screen locks | screen lock |
+| Popover **Lock** (confirmed) | vault locked |
+| Popover **Forget** or Rules **Forget Password** | forget |
+| A wrong password (`auth_failed` or `wrong_password_or_tampered`) | wrong password |
+| **Require Touch ID** turned off | Touch ID disabled |
+| `sshTarget` or `remoteBin` changes | host changed |
+| The **last** open Rules or Audit window closes | window closed |
+| Quitting the app | quit |
+
+Every wipe also stops a running helper, except an in-flight **Lock** (which carries no secret).
+
+**Shared KDF pin.** Rules, vault control and Audit share one trust-on-first-use KDF pin per SSH target (**Settings → Forget host KDF pins** clears them). The pin is saved only after a MAC'd session op succeeds (`ready{session}`, as in +TTL, Audit or Rules, or an "already unlocked" reply), **never after Unlock**, because a relay that captured `ROOT` could forge the unlock reply. A host that was only ever unlocked from the Mac therefore stays unpinned until the first +TTL, Audit or Rules action, and the Unlock prompt says "Host KDF is not yet pinned". On a mismatch the KDF sheet offers Cancel or Trust & Retry; on Unlock, Trust & Retry applies to that attempt only and does not overwrite the stored pin.
+
+**Host setup.** Upgrade `pvault` on the host, restart `pvaultd`, and rebuild the app (`macos/scripts/build-app.sh`) so the bundled helper matches. Unlock, +TTL and Audit run `pvault ctl-stdio` over SSH, which refuses a daemon running an older binary ("restart pvaultd on the host"). Lock and status refresh run `pvault ctl-stdio --control-only`, so an older daemon still allows **Lock** and status. A host `pvault` without `ctl-stdio` gives "upgrade pvault on the host"; a stopped daemon gives "pvaultd is not running".
+
+**Audit viewer.** The **Audit…** window is read-only: it shows the newest audit lines (control and bidi characters are escaped; nothing is written back) and says when the reply size limit cut the list. Lines are unverified until **Verify Chain** runs; Verify Chain attests the whole chain on the host at the time of verification (not only the listed lines), assuming the relay never captured `ROOT` through an earlier Unlock.
+
 ---
 
 ## Development & Verification

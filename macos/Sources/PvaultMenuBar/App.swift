@@ -45,6 +45,9 @@ final class AppModel: ObservableObject {
         now: Date.init
     )
 
+    /// Popover Vault strip state (status, Unlock, +TTL, Lock); created on first use.
+    lazy var vaultControl: VaultControlModel = makeVaultControl()
+
     @Published var keyState: KeyState = .loading
     @Published var activeTab: PopoverTab = .approvals
     @Published var focusedApprovalId: String?
@@ -62,6 +65,7 @@ final class AppModel: ObservableObject {
     private var keyLoadTask: Task<Void, Never>?
     private var copiedClearTask: Task<Void, Never>?
     private var policyEditorWindowController: PolicyEditorWindowController?
+    private var vaultPanelController: VaultPasswordPanelController?
 
     convenience init() {
         self.init(
@@ -103,6 +107,46 @@ final class AppModel: ObservableObject {
         if openSecureWindows.isEmpty {
             passwordCache.wipe(.windowClosed)
         }
+    }
+
+    // MARK: - Vault control
+
+    private func makeVaultControl() -> VaultControlModel {
+        let model = VaultControlModel(
+            settings: settings,
+            cache: passwordCache,
+            runnerFactory: { CtlClientRunner() },
+            touchID: SystemTouchID(unavailableMessage: TouchIDGate.controlUnavailableMessage),
+            confirmer: AlertVaultConfirmer(),
+            engineStatus: { [weak self] in
+                guard let self else { return nil }
+                let ready: Bool
+                if case .ready = self.engine.state {
+                    ready = true
+                } else {
+                    ready = false
+                }
+                let status = self.engine.status
+                return EngineVaultStatus(ready: ready, locked: status?.locked ?? true, ttlSecs: status?.ttl)
+            },
+            canControl: { [weak self] in
+                self?.canOpenPolicyEditor ?? false
+            },
+            pendingCount: { [weak self] in
+                self?.engine.pending.count ?? 0
+            },
+            now: Date.init
+        )
+        model.onOpenPopover = { [weak self] in
+            self?.onOpenPopover?()
+        }
+        vaultPanelController = VaultPasswordPanelController(model: model)
+        return model
+    }
+
+    /// The popover was shown: refresh the vault status (at most every 10 s).
+    func popoverDidOpen() {
+        vaultControl.popoverOpened()
     }
 
     // MARK: - Rules window
@@ -530,7 +574,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = item
 
         popover.behavior = .transient
-        popover.contentSize = NSSize(width: 460, height: 580)
+        popover.contentSize = NSSize(width: 460, height: 620)
         popover.contentViewController = NSHostingController(rootView: PopoverView(model: model))
 
         model.onOpenPopover = { [weak self] in
@@ -567,6 +611,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         // Wipe the rules password, stop its helper and drop drafts without asking.
         model?.policyEditor.shutdown()
+        // Stop any vault-control helper and close its panel.
+        model?.vaultControl.shutdown()
         model?.engine.stop()
         if let screenUnlockObserver {
             DistributedNotificationCenter.default().removeObserver(screenUnlockObserver)
@@ -634,6 +680,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         }
         NSApp.activate(ignoringOtherApps: true)
+        model?.popoverDidOpen()
     }
 
     private func updateStatusIcon() {
