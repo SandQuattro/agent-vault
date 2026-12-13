@@ -928,6 +928,74 @@ fn aws_mode_c_recursive_denied() {
 }
 
 #[test]
+fn wrangler_mode_c_deploy_denied() {
+    let mut s = setup();
+    let mut text = policy_text(&s.root, 3, true).replace(
+        "tools = [\"fake\", \"gh\", \"aws\"]",
+        "tools = [\"fake\", \"gh\", \"aws\", \"wrangler\"]",
+    );
+    assert!(text.contains("tools = [\"fake\", \"gh\", \"aws\", \"wrangler\"]"));
+    text.push('\n');
+    text.push_str(&tool_section(
+        "wrangler",
+        &tool_copy(&s.root, "wrangler"),
+        "preset = \"wrangler\"\n",
+    ));
+    commit_global(&s.root, &mut s.admin, &text);
+    match raw_exec(&s.root, "wrangler", &["deploy"], "/workspace") {
+        Outcome::Denied(code, msg) => {
+            assert_eq!(code, DenyCode::ArgDenied);
+            assert!(msg.contains("deny_prefixes: deploy"), "{msg}");
+        }
+        other => panic!("expected arg_denied, got {other:?}"),
+    }
+    let d = dump(raw_exec(
+        &s.root,
+        "wrangler",
+        &["deployments", "list"],
+        "/workspace",
+    ));
+    assert_eq!(d["argv"], serde_json::json!(["deployments", "list"]));
+}
+
+#[test]
+fn aws_mode_c_cloudformation_package_denied() {
+    let s = setup();
+    match raw_exec(
+        &s.root,
+        "aws",
+        &[
+            "cloudformation",
+            "package",
+            "--template-file",
+            "t.yaml",
+            "--s3-bucket",
+            "b",
+        ],
+        "/workspace",
+    ) {
+        Outcome::Denied(code, msg) => {
+            assert_eq!(code, DenyCode::ArgDenied);
+            assert!(
+                msg.contains("deny_prefixes: cloudformation package"),
+                "{msg}"
+            );
+        }
+        other => panic!("expected arg_denied, got {other:?}"),
+    }
+    let d = dump(raw_exec(
+        &s.root,
+        "aws",
+        &["cloudformation", "describe-stacks"],
+        "/workspace",
+    ));
+    assert_eq!(
+        d["argv"],
+        serde_json::json!(["cloudformation", "describe-stacks"])
+    );
+}
+
+#[test]
 fn gh_run_download_requires_approval_in_mode_c() {
     let mut s = setup();
     // `gh run download` waits for operator approval, then runs.
