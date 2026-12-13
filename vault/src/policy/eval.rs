@@ -107,6 +107,7 @@ pub struct EffectiveRules {
     pub approve_tokens_ci: Vec<String>,
     pub path_exempt_prefixes: Vec<Vec<String>>,
     pub max_extra_positionals: Option<u32>,
+    /// Rejects argv containing any [`SHELL_META`] substring.
     pub deny_shell_meta: bool,
     pub approve_all: bool,
     /// Global `[tools.X.env]` overridden by applicable manifests.
@@ -576,7 +577,10 @@ pub fn effective_rules(
 pub const MAX_ARGV_TOKENS: usize = 1024;
 /// Maximum total bytes across all argv tokens [`check_args`] accepts.
 pub const MAX_ARGV_BYTES: usize = 262_144;
-/// Substrings rejected with `shell_meta_denied` when `deny_shell_meta` is set.
+/// Substrings rejected with `shell_meta_denied` when `deny_shell_meta` is set:
+/// command substitution (`` ` ``, `$(`), parameter expansion (`${`) and line
+/// breaks. It is not a shell-injection filter: tools run without a shell, and
+/// `;`, `|`, `&`, `>`, quotes pass through.
 pub const SHELL_META: [&str; 5] = ["`", "$(", "${", "\n", "\r"];
 
 /// Outcome of a successful [`check_args`].
@@ -727,7 +731,8 @@ fn arg_denied(message: impl Into<String>) -> Denial {
 /// token count / total bytes / NUL; empty argv; `sole_options` or
 /// `allow_prefixes` (incl. option-led `leading_options` and their
 /// `max_extra_positionals`); `deny_prefixes`; `deny_options`; `deny_tokens`;
-/// `deny_shell_meta` (`shell_meta_denied`); `max_extra_positionals`.
+/// `deny_shell_meta` (command substitution, `${` parameter expansion and line
+/// breaks, `shell_meta_denied`); `max_extra_positionals`.
 ///
 /// `deny_options` inspects every flag token, including tokens after `--`:
 /// a value-taking option may consume the `--` itself (pflag, GNU getopt

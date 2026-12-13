@@ -139,6 +139,10 @@ pub struct ArgRules {
     pub approve_tokens_ci: Vec<String>,
     pub path_exempt_prefixes: Vec<Vec<String>>,
     pub max_extra_positionals: Option<u32>,
+    /// Default `true`: rejects argv tokens with command substitution (`` ` ``,
+    /// `$(`), parameter expansion (`${`) or line breaks (see
+    /// `crate::policy::eval::SHELL_META`); not a general shell-metacharacter
+    /// filter.
     #[serde(default = "default_true")]
     pub deny_shell_meta: bool,
 }
