@@ -7,7 +7,7 @@ A local, pure-Rust secret broker that enables AI coding agents such as Claude Co
 
 Built with post-quantum cryptography and steganography, pvault is designed to keep secrets out of the agent’s context, environment, and conversation history.
 
-Supports gh, wrangler, aws, psql, stripe, glab, and explicitly pinned custom executables.
+Built-in presets for gh, wrangler, aws, psql and stripe. Any other CLI (for example glab) runs as an explicitly pinned custom executable with its own argument rules.
 
 > **Interactive diagram:** open [docs/pvault-how-it-works.html](docs/pvault-how-it-works.html) in any browser (zero build, no server needed).
 
@@ -22,9 +22,9 @@ Supports gh, wrangler, aws, psql, stripe, glab, and explicitly pinned custom exe
 1. The agent calls a normal CLI (`gh pr list`, `psql -c "SELECT ..."`, etc.).
 2. The shim forwards the request over an exec-only Unix socket (`agent.sock`) to the local daemon `pvaultd`.
 3. `pvaultd` verifies the **ML-DSA-87 signed policy** against the signer key held in the decrypted vault body, verifies the tool's **SHA-256 binary hash** (with `O_NOFOLLOW`), and checks argument/endpoint rules.
-4. For allowed commands, `pvaultd` spawns the pinned binary in an isolated ephemeral `HOME`, injects the secret only into that child process's `env`, and runs stdout/stderr through an exact **streaming scrubber** (redacting raw, base64, hex, JSON-escaped, and percent-encoded matches).
+4. For allowed commands, `pvaultd` spawns the pinned binary in an isolated ephemeral `HOME` by default (Mode H tools may set `home = "inherit"`), injects the secret only into that child process's `env`, and runs stdout/stderr through an exact **streaming scrubber** (redacting raw, base64, hex, JSON-escaped, and percent-encoded matches).
 5. Sensitive commands (`pr merge --admin`, `deploy`, `delete`, `api`, mutating SQL) pause and wait for explicit human confirmation via `pvault watch`, `pvault approve <ID>`, or a least-privilege remote approver such as the Telegram bridge (`pvault-tg`) or the macOS menu bar app (`PvaultMenuBar.app`).
-6. Every allow, deny, approval, and admin action is recorded in a tamper-evident **BLAKE3 MAC-chained audit log** with periodic **ML-DSA-87 checkpoints**.
+6. Every allow, deny, approval, and admin action is recorded in a tamper-evident **BLAKE3 MAC-chained audit log** with periodic **ML-DSA-87 checkpoints**. Without a witness off the host, deleting or truncating the tail of the log while the daemon is stopped is not detected.
 
 ---
 
@@ -43,7 +43,7 @@ export PATH="$HOME/.pvault/bin:$PATH"
 # 3. Unlock the vault (auto-starts pvaultd; default TTL 8h)
 pvault unlock --ttl 4h
 
-# 4. Run 18 security & hygiene checks
+# 4. Run 19 security & hygiene checks
 pvault doctor
 
 # 5. Store a secret (hidden TTY prompt, or pipe with --stdin)
@@ -86,7 +86,7 @@ pvault watch
 ### Threat Model Honesty: Mode H vs Mode C
 
 - **Mode H (host, same UID):** prevents accidental secret exposure in `.env`, agent `env`, and transcripts, and gates risky commands. It is **not** a hard security boundary against a prompt-injected agent with shell access running under your own UID. `pvault doctor` states this upfront.
-- **Mode C (container / sandbox):** configure `[[agent_sockets]]` in `~/.pvault/policy.toml` and mount **only** `~/.pvault/run/sockets/<name>:/run/pvault` into the container. The agent cannot reach `admin.sock`, `vault.pv`, host `/proc`, or files outside the mapped workspace.
+- **Mode C (container / sandbox):** configure `[[agent_sockets]]` in `~/.pvault/policy.toml` and mount **only** `~/.pvault/run/sockets/<name>:/run/pvault` into the container. The agent process cannot reach `admin.sock`, `approver.sock`, `vault.pv`, the global policy (`policy.toml`, `policy.toml.sig`), or host `/proc`. Brokered tools still run **on the host** under your UID. What Mode C enforces is argv and path-token checks (file arguments must resolve inside the workspace), a cleaned child env and an isolated `HOME`. It is **not** an OS-level sandbox: a tool can still read a host file or directory named inside another file or config (such as `pages_build_output_dir` in `wrangler.toml`, or `.git/config`), a symlink inside a directory argument, or a file argument swapped for a symlink after the check. On an agent socket pvault also refuses tools with `home = "inherit"`, `wrangler deploy` / `publish` / `dev` / `versions upload` / `pages dev`, and `aws cloudformation package`. Run those on the host — first reviewing the build command in whichever Wrangler config is loaded (`wrangler.json`, `wrangler.jsonc`, `wrangler.toml`, or `.wrangler/deploy/config.json`) because the container agent can edit them and approving `deploy`/`dev`/`versions upload` runs that command with your token, and checking local artifact paths in the CloudFormation template before running `aws cloudformation package` (which is not approval-gated on the host).
 
 ---
 
@@ -233,7 +233,7 @@ How it behaves:
 - Chat commands: `/status` (engine state, vault TTL, pending count, approver, effective mode), `/pending` (re-send every open card), `/start` (help).
 - If the config says `approve` but the policy entry is `notify_only = true`, the bridge acts as notify-only and logs a warning.
 
-**Which mode.** In Mode H (agents run as your UID on this host) an agent can read the bridge's key and approve itself. Use `mode = "notify-only"` there and register the approver with `--notify-only` (`notify_only = true`); the daemon enforces it whatever the bridge does. In Mode C (agents in containers without access to the host files), use `mode = "approve"` and limit it with `--tools`, e.g. `pvault approver add telegram --pubkey … --tools gh`.
+**Which mode.** In Mode H (agents run as your UID on this host) an agent can read the bridge's key and approve itself. Use `mode = "notify-only"` there and register the approver with `--notify-only` (`notify_only = true`); the daemon enforces it whatever the bridge does. In Mode C (agents in containers that cannot reach the daemon or bridge key files), use `mode = "approve"` and limit it with `--tools`, e.g. `pvault approver add telegram --pubkey … --tools gh`.
 
 **Privacy.** Telegram's servers see every card: argv, cwd, workspace and secret names, never secret values. Bot chats are not end-to-end encrypted. Keep sensitive tools off Telegram with `tools`. Treat the bot token as a credential: if it leaks, revoke it in @BotFather (`/revoke`) and update `bot.token`. Enable two-step verification on your Telegram account, because anyone holding it can tap Approve in `approve` mode.
 
@@ -294,7 +294,7 @@ EOF
 - Built for self-signed / local use: no Apple Developer account, no notarization, and no App Sandbox (the app spawns `ssh` and reads `~/.ssh`).
 - The approver seed lives only in the file-based login Keychain (not iCloud / Data Protection Keychain).
 - While explicit seed and init-line byte buffers are overwritten with zeros (`memset_s`), transient Swift `Data` / `[UInt8]` copies from Security APIs cannot be guaranteed wiped in memory.
-- Keeping the approver key on your Mac raises the bar against prompt-injected agents on the Linux host, but **Mode H is still not a hard boundary** against full same-UID compromise on the daemon host (see `pvault doctor` and Mode C above).
+- Keeping the approver key on your Mac raises the bar against prompt-injected agents on the Linux host, but **Mode H is still not a hard boundary** against full same-UID compromise on the daemon host (see `pvault doctor`; Mode C is stronger but not an OS-level sandbox, see above).
 
 ### Editing tool rules from the Mac
 
