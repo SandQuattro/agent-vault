@@ -162,6 +162,7 @@ static WRANGLER: Preset = Preset {
         &["versions", "upload"],
         &["pages", "deploy"],
         &["pages", "functions"],
+        &["pages", "dev"],
         &["dev"],
     ],
     approve_tokens_ci: &[],
@@ -351,6 +352,8 @@ pub fn preset(name: PresetName) -> &'static Preset {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModeCRules {
     pub extra_deny_options: Vec<&'static str>,
+    /// Command prefixes denied on a Mode C socket (unioned into `deny_prefixes`).
+    pub extra_deny_prefixes: Vec<Vec<&'static str>>,
     pub extra_approve_prefixes: Vec<Vec<&'static str>>,
     pub immutable_env: Vec<(&'static str, &'static str)>,
     pub required_static_env: Vec<&'static str>,
@@ -376,11 +379,22 @@ pub fn mode_c_rules(name: PresetName, allow_git_workspace: bool) -> ModeCRules {
             required_static_env: vec!["GH_REPO"],
             ..ModeCRules::default()
         },
-        PresetName::Aws => ModeCRules {
-            extra_deny_options: vec!["--recursive", "--follow-symlinks"],
+        PresetName::Wrangler => ModeCRules {
+            extra_deny_prefixes: vec![
+                vec!["deploy"],
+                vec!["publish"],
+                vec!["dev"],
+                vec!["versions", "upload"],
+                vec!["pages", "dev"],
+            ],
             ..ModeCRules::default()
         },
-        PresetName::Wrangler | PresetName::Psql | PresetName::Stripe => ModeCRules::default(),
+        PresetName::Aws => ModeCRules {
+            extra_deny_options: vec!["--recursive", "--follow-symlinks"],
+            extra_deny_prefixes: vec![vec!["cloudformation", "package"]],
+            ..ModeCRules::default()
+        },
+        PresetName::Psql | PresetName::Stripe => ModeCRules::default(),
     }
 }
 
@@ -971,6 +985,7 @@ STRIPE_*";
                 "versions upload",
                 "pages deploy",
                 "pages functions",
+                "pages dev",
                 "dev"
             ])
         );
@@ -1135,11 +1150,13 @@ STRIPE_*";
         assert_eq!(gh.required_static_env, vec!["GH_REPO"]);
         assert_eq!(gh.extra_approve_prefixes, vec![vec!["run", "download"]]);
         assert!(gh.extra_deny_options.is_empty());
+        assert!(gh.extra_deny_prefixes.is_empty());
 
         let ghw = mode_c_rules(PresetName::Gh, true);
         assert!(ghw.immutable_env.is_empty());
         assert!(ghw.required_static_env.is_empty());
         assert!(ghw.extra_deny_options.is_empty());
+        assert!(ghw.extra_deny_prefixes.is_empty());
         assert_eq!(
             ghw.extra_approve_prefixes,
             vec![
@@ -1158,10 +1175,27 @@ STRIPE_*";
                 aws.extra_deny_options,
                 vec!["--recursive", "--follow-symlinks"]
             );
+            assert_eq!(
+                aws.extra_deny_prefixes,
+                vec![vec!["cloudformation", "package"]]
+            );
             assert!(aws.extra_approve_prefixes.is_empty());
             assert!(aws.immutable_env.is_empty());
             assert!(aws.required_static_env.is_empty());
-            for other in [PresetName::Wrangler, PresetName::Psql, PresetName::Stripe] {
+            assert_eq!(
+                mode_c_rules(PresetName::Wrangler, flag),
+                ModeCRules {
+                    extra_deny_prefixes: vec![
+                        vec!["deploy"],
+                        vec!["publish"],
+                        vec!["dev"],
+                        vec!["versions", "upload"],
+                        vec!["pages", "dev"],
+                    ],
+                    ..ModeCRules::default()
+                }
+            );
+            for other in [PresetName::Psql, PresetName::Stripe] {
                 assert_eq!(
                     mode_c_rules(other, flag),
                     ModeCRules::default(),
