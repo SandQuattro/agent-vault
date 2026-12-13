@@ -153,9 +153,11 @@ fn write_file(path: &Path, data: &[u8], restore: bool) -> PvResult<()> {
     fs_io::write_atomic(path, data, 0o600, true)
 }
 
-/// Writes `policy.toml` then `policy.toml.sig`. If the signature cannot be
-/// written, the `previous` policy bytes are written back so the pair on
-/// disk stays the old valid one.
+/// Writes the policy file, then its `.sig`. If the signature cannot be
+/// written, the `previous` policy bytes are written back (for the daemon
+/// editor that is the old valid pair; for `sign_flow` it is the pre-signing
+/// file). Error messages name both files by their file names (`policy.toml`
+/// or `.pvault.toml`, and the `.sig` next to it).
 pub(crate) fn write_policy_pair(
     policy: &Path,
     sig: &Path,
@@ -167,18 +169,23 @@ pub(crate) fn write_policy_pair(
     let Err(e) = write_file(sig, sig_text, false) else {
         return Ok(());
     };
+    let sig_name = sig.file_name().unwrap_or(sig.as_os_str()).to_string_lossy();
+    let policy_name = policy
+        .file_name()
+        .unwrap_or(policy.as_os_str())
+        .to_string_lossy();
     match write_file(policy, previous, true) {
         Ok(()) => Err(PvError::new(
             ErrorCode::IoError,
             format!(
-                "cannot write policy.toml.sig: {}; previous policy.toml restored",
+                "cannot write {sig_name}: {}; previous {policy_name} restored",
                 e.message
             ),
         )),
         Err(e2) => Err(PvError::new(
             ErrorCode::IoError,
             format!(
-                "cannot write policy.toml.sig: {}; restoring policy.toml also failed: {}; \
+                "cannot write {sig_name}: {}; restoring {policy_name} also failed: {}; \
                  run pvault policy verify on the host",
                 e.message, e2.message
             ),
