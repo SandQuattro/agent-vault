@@ -1,7 +1,7 @@
 # Audit Policy Fixes Implementation Plan v1.0
 
 **Date:** 2026-12-12 (synced with hill-climbed spec on 2026-12-13)
-**Status:** approved
+**Status:** done
 **Spec:** ./spec.md
 **Goal:** Close the policy-level audit findings V-12, V-03, V-01 (part 1) and V-05, and make the README, the HTML explainer, doctor's opening statement / `mode_h_boundary` check and the `deny_shell_meta` doc comments say only what the code enforces.
 **Architecture:** P1 adds `wrangler pages dev` to the Wrangler approval list and a new `ModeCRules::extra_deny_prefixes` field that `effective_rules` unions into `deny_prefixes` on Mode C sockets (Wrangler `deploy` / `publish` / `dev` / `versions upload` / `pages dev`, AWS `cloudformation package`). P2 makes `evaluate` step 5 refuse a `home = "inherit"` tool on a Mode C socket with `mode_unsupported`, and adds the doctor check `mode_c_home_inherit`. P3 routes `sign_flow` through a new `write_signed_pair`, which reuses the daemon's `write_policy_pair` (restore on `.sig` failure); P4 and P5 are text only.

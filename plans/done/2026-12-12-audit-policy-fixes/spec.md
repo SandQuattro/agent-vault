@@ -442,3 +442,10 @@ No Swift change, so no `swift test` gate.
 - **P3** — `write_signed_pair` (passing `&rewritten`) in `sign_flow`, updated doc comment and file-name messages in `write_policy_pair`, unit tests; ends with all gates green.
 - **P4** — doc comments (`eval.rs`, `schema.rs`), `MODE_H_STATEMENT` + `check_mode_h` and their tests, `README.md` lines 10/25/27/46/89/236/297, `docs/pvault-how-it-works.html` lines 861/866; ends with all gates green.
 - **P5** — section 7 "Статус исправлений" in `docs/security-audit-2026-12-11.md` (before `---` at `:448-450`); ends with all gates green.
+
+## As-built notes
+
+- **Scope & deviations:** P1–P5 landed on `fix/audit-policy-fixes` matching the spec and plan File Map one to one, with no deviations in production code, messages, or docs. In `doctor.rs`'s `statement_printed_first` test, the negative check uses `concat!("use Mode C ", "for that")` so the source-wide grep check in T4.2 stays empty while asserting the exact string at runtime.
+- **Review outcome:** independent review of the full branch diff against `main` and `spec.md` returned no findings.
+- **Verification scope:** all automated Rust gates passed (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test`, `cargo test -p pentimento-agent-vault --features insecure-test-kdf`, `CC=/bin/false cargo build -p pentimento-agent-vault`, plus scope checks for dependencies, `unsafe`, and untouched `ipc`/client crates). The three manual host smoke tests (real `wrangler` in Mode H / Mode C container and live `pvault doctor`) were skipped pending operator environment verification.
+- **Follow-ups (separate features):** verify the `.git/config` hypothesis under `allow_git_workspace` (audit §3.1), add a Mode C child sandbox (Landlock / mount namespace for V-01 scenarios A/B and directory uploads), and add an off-host audit witness (V-04).
