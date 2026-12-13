@@ -57,8 +57,8 @@ pub struct Check {
     pub detail: String,
 }
 
-/// The spec's Mode H "Honest statement", verbatim; printed first by doctor.
-pub const MODE_H_STATEMENT: &str = "Mode H prevents accidental secret exposure (A0: no secrets in `.env`, agent env, or transcripts) and catches casual/non-adversarial leaks. It does **not** enforce a security boundary against a prompt-injected agent with shell access running under your own UID (A1/A2). Use Mode C (container/sandbox mounting only a workspace-pinned agent socket directory) for a real prompt-injection boundary.";
+/// The Mode H honest statement; printed first by doctor.
+pub const MODE_H_STATEMENT: &str = "Mode H prevents accidental secret exposure (A0: no secrets in `.env`, agent env, or transcripts) and catches casual/non-adversarial leaks. It does **not** enforce a security boundary against a prompt-injected agent with shell access running under your own UID (A1/A2). Mode C (container/sandbox mounting only a workspace-pinned agent socket directory) is stronger: the agent cannot reach `admin.sock`, `approver.sock`, `vault.pv` or the global policy (`policy.toml`, `policy.toml.sig`). It is not an OS-level sandbox: brokered tools still run on the host.";
 
 /// Outcome of one `policy_verify`: `Err((code, message))` on failure.
 pub type ScopeResult = Result<(), (ErrorCode, String)>;
@@ -300,7 +300,8 @@ fn check_mode_h() -> Check {
     #[allow(unused_mut)]
     let mut detail = String::from(
         "Mode H (same-UID shims) is not a security boundary against a prompt-injected \
-         agent running as your user; use Mode C for that",
+         agent running as your user; Mode C isolates the daemon's control sockets and \
+         files, though brokered tools still run on the host",
     );
     #[cfg(target_os = "macos")]
     detail.push_str(
@@ -1388,10 +1389,19 @@ mod tests {
     fn statement_printed_first() {
         assert!(MODE_H_STATEMENT.starts_with("Mode H prevents accidental secret exposure"));
         assert!(MODE_H_STATEMENT.contains("It does **not** enforce a security boundary"));
-        assert!(MODE_H_STATEMENT.ends_with("for a real prompt-injection boundary."));
+        assert!(MODE_H_STATEMENT.ends_with("brokered tools still run on the host."));
 
         let tmp = tempfile::tempdir().unwrap();
         let checks = collect_checks(&ctx_at(&tmp.path().join("pv")));
+        let mode_h_detail = &find(&checks, "mode_h_boundary").detail;
+        assert!(
+            !mode_h_detail.contains(concat!("use Mode C ", "for that")),
+            "{mode_h_detail}"
+        );
+        assert!(
+            mode_h_detail.contains("brokered tools still run on the host"),
+            "{mode_h_detail}"
+        );
         let report = render_report(&checks);
         let rest = report
             .strip_prefix(MODE_H_STATEMENT)
