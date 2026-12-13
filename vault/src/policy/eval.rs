@@ -498,6 +498,12 @@ pub fn effective_rules(
     if let (ModeKind::ContainerC, Some(name)) = (mode, rule.preset) {
         let c = mode_c_rules(name, rule.allow_git_workspace);
         union_into(&mut r.deny_options, &owned_strs(&c.extra_deny_options));
+        let deny: Vec<Vec<String>> = c
+            .extra_deny_prefixes
+            .iter()
+            .map(|p| owned_strs(p))
+            .collect();
+        union_into(&mut r.deny_prefixes, &deny);
         let extra: Vec<Vec<String>> = c
             .extra_approve_prefixes
             .iter()
@@ -2319,6 +2325,40 @@ mod tests {
         assert!(c
             .immutable_env
             .contains(&("GIT_DIR".to_owned(), "/nonexistent".to_owned())));
+        // Wrangler Mode C deny prefixes cannot be lifted by a manifest.
+        let wr = tool_rule(Some(PresetName::Wrangler));
+        let wh = effective_rules("wrangler", &wr, ModeKind::HostH, &[]).unwrap();
+        let wc = effective_rules("wrangler", &wr, ModeKind::ContainerC, &[]).unwrap();
+        assert!(wc.deny_prefixes.contains(&s(&["deploy"])));
+        assert!(!wh.deny_prefixes.contains(&s(&["deploy"])));
+        assert_eq!(
+            wh.deny_prefixes,
+            vec![s(&["login"]), s(&["logout"]), s(&["config"])]
+        );
+        assert_eq!(
+            wc.deny_prefixes,
+            vec![
+                s(&["login"]),
+                s(&["logout"]),
+                s(&["config"]),
+                s(&["deploy"]),
+                s(&["publish"]),
+                s(&["dev"]),
+                s(&["versions", "upload"]),
+                s(&["pages", "dev"]),
+            ]
+        );
+        let m_wr = mrule(|m| {
+            m.args.allow_prefixes = vec![s(&["deploy"])];
+            m.args.approve_prefixes = vec![s(&["deploy"])];
+        });
+        let wc_m =
+            effective_rules("wrangler", &wr, ModeKind::ContainerC, &[(pb("/w"), &m_wr)]).unwrap();
+        assert!(wc_m.deny_prefixes.contains(&s(&["deploy"])));
+        assert_eq!(
+            check_args(&wc_m, &argv(&["deploy"])).unwrap_err().code,
+            DenyCode::ArgDenied
+        );
         // psql: forced stdin=false, preset leading options, getopt_long.
         let psql = effective_rules(
             "psql",
@@ -2648,6 +2688,7 @@ mod tests {
         let psql = preset_rules(Psql, HostH);
         let stripe = preset_rules(Stripe, HostH);
         let wrangler = preset_rules(Wrangler, HostH);
+        let wrangler_c = preset_rules(Wrangler, ContainerC);
         // Wide allow sets so the deny rules themselves are exercised.
         let gh_wide = preset_rules_allowing(Gh, &[&["*"]]);
         let aws_sts = preset_rules_allowing(Aws, &[&["sts"]]);
@@ -2943,6 +2984,295 @@ mod tests {
                 &gh_h,
                 argv(&["run", "download", "1"]),
                 Allow,
+            ),
+            // Wrangler / AWS Mode C deny prefixes.
+            (
+                "wrangler H pages dev -- ./x.sh",
+                &wrangler,
+                argv(&["pages", "dev", "--", "./x.sh"]),
+                Approve("approve_prefix: pages dev"),
+            ),
+            (
+                "wrangler C pages dev -- ./x.sh",
+                &wrangler_c,
+                argv(&["pages", "dev", "--", "./x.sh"]),
+                Deny(ArgDenied, "deny_prefixes: pages dev"),
+            ),
+            (
+                "wrangler H pages --port 8788 dev",
+                &wrangler,
+                argv(&["pages", "--port", "8788", "dev"]),
+                Approve("approve_prefix: pages dev"),
+            ),
+            (
+                "wrangler C pages --port 8788 dev",
+                &wrangler_c,
+                argv(&["pages", "--port", "8788", "dev"]),
+                Deny(ArgDenied, "deny_prefixes: pages dev"),
+            ),
+            (
+                "wrangler H deploy",
+                &wrangler,
+                argv(&["deploy"]),
+                Approve("approve_prefix: deploy"),
+            ),
+            (
+                "wrangler C deploy",
+                &wrangler_c,
+                argv(&["deploy"]),
+                Deny(ArgDenied, "deny_prefixes: deploy"),
+            ),
+            (
+                "wrangler H publish",
+                &wrangler,
+                argv(&["publish"]),
+                Approve("approve_prefix: publish"),
+            ),
+            (
+                "wrangler C publish",
+                &wrangler_c,
+                argv(&["publish"]),
+                Deny(ArgDenied, "deny_prefixes: publish"),
+            ),
+            (
+                "wrangler H dev",
+                &wrangler,
+                argv(&["dev"]),
+                Approve("approve_prefix: dev"),
+            ),
+            (
+                "wrangler C dev",
+                &wrangler_c,
+                argv(&["dev"]),
+                Deny(ArgDenied, "deny_prefixes: dev"),
+            ),
+            (
+                "wrangler C versions upload",
+                &wrangler_c,
+                argv(&["versions", "upload"]),
+                Deny(ArgDenied, "deny_prefixes: versions upload"),
+            ),
+            (
+                "wrangler H versions --dry-run upload",
+                &wrangler,
+                argv(&["versions", "--dry-run", "upload"]),
+                Approve("approve_prefix: versions upload"),
+            ),
+            (
+                "wrangler C versions --dry-run upload",
+                &wrangler_c,
+                argv(&["versions", "--dry-run", "upload"]),
+                Deny(ArgDenied, "deny_prefixes: versions upload"),
+            ),
+            (
+                "wrangler H versions deploy",
+                &wrangler,
+                argv(&["versions", "deploy"]),
+                Approve("approve_prefix: versions deploy"),
+            ),
+            (
+                "wrangler C versions deploy",
+                &wrangler_c,
+                argv(&["versions", "deploy"]),
+                Approve("approve_prefix: versions deploy"),
+            ),
+            (
+                "wrangler H versions deploy --message upload",
+                &wrangler,
+                argv(&["versions", "deploy", "--message", "upload"]),
+                Approve("approve_prefix: versions deploy"),
+            ),
+            (
+                "wrangler C versions deploy --message upload",
+                &wrangler_c,
+                argv(&["versions", "deploy", "--message", "upload"]),
+                Deny(ArgDenied, "deny_prefixes: versions upload"),
+            ),
+            (
+                "wrangler H versions deploy --message=upload",
+                &wrangler,
+                argv(&["versions", "deploy", "--message=upload"]),
+                Approve("approve_prefix: versions deploy"),
+            ),
+            (
+                "wrangler C versions deploy --message=upload",
+                &wrangler_c,
+                argv(&["versions", "deploy", "--message=upload"]),
+                Approve("approve_prefix: versions deploy"),
+            ),
+            (
+                "wrangler H deployments list",
+                &wrangler,
+                argv(&["deployments", "list"]),
+                Allow,
+            ),
+            (
+                "wrangler C deployments list",
+                &wrangler_c,
+                argv(&["deployments", "list"]),
+                Allow,
+            ),
+            (
+                "wrangler H types",
+                &wrangler,
+                argv(&["types"]),
+                Deny(ArgDenied, "allow_prefixes"),
+            ),
+            (
+                "wrangler C types",
+                &wrangler_c,
+                argv(&["types"]),
+                Deny(ArgDenied, "allow_prefixes"),
+            ),
+            (
+                "wrangler H pages deploy dist",
+                &wrangler,
+                argv(&["pages", "deploy", "dist"]),
+                Approve("approve_prefix: pages deploy"),
+            ),
+            (
+                "wrangler C pages deploy dist",
+                &wrangler_c,
+                argv(&["pages", "deploy", "dist"]),
+                Approve("approve_prefix: pages deploy"),
+            ),
+            (
+                "wrangler H pages deploy dist --branch dev",
+                &wrangler,
+                argv(&["pages", "deploy", "dist", "--branch", "dev"]),
+                Approve("approve_prefix: pages deploy"),
+            ),
+            (
+                "wrangler C pages deploy dist --branch dev",
+                &wrangler_c,
+                argv(&["pages", "deploy", "dist", "--branch", "dev"]),
+                Deny(ArgDenied, "deny_prefixes: pages dev"),
+            ),
+            (
+                "wrangler H pages deploy dist --branch=dev",
+                &wrangler,
+                argv(&["pages", "deploy", "dist", "--branch=dev"]),
+                Approve("approve_prefix: pages deploy"),
+            ),
+            (
+                "wrangler C pages deploy dist --branch=dev",
+                &wrangler_c,
+                argv(&["pages", "deploy", "dist", "--branch=dev"]),
+                Approve("approve_prefix: pages deploy"),
+            ),
+            (
+                "wrangler H pages project create dev",
+                &wrangler,
+                argv(&["pages", "project", "create", "dev"]),
+                Approve("approve_prefix: pages dev"),
+            ),
+            (
+                "wrangler C pages project create dev",
+                &wrangler_c,
+                argv(&["pages", "project", "create", "dev"]),
+                Deny(ArgDenied, "deny_prefixes: pages dev"),
+            ),
+            (
+                "wrangler H pages functions build",
+                &wrangler,
+                argv(&["pages", "functions", "build"]),
+                Approve("approve_prefix: pages functions"),
+            ),
+            (
+                "wrangler C pages functions build",
+                &wrangler_c,
+                argv(&["pages", "functions", "build"]),
+                Approve("approve_prefix: pages functions"),
+            ),
+            (
+                "aws H cloudformation package",
+                &aws_h,
+                argv(&[
+                    "cloudformation",
+                    "package",
+                    "--template-file",
+                    "t.yaml",
+                    "--s3-bucket",
+                    "b",
+                ]),
+                Allow,
+            ),
+            (
+                "aws C cloudformation package",
+                &aws_c,
+                argv(&[
+                    "cloudformation",
+                    "package",
+                    "--template-file",
+                    "t.yaml",
+                    "--s3-bucket",
+                    "b",
+                ]),
+                Deny(ArgDenied, "deny_prefixes: cloudformation package"),
+            ),
+            (
+                "aws H cloudformation --region us-east-1 package",
+                &aws_h,
+                argv(&[
+                    "cloudformation",
+                    "--region",
+                    "us-east-1",
+                    "package",
+                    "--template-file",
+                    "t.yaml",
+                    "--s3-bucket",
+                    "b",
+                ]),
+                Allow,
+            ),
+            (
+                "aws C cloudformation --region us-east-1 package",
+                &aws_c,
+                argv(&[
+                    "cloudformation",
+                    "--region",
+                    "us-east-1",
+                    "package",
+                    "--template-file",
+                    "t.yaml",
+                    "--s3-bucket",
+                    "b",
+                ]),
+                Deny(ArgDenied, "deny_prefixes: cloudformation package"),
+            ),
+            (
+                "aws H cloudformation describe-stacks",
+                &aws_h,
+                argv(&["cloudformation", "describe-stacks"]),
+                Allow,
+            ),
+            (
+                "aws C cloudformation describe-stacks",
+                &aws_c,
+                argv(&["cloudformation", "describe-stacks"]),
+                Allow,
+            ),
+            (
+                "aws H cloudformation describe-stacks --stack-name package",
+                &aws_h,
+                argv(&[
+                    "cloudformation",
+                    "describe-stacks",
+                    "--stack-name",
+                    "package",
+                ]),
+                Allow,
+            ),
+            (
+                "aws C cloudformation describe-stacks --stack-name package",
+                &aws_c,
+                argv(&[
+                    "cloudformation",
+                    "describe-stacks",
+                    "--stack-name",
+                    "package",
+                ]),
+                Deny(ArgDenied, "deny_prefixes: cloudformation package"),
             ),
             // gh preset: `pr merge` runs without approval, `--admin` asks.
             (
