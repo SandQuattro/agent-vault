@@ -26,7 +26,7 @@ use crate::ipc::proto::{DenyCode, ExecMode, ExecRequest};
 use crate::policy::presets::{is_forbidden_env_name, mode_c_rules, preset, CLIENT_ENV_BASE};
 use crate::policy::schema::{
     effective_allow_prefixes, effective_sole_options, parse_project_manifest, EnvValue,
-    GlobalPolicy, ManifestToolRule, ProjectManifest, ToolRule, MAX_MANIFEST_LEN,
+    GlobalPolicy, HomeMode, ManifestToolRule, ProjectManifest, ToolRule, MAX_MANIFEST_LEN,
 };
 use crate::policy::sign::{
     check_rollback, pair_digest, read_policy_pair, verify_policy_pair, PolicyScope, RollbackVerdict,
@@ -1599,7 +1599,7 @@ pub fn evaluate(req: &ExecRequest, env: &EvalEnv<'_>) -> Result<ExecPlan, Denial
     }
     let manifest_dirs: Vec<PathBuf> = manifests.iter().map(|(d, _)| d.clone()).collect();
 
-    // Step 5: tool, mode, workspaces.
+    // Step 5: tool, mode, Mode C home, workspaces.
     let rule = env
         .global
         .tools
@@ -1609,6 +1609,15 @@ pub fn evaluate(req: &ExecRequest, env: &EvalEnv<'_>) -> Result<ExecPlan, Denial
         return Err(Denial::new(
             DenyCode::ModeUnsupported,
             format!("tool '{}' is not a brokered_exec tool", req.tool),
+        ));
+    }
+    if mode == ModeKind::ContainerC && rule.home == HomeMode::Inherit {
+        return Err(Denial::new(
+            DenyCode::ModeUnsupported,
+            format!(
+                "tool '{}' has home = \"inherit\", which is not allowed on an agent socket",
+                req.tool
+            ),
         ));
     }
     if !rule.workspaces.is_empty()
@@ -4474,6 +4483,54 @@ mod tests {
         assert!(!plan.rules.immutable_env.iter().any(|(k, _)| k == "GIT_DIR"));
         // Mode H never requires GH_REPO.
         assert!(eval_h(&f, &eval_global(), &req("gh", &["pr", "list"], ps(&f.ws))).is_ok());
+    }
+
+    #[test]
+    fn mode_c_refuses_inherit_home() {
+        let f = eval_fx();
+        let scope = named(&f, &["gh"]);
+        let r = req("gh", &["pr", "list"], "/workspace");
+        let mut g = eval_global();
+        {
+            let gh = g.tools.get_mut("gh").unwrap();
+            gh.env = lit_env(&[("GH_REPO", "o/r")]);
+            gh.home = HomeMode::Inherit;
+        }
+        let d = run_eval(&f, &scope, None, &g, &[], &r).unwrap_err();
+        assert_eq!(d.code, DenyCode::ModeUnsupported);
+        assert_eq!(
+            d.message,
+            "tool 'gh' has home = \"inherit\", which is not allowed on an agent socket"
+        );
+
+        // Precedence over step 6 (required_static_env): still ModeUnsupported.
+        g.tools.get_mut("gh").unwrap().env.clear();
+        assert_eq!(
+            run_eval(&f, &scope, None, &g, &[], &r).unwrap_err().code,
+            DenyCode::ModeUnsupported
+        );
+        g.tools.get_mut("gh").unwrap().env = lit_env(&[("GH_REPO", "o/r")]);
+
+        // Host socket still accepts the same rule.
+        assert!(eval_h(&f, &g, &req("gh", &["pr", "list"], ps(&f.ws))).is_ok());
+
+        // Switching to isolated allows the named socket.
+        g.tools.get_mut("gh").unwrap().home = HomeMode::Isolated;
+        assert!(run_eval(&f, &scope, None, &g, &[], &r).is_ok());
+
+        // Tool not on the socket still fails at step 2 (ToolNotConfigured).
+        g.tools.get_mut("psql").unwrap().home = HomeMode::Inherit;
+        assert_eq!(
+            code(run_eval(
+                &f,
+                &scope,
+                None,
+                &g,
+                &[],
+                &req("psql", &["-c", "select 1"], "/workspace"),
+            )),
+            DenyCode::ToolNotConfigured
+        );
     }
 
     #[test]
