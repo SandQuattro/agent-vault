@@ -80,12 +80,35 @@ fn scope_for(project: Option<&Path>) -> PvResult<PolicyScope> {
 /// `confirm(summary, diff, warnings)` callback of [`sign_flow`].
 pub type SignConfirm<'a> = dyn FnMut(&[String], &[String], &[String]) -> PvResult<bool> + 'a;
 
+/// Reads the on-disk policy bytes, then writes the signed pair with
+/// `write_policy_pair` (restores them if the `.sig` write fails).
+fn write_signed_pair(
+    policy: &Path,
+    sig: &Path,
+    max_len: usize,
+    rewritten: &[u8],
+    sig_text: &[u8],
+) -> PvResult<()> {
+    let Some(previous) = fs_io::read_regular_bounded_opt(policy, max_len)? else {
+        let name = policy
+            .file_name()
+            .unwrap_or(policy.as_os_str())
+            .to_string_lossy();
+        return Err(PvError::new(
+            ErrorCode::IoError,
+            format!("{name} disappeared during signing; nothing was written"),
+        ));
+    };
+    crate::daemon::policy_edit::write_policy_pair(policy, sig, rewritten, sig_text, &previous)
+}
+
 /// Runs spec signing-flow steps 2–7 on an authenticated connection.
 ///
 /// `confirm(summary, diff, warnings)` decides whether to sign; on `false`
 /// nothing is written and `Ok(false)` is returned. On `true` the rewritten
-/// policy and then its `.sig` are written atomically (`0600`) before
-/// `policy_commit`.
+/// policy and then its `.sig` are written atomically (`0600`) by
+/// `write_signed_pair`, which puts the previous policy bytes back if the
+/// `.sig` write fails, before `policy_commit`.
 pub fn sign_flow(
     client: &mut AdminClient,
     scope: &PolicyScope,
@@ -154,8 +177,13 @@ pub fn sign_flow(
     }
 
     let (policy_path, sig_path) = scope.files(paths);
-    fs_io::write_atomic(&policy_path, &rewritten, 0o600, true)?;
-    fs_io::write_atomic(&sig_path, sig_text.as_bytes(), 0o600, true)?;
+    write_signed_pair(
+        &policy_path,
+        &sig_path,
+        scope.max_len(),
+        &rewritten,
+        sig_text.as_bytes(),
+    )?;
 
     match client.call(&ClientMsg::PolicyCommit { digest }, None)? {
         DaemonMsg::Ok => Ok(true),
@@ -359,6 +387,7 @@ pub fn run(paths: &PvPaths, cmd: &cli::PolicyCmd) -> PvResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::schema::{MAX_GLOBAL_POLICY_LEN, MAX_MANIFEST_LEN};
     use std::fs;
 
     fn exclude_lines(repo: &Path) -> Vec<String> {
@@ -451,5 +480,74 @@ mod tests {
         let paths = PvPaths::new(tmp.path().join("pv"), tmp.path().to_path_buf());
         let err = run(&paths, &PolicyCmd::Verify { project: None }).unwrap_err();
         assert_eq!(err.code, ErrorCode::DaemonUnreachable);
+    }
+
+    #[test]
+    fn write_signed_pair_restores_on_sig_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let policy = tmp.path().join(".pvault.toml");
+        let sig = tmp.path().join(".pvault.toml.sig");
+        fs::write(&policy, b"old manifest").unwrap();
+        fs::create_dir(&sig).unwrap();
+        fs::write(sig.join("keep"), b"x").unwrap();
+
+        let err = write_signed_pair(&policy, &sig, MAX_MANIFEST_LEN, b"new manifest", b"new sig")
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::IoError);
+        assert!(
+            err.message.starts_with("cannot write .pvault.toml.sig: "),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.ends_with("previous .pvault.toml restored"),
+            "{}",
+            err.message
+        );
+        assert_eq!(fs::read(&policy).unwrap(), b"old manifest");
+        assert!(sig.is_dir());
+    }
+
+    #[test]
+    fn write_signed_pair_missing_policy_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let policy = tmp.path().join("policy.toml");
+        let sig = tmp.path().join("policy.toml.sig");
+
+        let err = write_signed_pair(
+            &policy,
+            &sig,
+            MAX_GLOBAL_POLICY_LEN,
+            b"new policy",
+            b"new sig",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::IoError);
+        assert_eq!(
+            err.message,
+            "policy.toml disappeared during signing; nothing was written"
+        );
+        assert!(!policy.exists());
+        assert!(!sig.exists());
+    }
+
+    #[test]
+    fn write_signed_pair_writes_both() {
+        let tmp = tempfile::tempdir().unwrap();
+        let policy = tmp.path().join("policy.toml");
+        let sig = tmp.path().join("policy.toml.sig");
+        fs::write(&policy, b"old policy").unwrap();
+        fs::write(&sig, b"old sig").unwrap();
+
+        write_signed_pair(
+            &policy,
+            &sig,
+            MAX_GLOBAL_POLICY_LEN,
+            b"new policy",
+            b"new sig",
+        )
+        .unwrap();
+        assert_eq!(fs::read(&policy).unwrap(), b"new policy");
+        assert_eq!(fs::read(&sig).unwrap(), b"new sig");
     }
 }
