@@ -121,6 +121,7 @@ pub fn collect_checks(ctx: &DoctorContext) -> Vec<Check> {
         with_policy("env_shebang_without_interpreter", policy, check_env_shebang),
         with_policy("child_path_writable", policy, check_child_path_writable),
         with_policy("home_inherit", policy, check_home_inherit),
+        with_policy("mode_c_home_inherit", policy, check_mode_c_home_inherit),
         with_policy("non_preset_tool", policy, check_non_preset),
         with_policy("libpq_version", policy, check_libpq),
         check_ptrace_scope(),
@@ -664,6 +665,42 @@ fn check_home_inherit(name: &'static str, policy: &GlobalPolicy) -> Check {
     )
 }
 
+fn check_mode_c_home_inherit(name: &'static str, policy: &GlobalPolicy) -> Check {
+    if policy.agent_sockets.is_empty() {
+        return check(CheckLevel::Ok, name, "no agent sockets configured");
+    }
+    let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut flagged = Vec::new();
+    for sock in &policy.agent_sockets {
+        for tool in &sock.tools {
+            if policy
+                .tools
+                .get(tool)
+                .is_some_and(|t| t.home == HomeMode::Inherit)
+                && seen.insert((sock.name.as_str(), tool.as_str()))
+            {
+                flagged.push(format!("{}/{}", esc(&sock.name), esc(tool)));
+            }
+        }
+    }
+    if flagged.is_empty() {
+        check(
+            CheckLevel::Ok,
+            name,
+            "no tool on an agent socket inherits the real HOME",
+        )
+    } else {
+        check(
+            CheckLevel::Warn,
+            name,
+            format!(
+                "refused on agent sockets (home = \"inherit\"): {}",
+                flagged.join(", ")
+            ),
+        )
+    }
+}
+
 fn check_non_preset(name: &'static str, policy: &GlobalPolicy) -> Check {
     list_tools(
         name,
@@ -996,7 +1033,9 @@ mod tests {
     use crate::audit::{AuditEvent, AuditFields, AuditLog, MacKey};
     use crate::ipc::proto::StatusInfo;
     use crate::policy::presets::PresetName;
-    use crate::policy::schema::{ApproverEntry, ArgRules, ExecMode, HomeMode, ToolRule};
+    use crate::policy::schema::{
+        AgentSocket, ApproverEntry, ArgRules, ExecMode, HomeMode, ToolRule,
+    };
     use crate::vault::store::MlockState;
     use pentimento_core::{
         encode_signing_public_key_armored, format_fingerprint, SigningAlgorithm, SigningSecretKey,
@@ -1427,6 +1466,79 @@ mod tests {
     }
 
     #[test]
+    fn mode_c_home_inherit_warned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = ctx_at(&tmp.path().join("pv"));
+        let mut p = policy(vec![
+            (
+                "gh",
+                tool(
+                    Path::new("/usr/bin/gh"),
+                    Some(PresetName::Gh),
+                    HomeMode::Isolated,
+                ),
+            ),
+            (
+                "inh1",
+                tool(
+                    Path::new("/usr/bin/inh1"),
+                    Some(PresetName::Aws),
+                    HomeMode::Inherit,
+                ),
+            ),
+            (
+                "inh2",
+                tool(
+                    Path::new("/usr/bin/inh2"),
+                    Some(PresetName::Aws),
+                    HomeMode::Inherit,
+                ),
+            ),
+            (
+                "other",
+                tool(Path::new("/usr/bin/other"), None, HomeMode::Inherit),
+            ),
+        ]);
+        p.agent_sockets = vec![AgentSocket {
+            name: "box".into(),
+            workspace: PathBuf::from("/w/box"),
+            container_root: PathBuf::from("/workspace"),
+            tools: vec![
+                "gh".into(),
+                "inh1".into(),
+                "inh2".into(),
+                "inh1".into(),
+                "ghost".into(),
+            ],
+        }];
+        ctx.policy = Some(p.clone());
+        let checks = collect_checks(&ctx);
+        let c = find(&checks, "mode_c_home_inherit");
+        assert_eq!(c.level, CheckLevel::Warn, "{c:?}");
+        assert_eq!(
+            c.detail,
+            "refused on agent sockets (home = \"inherit\"): box/inh1, box/inh2"
+        );
+
+        p.agent_sockets[0].tools = vec!["gh".into()];
+        ctx.policy = Some(p.clone());
+        let checks = collect_checks(&ctx);
+        let c = find(&checks, "mode_c_home_inherit");
+        assert_eq!(c.level, CheckLevel::Ok, "{c:?}");
+        assert_eq!(
+            c.detail,
+            "no tool on an agent socket inherits the real HOME"
+        );
+
+        p.agent_sockets.clear();
+        ctx.policy = Some(p);
+        let checks = collect_checks(&ctx);
+        let c = find(&checks, "mode_c_home_inherit");
+        assert_eq!(c.level, CheckLevel::Ok, "{c:?}");
+        assert_eq!(c.detail, "no agent sockets configured");
+    }
+
+    #[test]
     fn all_checks_emitted_in_order_and_project_manifests_mapped() {
         let tmp = tempfile::tempdir().unwrap();
         let mut ctx = ctx_at(&tmp.path().join("pv"));
@@ -1442,6 +1554,7 @@ mod tests {
                 "env_shebang_without_interpreter",
                 "child_path_writable",
                 "home_inherit",
+                "mode_c_home_inherit",
                 "non_preset_tool",
                 "libpq_version",
                 "ptrace_scope",
