@@ -1049,3 +1049,42 @@ fn gh_run_download_requires_approval_in_mode_c() {
     drop(s.admin);
     drop(s.daemon);
 }
+
+#[test]
+fn home_inherit_tool_refused_on_named_socket() {
+    let mut s = setup();
+    let text = policy_text(&s.root, 3, true).replace(
+        "preset = \"aws\"\n",
+        "preset = \"aws\"\nhome = \"inherit\"\n",
+    );
+    assert!(text.contains("home = \"inherit\""));
+    commit_global(&s.root, &mut s.admin, &text);
+    match raw_exec(&s.root, "aws", &["s3", "ls"], "/workspace") {
+        Outcome::Denied(code, msg) => {
+            assert_eq!(code, DenyCode::ModeUnsupported);
+            assert!(
+                msg.contains(
+                    "tool 'aws' has home = \"inherit\", which is not allowed on an agent socket"
+                ),
+                "{msg}"
+            );
+        }
+        other => panic!("expected mode_unsupported, got {other:?}"),
+    }
+    let out = {
+        let mut cmd = pvault(&s.root);
+        cmd.current_dir(&s.project)
+            .args(["shim", "aws", "--", "s3", "ls"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        assert!(wait_with_timeout(&mut child, Duration::from_secs(60)).is_some());
+        child.wait_with_output().unwrap()
+    };
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
