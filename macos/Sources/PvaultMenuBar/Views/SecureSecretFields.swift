@@ -3,81 +3,49 @@ import SwiftUI
 
 // MARK: - Single-line paste-intercepting secret field
 
-/// Custom field editor that intercepts `paste(_:)` / `pasteAsPlainText(_:)` *before*
-/// AppKit's single-line `NSSecureTextField` strips newlines, so pasting a multi-line PEM
-/// key switches cleanly to multiline mode while pasting a token with a trailing newline
-/// trims only the trailing newline.
-private final class PasteInterceptingFieldEditor: NSTextView {
+private let kVKAnsiV: UInt16 = 9
+
+private func isPasteKeyEquivalent(_ event: NSEvent) -> Bool {
+    guard event.type == .keyDown else { return false }
+    let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+    guard flags.contains(.command), !flags.contains(.control) else { return false }
+    return event.charactersIgnoringModifiers?.lowercased() == "v" || event.keyCode == kVKAnsiV
+}
+
+/// Native `NSSecureTextField` (keeps AppKit's real `NSSecureTextView` field editor and
+/// Secure Event Input intact so typing works normally) that intercepts `⌘V` in
+/// `performKeyEquivalent` *before* AppKit strips newlines from the pasted payload.
+private final class PasteInterceptingSecureNSField: NSSecureTextField {
     var onSmartPaste: ((String) -> Void)?
 
-    override func paste(_ sender: Any?) {
-        if let raw = NSPasteboard.general.string(forType: .string), let onSmartPaste {
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if window?.firstResponder === currentEditor(),
+           isPasteKeyEquivalent(event),
+           let raw = NSPasteboard.general.string(forType: .string),
+           let onSmartPaste
+        {
             onSmartPaste(raw)
-            return
+            return true
         }
-        super.paste(sender)
-    }
-
-    override func pasteAsPlainText(_ sender: Any?) {
-        paste(sender)
+        return super.performKeyEquivalent(with: event)
     }
 }
 
-private final class PasteInterceptingSecureCell: NSSecureTextFieldCell {
-    let customEditor = PasteInterceptingFieldEditor()
-
-    override func fieldEditor(for controlView: NSView) -> NSTextView? {
-        customEditor.isFieldEditor = true
-        customEditor.allowsUndo = false
-        customEditor.isAutomaticQuoteSubstitutionEnabled = false
-        customEditor.isAutomaticDashSubstitutionEnabled = false
-        customEditor.isAutomaticTextReplacementEnabled = false
-        customEditor.isContinuousSpellCheckingEnabled = false
-        customEditor.isGrammarCheckingEnabled = false
-        customEditor.isAutomaticSpellingCorrectionEnabled = false
-        return customEditor
-    }
-}
-
-private final class PasteInterceptingPlainCell: NSTextFieldCell {
-    let customEditor = PasteInterceptingFieldEditor()
-
-    override func fieldEditor(for controlView: NSView) -> NSTextView? {
-        customEditor.isFieldEditor = true
-        customEditor.allowsUndo = false
-        customEditor.isAutomaticQuoteSubstitutionEnabled = false
-        customEditor.isAutomaticDashSubstitutionEnabled = false
-        customEditor.isAutomaticTextReplacementEnabled = false
-        customEditor.isContinuousSpellCheckingEnabled = false
-        customEditor.isGrammarCheckingEnabled = false
-        customEditor.isAutomaticSpellingCorrectionEnabled = false
-        return customEditor
-    }
-}
-
-private final class PasteInterceptingSecureNSField: NSSecureTextField {
-    override class var cellClass: AnyClass? {
-        get { PasteInterceptingSecureCell.self }
-        set {}
-    }
-
-    var onSmartPaste: ((String) -> Void)? {
-        didSet {
-            (cell as? PasteInterceptingSecureCell)?.customEditor.onSmartPaste = onSmartPaste
-        }
-    }
-}
-
+/// Native `NSTextField` used when the user clicks Reveal, with the same `⌘V` smart-paste
+/// interception.
 private final class PasteInterceptingPlainNSField: NSTextField {
-    override class var cellClass: AnyClass? {
-        get { PasteInterceptingPlainCell.self }
-        set {}
-    }
+    var onSmartPaste: ((String) -> Void)?
 
-    var onSmartPaste: ((String) -> Void)? {
-        didSet {
-            (cell as? PasteInterceptingPlainCell)?.customEditor.onSmartPaste = onSmartPaste
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if window?.firstResponder === currentEditor(),
+           isPasteKeyEquivalent(event),
+           let raw = NSPasteboard.general.string(forType: .string),
+           let onSmartPaste
+        {
+            onSmartPaste(raw)
+            return true
         }
+        return super.performKeyEquivalent(with: event)
     }
 }
 
@@ -149,6 +117,9 @@ struct PasteInterceptingSecureField: NSViewRepresentable {
         field.placeholderString = placeholder
         field.stringValue = text
         field.font = NSFont.monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+        field.isEditable = true
+        field.isSelectable = true
+        field.isEnabled = true
         field.isBezeled = true
         field.bezelStyle = .roundedBezel
         field.usesSingleLineMode = true
