@@ -173,9 +173,10 @@ final class ValidationRulesStore: ObservableObject {
 
     @Published private(set) var rules: CanonicalValidationRules = .fallback
 
-    func refreshFromBundledHelper(exeURL: URL = EngineController.pvaultExecutableURL) {
+    func refreshFromBundledHelper(exeURL: URL? = nil) {
+        let resolvedURL = exeURL ?? EngineController.pvaultExecutableURL
         DispatchQueue.global(qos: .utility).async {
-            let loaded = CanonicalValidationRules.loadFromBundledBinary(exeURL: exeURL)
+            let loaded = CanonicalValidationRules.loadFromBundledBinary(exeURL: resolvedURL)
             Task { @MainActor [weak self] in
                 self?.rules = loaded
             }

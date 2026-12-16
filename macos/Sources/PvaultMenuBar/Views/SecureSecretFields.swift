@@ -329,7 +329,7 @@ private final class HardenedSecretTextView: NSTextView {
         return super.menu(for: event)
     }
 
-    override func accessibilityValue() -> Any? {
+    override func accessibilityValue() -> String? {
         isMasked ? "" : super.accessibilityValue()
     }
 

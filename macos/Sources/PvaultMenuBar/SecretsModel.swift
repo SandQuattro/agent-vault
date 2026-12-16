@@ -48,14 +48,14 @@ enum SecretFormChecks {
     /// Strips trailing `\r` / `\n` if the pasted payload has no internal newlines; otherwise
     /// preserves the full text and signals a switch to multiline mode.
     static func handleSmartPaste(_ raw: String) -> SmartPasteResult {
-        var trimmed = raw
-        while let last = trimmed.last, last == "\n" || last == "\r" {
-            trimmed.removeLast()
+        var scalars = raw.unicodeScalars
+        while let last = scalars.last, last == "\n" || last == "\r" {
+            scalars.removeLast()
         }
-        if trimmed.contains("\n") || trimmed.contains("\r") {
+        if scalars.contains("\n") || scalars.contains("\r") {
             return .switchToMultiline(raw)
         }
-        return .singleLine(trimmed)
+        return .singleLine(String(scalars))
     }
 
     /// True when the value has leading or trailing whitespace (space, tab, or newline).
@@ -407,8 +407,8 @@ final class SecretsModel: ObservableObject {
 
     private func handleCacheWipe(_ reason: PasswordCache.WipeReason) {
         switch reason {
-        case .windowClosed, .sleep, .screenLocked, .vaultLocked, .hostChanged, .touchIDDisabled, .forgetPassword:
-            clearSensitiveState(clearLoadedData: reason == .hostChanged || reason == .windowClosed)
+        case .windowClosed, .sleep, .screenLocked, .vaultLocked, .hostChanged, .touchIDDisabled, .forgetPassword, .appTerminating:
+            clearSensitiveState(clearLoadedData: reason == .hostChanged || reason == .windowClosed || reason == .appTerminating)
             if reason == .vaultLocked {
                 lockedBanner = "Vault is locked on \(hostLabel)"
             }
@@ -699,20 +699,59 @@ final class SecretsModel: ObservableObject {
             gateTask = Task { @MainActor [weak self] in
                 guard let self else { return }
                 let result = await self.touchID.authorize(reason: reason)
-                guard gen == self.gateGeneration else { return }
-                self.gateTask = nil
+                guard !Task.isCancelled, gen == self.gateGeneration else { return }
                 switch result {
-                case .allowed:
-                    self.afterTouchID(action)
-                case .cancelled:
+                case .success:
+                    if !action.requiresPassword {
+                        self.gateTask = nil
+                        self.launchPlainDrop(action)
+                    } else if self.cache.isWarm {
+                        self.gateTask = nil
+                        self.runWithCachedPassword(action)
+                    } else if self.cache.hasSavedKeychainPassword {
+                        let loaded = await self.cache.loadFromKeychain(for: self.settings.sshTarget)
+                        guard !Task.isCancelled, gen == self.gateGeneration else { return }
+                        self.gateTask = nil
+                        switch loaded {
+                        case .loaded:
+                            self.runWithCachedPassword(action)
+                        case .notFound:
+                            self.phase = .awaitingPassword
+                            self.needsPassword = true
+                        case .cancelled:
+                            self.pendingAction = nil
+                            self.pendingSecretBuffer = nil
+                            self.trustedKdfPinOverride = nil
+                            self.trustedEkPinOverride = nil
+                            self.phase = .idle
+                            self.errorMessage = "Keychain access cancelled"
+                        case .keychainLocked:
+                            self.errorMessage = "macOS Keychain is locked; enter the vault password"
+                            self.phase = .awaitingPassword
+                            self.needsPassword = true
+                        case .error(let status):
+                            self.errorMessage = "Keychain error \(status); enter the vault password"
+                            self.phase = .awaitingPassword
+                            self.needsPassword = true
+                        }
+                    } else {
+                        self.gateTask = nil
+                        self.phase = .awaitingPassword
+                        self.needsPassword = true
+                    }
+                case .failure(let error):
+                    self.gateTask = nil
                     self.pendingAction = nil
                     self.pendingSecretBuffer = nil
+                    self.trustedKdfPinOverride = nil
+                    self.trustedEkPinOverride = nil
                     self.phase = .idle
-                case .failed(let message):
-                    self.pendingAction = nil
-                    self.pendingSecretBuffer = nil
-                    self.phase = .idle
-                    self.errorMessage = DisplayEscaping.visible(message)
+                    switch error {
+                    case .cancelled:
+                        break
+                    case .unavailable, .failed:
+                        self.errorMessage = DisplayEscaping.visible(error.userMessage)
+                    }
                 }
             }
         } else {
@@ -725,7 +764,7 @@ final class SecretsModel: ObservableObject {
             launchPlainDrop(action)
             return
         }
-        if cache.isWarm || cache.loadSavedPasswordIfEnabled(for: settings.sshTarget) {
+        if cache.isWarm {
             runWithCachedPassword(action)
         } else {
             phase = .awaitingPassword
@@ -734,11 +773,7 @@ final class SecretsModel: ObservableObject {
     }
 
     private func runWithCachedPassword(_ action: PendingAction) {
-        var firstLine: [UInt8] = []
-        let gotPassword = cache.withPassword { pw in
-            firstLine = CtlInitLine.build(password: pw)
-        }
-        guard gotPassword else {
+        guard var firstLine = cache.withPassword({ CtlInitLine.build(password: $0) }) else {
             phase = .awaitingPassword
             needsPassword = true
             return
@@ -931,14 +966,14 @@ final class SecretsModel: ObservableObject {
                     finishRun()
                     return
                 }
-                var line: [UInt8] = []
-                buffer.withBytes { ptr in
-                    line = CtlInboxDropLine.build(
+                var line = buffer.withUnsafeBytes { ptr in
+                    CtlInboxDropLine.build(
                         name: name,
                         value: ptr,
                         vaultPubArmored: pin.vaultPubArmored
                     )
                 }
+                buffer.wipe()
                 pendingSecretBuffer = nil
                 currentRun?.mutatingSent = true
                 runner?.sendSecretLine(&line)
@@ -994,10 +1029,10 @@ final class SecretsModel: ObservableObject {
                     finishRun()
                     return
                 }
-                var line: [UInt8] = []
-                buffer.withBytes { ptr in
-                    line = CtlSecretPutLine.build(name: name, value: ptr, mode: mode, vaultPubArmored: nil)
+                var line = buffer.withUnsafeBytes { ptr in
+                    CtlSecretPutLine.build(name: name, value: ptr, mode: mode, vaultPubArmored: nil)
                 }
+                buffer.wipe()
                 pendingSecretBuffer = nil
                 currentRun?.mutatingSent = true
                 runner?.sendSecretLine(&line)
