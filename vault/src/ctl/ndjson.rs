@@ -7,11 +7,15 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroizing;
 
+use crate::ctl::wire::{CtlInboxAcceptEntry, CtlInboxEntryView, CtlSecretMeta, SecretPutMode};
 use crate::ipc::proto::StatusInfo;
 use crate::policy_edit::ndjson::INVALID_COMMAND;
 
-/// Upper bound on one stdin command line.
-pub const CTL_MAX_COMMAND_LINE: usize = 65_536;
+/// Upper bound on one stdin command line (accommodates 64 KiB `value_hex` +
+/// armored `vault.pub` + JSON envelope).
+pub const CTL_MAX_COMMAND_LINE: usize = 262_144;
+/// Client-only error code when the vault EK fingerprint differs from `--ek-pin`.
+pub const EK_PIN_MISMATCH: &str = "ek_pin_mismatch";
 /// `error` message when the first stdin line is neither `init` nor `unlock`.
 pub const FIRST_COMMAND_MUST_BE_INIT_OR_UNLOCK: &str = "first command must be init or unlock";
 /// `error` message for a command outside the current mode.
@@ -53,6 +57,33 @@ pub enum CtlClientCmd {
         n: usize,
     },
     AuditVerify {},
+    SecretList {},
+    SecretPut {
+        name: String,
+        #[serde(serialize_with = "ser_secret", deserialize_with = "de_secret")]
+        value_hex: Zeroizing<String>,
+        mode: SecretPutMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vault_pub_armored: Option<String>,
+    },
+    SecretRm {
+        name: String,
+    },
+    InboxDrop {
+        name: String,
+        #[serde(serialize_with = "ser_secret", deserialize_with = "de_secret")]
+        value_hex: Zeroizing<String>,
+        vault_pub_armored: String,
+    },
+    InboxList {},
+    InboxAccept {
+        entries: Vec<CtlInboxAcceptEntry>,
+        overwrite: bool,
+        expected_vault_generation: u64,
+    },
+    InboxReject {
+        id: String,
+    },
 }
 
 impl std::fmt::Debug for CtlClientCmd {
@@ -75,6 +106,41 @@ impl std::fmt::Debug for CtlClientCmd {
                 .finish(),
             CtlClientCmd::AuditTail { n } => f.debug_struct("AuditTail").field("n", n).finish(),
             CtlClientCmd::AuditVerify {} => f.write_str("AuditVerify"),
+            CtlClientCmd::SecretList {} => f.write_str("SecretList"),
+            CtlClientCmd::SecretPut {
+                name,
+                mode,
+                vault_pub_armored,
+                ..
+            } => f
+                .debug_struct("SecretPut")
+                .field("name", name)
+                .field("value_hex", &"<redacted>")
+                .field("mode", mode)
+                .field("vault_pub_armored", &vault_pub_armored.is_some())
+                .finish(),
+            CtlClientCmd::SecretRm { name } => {
+                f.debug_struct("SecretRm").field("name", name).finish()
+            }
+            CtlClientCmd::InboxDrop { name, .. } => f
+                .debug_struct("InboxDrop")
+                .field("name", name)
+                .field("value_hex", &"<redacted>")
+                .finish(),
+            CtlClientCmd::InboxList {} => f.write_str("InboxList"),
+            CtlClientCmd::InboxAccept {
+                entries,
+                overwrite,
+                expected_vault_generation,
+            } => f
+                .debug_struct("InboxAccept")
+                .field("entries", &entries.len())
+                .field("overwrite", overwrite)
+                .field("expected_vault_generation", expected_vault_generation)
+                .finish(),
+            CtlClientCmd::InboxReject { id } => {
+                f.debug_struct("InboxReject").field("id", id).finish()
+            }
         }
     }
 }
@@ -161,9 +227,39 @@ pub enum CtlClientEvent {
         info_truncated: bool,
         warnings_truncated: bool,
     },
+    SecretList {
+        secrets: Vec<CtlSecretMeta>,
+        truncated: bool,
+        ek_fingerprint: String,
+        vault_pub_armored: String,
+        inbox_count: usize,
+    },
+    SecretPut {
+        item: CtlSecretMeta,
+        created: bool,
+    },
+    SecretRm {
+        name: String,
+    },
+    InboxDropped {
+        id: String,
+        digest: String,
+    },
+    InboxList {
+        items: Vec<CtlInboxEntryView>,
+        truncated: bool,
+        vault_generation: u64,
+    },
+    InboxAccepted {
+        imported: Vec<String>,
+        skipped: Vec<String>,
+    },
+    InboxRejected {
+        id: String,
+    },
     /// Always the last event: the helper exits 1 after it.
     Error {
-        /// An `ErrorCode` wire string or `"session_expired"`.
+        /// An `ErrorCode` wire string, `"session_expired"`, or `"ek_pin_mismatch"`.
         code: String,
         message: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -172,6 +268,8 @@ pub enum CtlClientEvent {
         salt: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         kdf_id: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ek_fingerprint: Option<String>,
     },
 }
 
@@ -184,6 +282,7 @@ impl CtlClientEvent {
             retry_after_secs: None,
             salt: None,
             kdf_id: None,
+            ek_fingerprint: None,
         }
     }
 }
@@ -247,6 +346,13 @@ pub(crate) mod tests {
             CtlClientEvent::TtlExtended { .. } => "ttl_extended",
             CtlClientEvent::AuditTail { .. } => "audit_tail",
             CtlClientEvent::AuditVerify { .. } => "audit_verify",
+            CtlClientEvent::SecretList { .. } => "secret_list",
+            CtlClientEvent::SecretPut { .. } => "secret_put",
+            CtlClientEvent::SecretRm { .. } => "secret_rm",
+            CtlClientEvent::InboxDropped { .. } => "inbox_dropped",
+            CtlClientEvent::InboxList { .. } => "inbox_list",
+            CtlClientEvent::InboxAccepted { .. } => "inbox_accepted",
+            CtlClientEvent::InboxRejected { .. } => "inbox_rejected",
             CtlClientEvent::Error { .. } => "error",
         }
     }
@@ -260,6 +366,13 @@ pub(crate) mod tests {
             CtlClientCmd::ExtendTtl { .. } => "extend_ttl",
             CtlClientCmd::AuditTail { .. } => "audit_tail",
             CtlClientCmd::AuditVerify {} => "audit_verify",
+            CtlClientCmd::SecretList {} => "secret_list",
+            CtlClientCmd::SecretPut { .. } => "secret_put",
+            CtlClientCmd::SecretRm { .. } => "secret_rm",
+            CtlClientCmd::InboxDrop { .. } => "inbox_drop",
+            CtlClientCmd::InboxList {} => "inbox_list",
+            CtlClientCmd::InboxAccept { .. } => "inbox_accept",
+            CtlClientCmd::InboxReject { .. } => "inbox_reject",
         }
     }
 
@@ -299,8 +412,30 @@ pub(crate) mod tests {
         Zeroizing::new(hex_lower(b"fixture-password"))
     }
 
+    pub(crate) const FIXTURE_EK_FP: [u8; 16] = [
+        0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+        0x99,
+    ];
+    const FIXTURE_PUB_ARMORED: &str =
+        "-----BEGIN PENTIMENTO PUBLIC KEY-----\nAAAA\n-----END PENTIMENTO PUBLIC KEY-----\n";
+
+    fn fixture_secret_meta() -> CtlSecretMeta {
+        CtlSecretMeta {
+            name: "github-token".into(),
+            created_unix: 1_700_000_000,
+            updated_unix: 1_700_003_600,
+            rotations: 1,
+            multiline: false,
+            tag: "a4f9c102".into(),
+            referenced_by_tools: vec!["gh".into()],
+        }
+    }
+
     /// Every fixture line, built from the serializers.
     pub(crate) fn golden_lines() -> Vec<String> {
+        use crate::ctl::wire::CtlInboxDestExpectation;
+        use crate::ipc::proto::InboxStatusView;
+
         let cmds = [
             CtlClientCmd::Init { password_hex: None },
             CtlClientCmd::Init {
@@ -315,6 +450,38 @@ pub(crate) mod tests {
             CtlClientCmd::ExtendTtl { ttl_secs: 3600 },
             CtlClientCmd::AuditTail { n: 500 },
             CtlClientCmd::AuditVerify {},
+            CtlClientCmd::SecretList {},
+            CtlClientCmd::SecretPut {
+                name: "github-token".into(),
+                value_hex: Zeroizing::new(hex_lower(b"ghp_fixture_secret_value")),
+                mode: SecretPutMode::Create,
+                vault_pub_armored: Some(FIXTURE_PUB_ARMORED.into()),
+            },
+            CtlClientCmd::SecretRm {
+                name: "github-token".into(),
+            },
+            CtlClientCmd::InboxDrop {
+                name: "github-token".into(),
+                value_hex: Zeroizing::new(hex_lower(b"ghp_fixture_secret_value")),
+                vault_pub_armored: FIXTURE_PUB_ARMORED.into(),
+            },
+            CtlClientCmd::InboxList {},
+            CtlClientCmd::InboxAccept {
+                entries: vec![CtlInboxAcceptEntry {
+                    id: "0123456789abcdef".into(),
+                    digest: "00".repeat(32),
+                    expected_dest: CtlInboxDestExpectation::Present {
+                        updated_unix: 1_700_003_600,
+                        rotations: 1,
+                        tag: "a4f9c102".into(),
+                    },
+                }],
+                overwrite: true,
+                expected_vault_generation: 42,
+            },
+            CtlClientCmd::InboxReject {
+                id: "0123456789abcdef".into(),
+            },
         ];
         let events = [
             CtlClientEvent::Kdf {
@@ -376,12 +543,62 @@ pub(crate) mod tests {
                 info_truncated: false,
                 warnings_truncated: false,
             },
+            CtlClientEvent::SecretList {
+                secrets: vec![fixture_secret_meta()],
+                truncated: false,
+                ek_fingerprint: hex_lower(&FIXTURE_EK_FP),
+                vault_pub_armored: FIXTURE_PUB_ARMORED.into(),
+                inbox_count: 1,
+            },
+            CtlClientEvent::SecretPut {
+                item: fixture_secret_meta(),
+                created: true,
+            },
+            CtlClientEvent::SecretRm {
+                name: "github-token".into(),
+            },
+            CtlClientEvent::InboxDropped {
+                id: "0123456789abcdef".into(),
+                digest: "00".repeat(32),
+            },
+            CtlClientEvent::InboxList {
+                items: vec![CtlInboxEntryView {
+                    id: "0123456789abcdef".into(),
+                    digest: "00".repeat(32),
+                    status: InboxStatusView::Overwrites,
+                    name: Some("github-token".into()),
+                    value_len: Some(24),
+                    created_unix: Some(1_700_003_500),
+                    existing_updated_unix: Some(1_700_003_600),
+                    existing_rotations: Some(1),
+                    existing_tag: Some("a4f9c102".into()),
+                    older_than_existing: true,
+                }],
+                truncated: false,
+                vault_generation: 42,
+            },
+            CtlClientEvent::InboxAccepted {
+                imported: vec!["0123456789abcdef".into()],
+                skipped: vec![],
+            },
+            CtlClientEvent::InboxRejected {
+                id: "0123456789abcdef".into(),
+            },
             CtlClientEvent::Error {
                 code: "kdf_pin_mismatch".into(),
                 message: "host KDF parameters differ from the pinned values".into(),
                 retry_after_secs: None,
                 salt: Some(hex_lower(&FIXTURE_PIN_SALT)),
                 kdf_id: Some(1),
+                ek_fingerprint: None,
+            },
+            CtlClientEvent::Error {
+                code: EK_PIN_MISMATCH.into(),
+                message: "host vault public key differs from the pinned fingerprint".into(),
+                retry_after_secs: None,
+                salt: None,
+                kdf_id: None,
+                ek_fingerprint: Some(hex_lower(&FIXTURE_EK_FP)),
             },
             CtlClientEvent::Error {
                 code: "rate_limited".into(),
@@ -389,6 +606,7 @@ pub(crate) mod tests {
                 retry_after_secs: Some(30),
                 salt: None,
                 kdf_id: None,
+                ek_fingerprint: None,
             },
             CtlClientEvent::error(
                 "wrong_password_or_tampered",
@@ -423,7 +641,7 @@ pub(crate) mod tests {
     #[test]
     fn golden_lines_round_trip_byte_for_byte() {
         let lines = fixture_lines();
-        assert_eq!(lines.len(), 23);
+        assert_eq!(lines.len(), 38);
         assert!(FIXTURE.ends_with('\n'));
         assert!(!FIXTURE.ends_with("\n\n"));
         for line in lines {
@@ -473,7 +691,14 @@ pub(crate) mod tests {
                 "lock",
                 "extend_ttl",
                 "audit_tail",
-                "audit_verify"
+                "audit_verify",
+                "secret_list",
+                "secret_put",
+                "secret_rm",
+                "inbox_drop",
+                "inbox_list",
+                "inbox_accept",
+                "inbox_reject",
             ])
         );
         assert_eq!(
@@ -488,7 +713,14 @@ pub(crate) mod tests {
                 "ttl_extended",
                 "audit_tail",
                 "audit_verify",
-                "error"
+                "secret_list",
+                "secret_put",
+                "secret_rm",
+                "inbox_dropped",
+                "inbox_list",
+                "inbox_accepted",
+                "inbox_rejected",
+                "error",
             ])
         );
         assert_eq!(
@@ -509,9 +741,9 @@ pub(crate) mod tests {
             lines[2],
             "{\"cmd\":\"unlock\",\"password_hex\":\"666978747572652d70617373776f7264\",\"ttl_secs\":28800}"
         );
-        assert_eq!(lines[9], "{\"event\":\"ready\",\"auth\":\"none\"}");
-        assert_eq!(lines[13], "{\"event\":\"locked\",\"status\":null}");
-        assert!(!lines[12].contains("session_ttl_cap_secs"), "{}", lines[12]);
+        assert_eq!(lines[16], "{\"event\":\"ready\",\"auth\":\"none\"}");
+        assert_eq!(lines[20], "{\"event\":\"locked\",\"status\":null}");
+        assert!(!lines[19].contains("session_ttl_cap_secs"), "{}", lines[19]);
     }
 
     #[test]
@@ -531,7 +763,7 @@ pub(crate) mod tests {
                 "{bad}"
             );
         }
-        assert_eq!(CTL_MAX_COMMAND_LINE, 65_536);
+        assert_eq!(CTL_MAX_COMMAND_LINE, 262_144);
     }
 
     #[test]
@@ -557,6 +789,8 @@ pub(crate) mod tests {
         for line in [
             format!("{{\"cmd\":\"init\",\"password_hex\":\"{secret}\"}}"),
             format!("{{\"cmd\":\"unlock\",\"password_hex\":\"{secret}\",\"ttl_secs\":60}}"),
+            format!("{{\"cmd\":\"secret_put\",\"name\":\"k\",\"value_hex\":\"{secret}\",\"mode\":\"create\"}}"),
+            format!("{{\"cmd\":\"inbox_drop\",\"name\":\"k\",\"value_hex\":\"{secret}\",\"vault_pub_armored\":\"p\"}}"),
         ] {
             let cmd = parse_ctl_command(&line).unwrap();
             let dbg = format!("{cmd:?}");

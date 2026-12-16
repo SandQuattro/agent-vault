@@ -162,13 +162,17 @@ final class SecureWindowWipeTests: XCTestCase {
         }
 
         // `AppModel.isRulesOnlySecureWindow`, which the Rules controller's
-        // `isOnlySecureWindow` reads: Rules is the last secure window unless Audit is open.
+        // `isOnlySecureWindow` reads: Rules is the last secure window unless Audit or Secrets is open.
         let h = try makeHarness()
         h.model.secureWindowDidOpen(.rules)
         XCTAssertTrue(h.model.isRulesOnlySecureWindow)
         h.model.secureWindowDidOpen(.audit)
         XCTAssertFalse(h.model.isRulesOnlySecureWindow)
         h.model.secureWindowDidClose(.audit)
+        XCTAssertTrue(h.model.isRulesOnlySecureWindow)
+        h.model.secureWindowDidOpen(.secrets)
+        XCTAssertFalse(h.model.isRulesOnlySecureWindow)
+        h.model.secureWindowDidClose(.secrets)
         XCTAssertTrue(h.model.isRulesOnlySecureWindow)
     }
 
@@ -199,7 +203,7 @@ final class SecureWindowWipeTests: XCTestCase {
         let note = PasswordPrompt.ramNote
         XCTAssertFalse(note.contains("It never crosses SSH"))
         XCTAssertFalse(note.contains("closing this window"))
-        XCTAssertTrue(note.contains("closing the last Rules or Audit window"))
+        XCTAssertTrue(note.contains("closing the last Rules, Audit or Secrets window"))
         XCTAssertTrue(note.contains("10 minutes"))
     }
 

@@ -185,6 +185,25 @@ final class NDJSONHelperProcess<Event: Sendable> {
         }
     }
 
+    /// Moves ownership of a secret-bearing NDJSON line (caller includes `\n`) into a zeroing
+    /// box via `swap` (avoiding Swift COW copies), writes it on the serial write queue, and
+    /// unconditionally zeroes the buffer in `defer` even if stdin is already closed or writing
+    /// fails. On return, `bytes` is empty.
+    func writeSecretLine(_ bytes: inout [UInt8]) {
+        let box = ZeroingByteBox(moving: &bytes)
+        guard let handle = stdinHandle else {
+            KeychainStore.zeroBytes(&box.bytes)
+            return
+        }
+        let fd = handle.fileDescriptor
+        writeQueue.async {
+            defer { KeychainStore.zeroBytes(&box.bytes) }
+            withExtendedLifetime(handle) {
+                _ = box.bytes.withUnsafeBytes { helperPipeWriteAll(fd: fd, bytes: $0) }
+            }
+        }
+    }
+
     func closeStdin() {
         guard let handle = stdinHandle else { return }
         stdinHandle = nil
@@ -334,5 +353,17 @@ final class NDJSONHelperProcess<Event: Sendable> {
         onExit = nil
         process = nil
         callback?(status, stderrLine)
+    }
+}
+
+/// Transfers ownership of a secret byte buffer across queues without copy-on-write duplication
+/// so the buffer can be zeroed in place after writing to a pipe.
+private final class ZeroingByteBox: @unchecked Sendable {
+    var bytes: [UInt8]
+
+    init(moving source: inout [UInt8]) {
+        var moved: [UInt8] = []
+        swap(&moved, &source)
+        self.bytes = moved
     }
 }

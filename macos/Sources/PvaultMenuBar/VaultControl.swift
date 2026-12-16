@@ -981,7 +981,9 @@ final class VaultControlModel: ObservableObject {
             finishRun()
             reopenPopoverOnce()
 
-        case .auditTail, .auditVerify:
+        case .auditTail, .auditVerify,
+             .secretList, .secretPut, .secretRm,
+             .inboxDropped, .inboxList, .inboxAccepted, .inboxRejected:
             // Never requested by the Vault strip.
             break
 

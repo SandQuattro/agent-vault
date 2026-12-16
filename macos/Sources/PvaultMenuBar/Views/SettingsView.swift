@@ -45,15 +45,15 @@ struct SettingsView: View {
                 Text("Security & Startup")
                     .font(.headline)
 
-                Toggle("Require Touch ID (approve, vault control, audit and rules)", isOn: $settings.requireTouchID)
-                Text("Approve, Unlock, +TTL, reading or verifying the audit log, and reading, previewing and signing rules need Touch ID. Deny, Lock and Status never do. Never falls back to the account password. Turning it off wipes the cached and saved vault password.")
+                Toggle("Require Touch ID (approve, vault control, secrets, audit and rules)", isOn: $settings.requireTouchID)
+                Text("Approve, Unlock, +TTL, managing or dropping secrets, reading or verifying the audit log, and reading, previewing and signing rules need Touch ID. Deny, Lock and Status never do. Never falls back to the account password. Turning it off wipes the cached and saved vault password.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
                 Toggle("Remember vault password in Keychain for Touch ID", isOn: $settings.rememberPasswordWithTouchID)
                     .disabled(!settings.requireTouchID)
-                Text("After a successful unlock in this app, saves the vault password for the current host in this Mac's local Login Keychain (never iCloud) so future Unlock, +TTL, Audit and Rules actions only need Touch ID. CLI tools and agents on the host still ask for the password as usual. Turning this off deletes all saved vault passwords.")
+                Text("After a successful unlock in this app, saves the vault password for the current host in this Mac's local Login Keychain (never iCloud) so future Unlock, +TTL, Secrets, Audit and Rules actions only need Touch ID. CLI tools and agents on the host still ask for the password as usual. Turning this off deletes all saved vault passwords.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -73,19 +73,19 @@ struct SettingsView: View {
                 }
 
                 HStack(spacing: 8) {
-                    Button("Forget host KDF pins") {
-                        settings.forgetKdfPins()
+                    Button("Forget host pins") {
+                        settings.forgetAllHostPins()
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(settings.policyKdfPins.isEmpty)
+                    .disabled(!settings.hasAnyHostPinsOrReceipts)
 
-                    let pinCount = settings.policyKdfPins.count
+                    let pinCount = settings.pinnedHostCount
                     Text(verbatim: pinCount == 1 ? "1 host pinned" : "\(pinCount) hosts pinned")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                Text("Rules, vault control and Audit share one KDF pin per host, saved on first use; you are asked before new values are trusted (expected after pvault passwd).")
+                Text("Each host keeps independent KDF and vault public-key pins (plus local Sealed Inbox drop receipts), saved on first authenticated use; you are asked before new values are trusted.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

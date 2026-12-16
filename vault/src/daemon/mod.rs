@@ -245,11 +245,17 @@ pub fn persist_body(
     drop(k_pwbody);
     // Allocate before writing so nothing can fail after the file changed.
     let body_buf = LockedBuf::from_slice(&plain)?;
-    fs_io::write_atomic(&path, &sealed, 0o600, true)?;
+    // Publish (`rename`) first, then reconcile RAM state + scrubber BEFORE
+    // `fsync_dir` so a post-rename durability failure never leaves `pvaultd`
+    // serving stale pre-mutation state or an outdated scrubber.
+    fs_io::write_atomic_no_dirsync(&path, &sealed, 0o600, true)?;
     st.generation = generation;
     st.last_vault_digest = file_digest(&sealed);
     st.last_write_unix = now;
     st.body = body_buf;
+    rebuild_scrubber(st)?;
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    fs_io::fsync_dir(dir)?;
     Ok(())
 }
 
@@ -519,6 +525,9 @@ pub struct DaemonShared {
     /// Incremented on every successful unlock (starts at `0`); see
     /// [`UnlockedState::unlock_epoch`].
     pub unlock_epoch: AtomicU64,
+    /// Serializes `ctl_inbox_drop` dedup + cap checks; never held together
+    /// with `state` or `audit`.
+    pub inbox_drop_lock: Mutex<()>,
 }
 
 impl fmt::Debug for DaemonShared {
@@ -595,6 +604,7 @@ impl DaemonShared {
             named: Mutex::new(NamedRegistry::default()),
             approvals: approval::ApprovalQueue::new(),
             unlock_epoch: AtomicU64::new(0),
+            inbox_drop_lock: Mutex::new(()),
         }
     }
 

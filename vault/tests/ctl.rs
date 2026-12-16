@@ -1709,3 +1709,579 @@ fn ctl_client_stale_daemon_plain_ok_unlock_refused() {
     assert_eq!(code, 1, "{stderr}");
     assert!(is_locked(&root));
 }
+
+// ---------------------------------------------------------------------------
+// Secrets Manager & Sealed Inbox over `ctl` / `ctl-client`.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ctl_secrets_direct_write_list_rotate_rm_and_audit() {
+    use base64::Engine as _;
+    use pentimento_agent_vault::ctl::wire::{CtlReply, CtlRequest, SecretPutMode};
+    use pentimento_agent_vault::vault::inbox::{
+        seal_ctl_secret, InboxItem, CTL_SEAL_MODE_CREATE, CTL_SEAL_MODE_ROTATE,
+    };
+    use pentimento_core::crypto::keyfile::decode_public_key_armored;
+    use pentimento_core::crypto::pqc::ek_fingerprint;
+    use zeroize::Zeroizing;
+
+    let (root, _d) = running();
+    let mut s = ctl_session(&root);
+
+    // 1. Initial secret_list gives authoritative EK & armored pubkey.
+    let (ek, ek_fp_hex) = match s.call(&CtlRequest::SecretList {}) {
+        CtlReply::SecretList {
+            secrets,
+            truncated,
+            ek_fingerprint: fp,
+            vault_pub_armored,
+            inbox_count,
+        } => {
+            assert!(secrets.is_empty());
+            assert!(!truncated);
+            assert_eq!(inbox_count, 0);
+            let ek = decode_public_key_armored(&vault_pub_armored).unwrap();
+            assert_eq!(hex_lower(&ek_fingerprint(&ek)), fp);
+            (ek, fp)
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // 2. Direct create (`PNAI` v2 Create).
+    let item1 = InboxItem {
+        name: "github-token".into(),
+        value: Zeroizing::new(b"ghp_first_secret_value".to_vec()),
+        created_unix: 1_700_000_001,
+    };
+    let blob1 = seal_ctl_secret(&ek, &item1, CTL_SEAL_MODE_CREATE).unwrap();
+    let tag1 = match s.call(&CtlRequest::SecretPut {
+        sealed_b64: B64.encode(&blob1),
+        mode: SecretPutMode::Create,
+    }) {
+        CtlReply::SecretPut { item, created } => {
+            assert!(created);
+            assert_eq!(item.name, "github-token");
+            assert_eq!(item.rotations, 0);
+            assert!(!item.multiline);
+            assert_eq!(item.tag.len(), 8);
+            item.tag
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // 3. Duplicate create returns MAC'd `secret_exists` and closes session.
+    let err_msg = expect_ctl_error(
+        s.call(&CtlRequest::SecretPut {
+            sealed_b64: B64.encode(&blob1),
+            mode: SecretPutMode::Create,
+        }),
+        ErrorCode::SecretExists,
+    );
+    assert!(!err_msg.is_empty());
+    s.conn.expect_closed();
+
+    // 4. Reconnect & rotate with a multiline secret; tag & multiline update.
+    let mut s = ctl_session(&root);
+    let item2 = InboxItem {
+        name: "github-token".into(),
+        value: Zeroizing::new(b"line1-secret\nline2-secret".to_vec()),
+        created_unix: 1_700_000_002,
+    };
+    let blob2 = seal_ctl_secret(&ek, &item2, CTL_SEAL_MODE_ROTATE).unwrap();
+    let tag2 = match s.call(&CtlRequest::SecretPut {
+        sealed_b64: B64.encode(&blob2),
+        mode: SecretPutMode::Rotate,
+    }) {
+        CtlReply::SecretPut { item, created } => {
+            assert!(!created);
+            assert_eq!(item.rotations, 1);
+            assert!(item.multiline);
+            assert_ne!(item.tag, tag1);
+            item.tag
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // 5. secret_list reflects rotated entry.
+    match s.call(&CtlRequest::SecretList {}) {
+        CtlReply::SecretList {
+            secrets,
+            ek_fingerprint: fp,
+            ..
+        } => {
+            assert_eq!(fp, ek_fp_hex);
+            assert_eq!(secrets.len(), 1);
+            assert_eq!(secrets[0].name, "github-token");
+            assert_eq!(secrets[0].tag, tag2);
+            assert!(secrets[0].multiline);
+            assert_eq!(secrets[0].rotations, 1);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // 6. secret_rm deletes it.
+    match s.call(&CtlRequest::SecretRm {
+        name: "github-token".into(),
+    }) {
+        CtlReply::SecretRm { name } => assert_eq!(name, "github-token"),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // 7. secret_get / raw admin SecretList are still blocked inside a ctl session.
+    s.conn
+        .send(&ClientMsg::SecretGet {
+            name: "github-token".into(),
+        })
+        .unwrap();
+    expect_error(&mut s.conn, ErrorCode::AuthFailed);
+    s.conn.expect_closed();
+
+    // 8. Audit trail carries `socket: "admin:ctl"` for all 3 mutations.
+    for ev_name in ["secret_set", "secret_rotate", "secret_rm"] {
+        let evs = events(&root, ev_name);
+        assert_eq!(evs.len(), 1, "{ev_name}: {evs:?}");
+        assert_eq!(evs[0]["socket"], "admin:ctl", "{ev_name}: {evs:?}");
+    }
+}
+
+#[test]
+fn ctl_v1_v2_cross_rejection_and_mode_mismatch() {
+    use base64::Engine as _;
+    use pentimento_agent_vault::ctl::wire::{CtlReply, CtlRequest, SecretPutMode};
+    use pentimento_agent_vault::vault::inbox::{
+        seal_ctl_secret, seal_inbox_item, InboxItem, CTL_SEAL_MODE_CREATE,
+    };
+    use pentimento_core::crypto::keyfile::decode_public_key_armored;
+    use zeroize::Zeroizing;
+
+    let (root, _d) = running();
+    let mut s = ctl_session(&root);
+    let CtlReply::SecretList {
+        vault_pub_armored, ..
+    } = s.call(&CtlRequest::SecretList {})
+    else {
+        panic!("expected secret_list");
+    };
+    let ek = decode_public_key_armored(&vault_pub_armored).unwrap();
+    let item = InboxItem {
+        name: "cross-test".into(),
+        value: Zeroizing::new(b"value-for-cross-test".to_vec()),
+        created_unix: 1_700_000_010,
+    };
+    let v1 = seal_inbox_item(&ek, &item).unwrap();
+    let v2_create = seal_ctl_secret(&ek, &item, CTL_SEAL_MODE_CREATE).unwrap();
+
+    // v1 blob sent to `secret_put` is rejected.
+    expect_ctl_error(
+        s.call(&CtlRequest::SecretPut {
+            sealed_b64: B64.encode(&v1),
+            mode: SecretPutMode::Create,
+        }),
+        ErrorCode::InboxEntryInvalid,
+    );
+    s.conn.expect_closed();
+
+    // v2 Create blob sent as Rotate is rejected.
+    let mut s = ctl_session(&root);
+    expect_ctl_error(
+        s.call(&CtlRequest::SecretPut {
+            sealed_b64: B64.encode(&v2_create),
+            mode: SecretPutMode::Rotate,
+        }),
+        ErrorCode::InboxEntryInvalid,
+    );
+    s.conn.expect_closed();
+
+    // v2 blob sent to unauthenticated `CtlInboxDrop` is rejected.
+    let mut c = admin_conn(&root);
+    c.send(&ClientMsg::CtlInboxDrop {
+        sealed_b64: B64.encode(&v2_create),
+    })
+    .unwrap();
+    expect_error(&mut c, ErrorCode::InboxEntryInvalid);
+    c.expect_closed();
+}
+
+#[test]
+fn ctl_inbox_drop_locked_dedup_cap_and_session_guards() {
+    use base64::Engine as _;
+    use pentimento_agent_vault::vault::inbox::{seal_inbox_item, InboxItem, INBOX_SEAL_LIMIT};
+    use pentimento_core::crypto::keyfile::decode_public_key_armored;
+    use pentimento_core::crypto::pqc::ek_fingerprint;
+    use zeroize::Zeroizing;
+
+    let (root, _d) = running();
+    let pub_armored = std::fs::read_to_string(root.paths().vault_pub()).unwrap();
+    let ek = decode_public_key_armored(&pub_armored).unwrap();
+    let ek_fp = hex_lower(&ek_fingerprint(&ek));
+
+    // CtlInboxDrop inside active ctl and policy-edit sessions is ProtocolViolation.
+    let dummy_drop = ClientMsg::CtlInboxDrop {
+        sealed_b64: "AAAA".into(),
+    };
+    {
+        let mut s = ctl_session(&root);
+        s.conn.send(&dummy_drop).unwrap();
+        expect_error(&mut s.conn, ErrorCode::ProtocolViolation);
+        s.conn.expect_closed();
+    }
+    {
+        let mut s = pe_session(&root);
+        s.send_raw(&dummy_drop);
+        expect_error(&mut s.conn, ErrorCode::ProtocolViolation);
+        s.conn.expect_closed();
+    }
+
+    // Lock the vault and drop via `ctl-client` with `--ek-pin`.
+    lock(&root);
+    assert!(is_locked(&root));
+
+    // Omitting `--ek-pin` on inbox_drop is rejected by ctl-client before sealing.
+    {
+        let mut c = CtlClientProc::spawn(&root, &[], &[]);
+        c.send(r#"{"cmd":"init"}"#);
+        assert_eq!(expect_event(&c, "ready")["auth"], "none");
+        let cmd = serde_json::json!({
+            "cmd": "inbox_drop",
+            "name": "locked-secret",
+            "value_hex": hex_lower(b"locked-secret-value-1"),
+            "vault_pub_armored": pub_armored,
+        });
+        c.send(&cmd.to_string());
+        let err = expect_ctl_client_error(&c, "invalid_request");
+        assert!(
+            err["message"].as_str().unwrap().contains("--ek-pin"),
+            "{err}"
+        );
+        assert_eq!(c.finish().0, 1);
+    }
+
+    // With matching `--ek-pin`, locked drop succeeds and returns bare 16-hex id.
+    let dropped_id = {
+        let mut c = CtlClientProc::spawn(&root, &["--ek-pin", &ek_fp], &[]);
+        c.send(r#"{"cmd":"init"}"#);
+        assert_eq!(expect_event(&c, "ready")["auth"], "none");
+        let cmd = serde_json::json!({
+            "cmd": "inbox_drop",
+            "name": "locked-secret",
+            "value_hex": hex_lower(b"locked-secret-value-1"),
+            "vault_pub_armored": pub_armored,
+        });
+        c.send(&cmd.to_string());
+        let ev = expect_event(&c, "inbox_dropped");
+        let id = ev["id"].as_str().unwrap().to_owned();
+        assert_eq!(id.len(), 16, "{ev}");
+        assert!(!id.ends_with(".pvin"), "{ev}");
+        assert_eq!(ev["digest"].as_str().unwrap().len(), 64, "{ev}");
+        assert_eq!(c.finish().0, 0);
+        id
+    };
+
+    // Fill inbox up to INBOX_SEAL_LIMIT (64) directly and verify dedup still works
+    // at capacity while a 65th distinct blob hits `inbox_full`.
+    let first_bytes =
+        std::fs::read(root.paths().inbox_dir().join(format!("{dropped_id}.pvin"))).unwrap();
+    let first_digest = hex_lower(blake3::hash(&first_bytes).as_bytes());
+    for i in 1..INBOX_SEAL_LIMIT {
+        let item = InboxItem {
+            name: format!("filler-{i}"),
+            value: Zeroizing::new(format!("filler-secret-value-{i:04}").into_bytes()),
+            created_unix: 1_700_000_100 + i as u64,
+        };
+        let blob = seal_inbox_item(&ek, &item).unwrap();
+        let mut c = admin_conn(&root);
+        c.send(&ClientMsg::CtlInboxDrop {
+            sealed_b64: B64.encode(&blob),
+        })
+        .unwrap();
+        assert!(matches!(
+            c.recv().unwrap(),
+            DaemonMsg::CtlInboxDropOk { .. }
+        ));
+    }
+
+    // Re-dropping the exact first blob deduplicates idempotently even at cap 64!
+    {
+        let mut c = admin_conn(&root);
+        c.send(&ClientMsg::CtlInboxDrop {
+            sealed_b64: B64.encode(&first_bytes),
+        })
+        .unwrap();
+        match c.recv().unwrap() {
+            DaemonMsg::CtlInboxDropOk { id, digest } => {
+                assert_eq!(id, dropped_id);
+                assert_eq!(digest, first_digest);
+            }
+            other => panic!("expected dedup CtlInboxDropOk, got {other:?}"),
+        }
+    }
+
+    // A 65th distinct blob hits `inbox_full`.
+    {
+        let extra = seal_inbox_item(
+            &ek,
+            &InboxItem {
+                name: "overflow-key".into(),
+                value: Zeroizing::new(b"overflow-secret-value".to_vec()),
+                created_unix: 1_700_000_999,
+            },
+        )
+        .unwrap();
+        let mut c = admin_conn(&root);
+        c.send(&ClientMsg::CtlInboxDrop {
+            sealed_b64: B64.encode(&extra),
+        })
+        .unwrap();
+        expect_error(&mut c, ErrorCode::InboxFull);
+        c.expect_closed();
+    }
+}
+
+#[test]
+fn ctl_inbox_list_accept_reject_expectations_and_cli_compat() {
+    use base64::Engine as _;
+    use pentimento_agent_vault::ctl::wire::{
+        CtlInboxAcceptEntry, CtlInboxDestExpectation, CtlReply, CtlRequest, SecretPutMode,
+    };
+    use pentimento_agent_vault::ipc::proto::InboxStatusView;
+    use pentimento_agent_vault::vault::inbox::{
+        seal_ctl_secret, seal_inbox_item, InboxItem, CTL_SEAL_MODE_CREATE,
+    };
+    use pentimento_core::crypto::keyfile::decode_public_key_armored;
+    use zeroize::Zeroizing;
+
+    let (root, _d) = running();
+    let pub_armored = std::fs::read_to_string(root.paths().vault_pub()).unwrap();
+    let ek = decode_public_key_armored(&pub_armored).unwrap();
+
+    // Seed an existing secret "existing-key".
+    let mut s = ctl_session(&root);
+    let seed_blob = seal_ctl_secret(
+        &ek,
+        &InboxItem {
+            name: "existing-key".into(),
+            value: Zeroizing::new(b"original-secret-value".to_vec()),
+            created_unix: 1_700_000_500,
+        },
+        CTL_SEAL_MODE_CREATE,
+    )
+    .unwrap();
+    let CtlReply::SecretPut { item: seeded, .. } = s.call(&CtlRequest::SecretPut {
+        sealed_b64: B64.encode(&seed_blob),
+        mode: SecretPutMode::Create,
+    }) else {
+        panic!("expected SecretPut");
+    };
+
+    // Drop two inbox entries: one NEW ("fresh-key") and one OVERWRITES ("existing-key", older timestamp).
+    let drop_one = |name: &str, val: &[u8], ts: u64| -> (String, String) {
+        let blob = seal_inbox_item(
+            &ek,
+            &InboxItem {
+                name: name.into(),
+                value: Zeroizing::new(val.to_vec()),
+                created_unix: ts,
+            },
+        )
+        .unwrap();
+        let mut c = admin_conn(&root);
+        c.send(&ClientMsg::CtlInboxDrop {
+            sealed_b64: B64.encode(&blob),
+        })
+        .unwrap();
+        match c.recv().unwrap() {
+            DaemonMsg::CtlInboxDropOk { id, digest } => (id, digest),
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    let (fresh_id, fresh_digest) = drop_one("fresh-key", b"fresh-secret-value-1", 1_700_000_600);
+    let (over_id, over_digest) = drop_one("existing-key", b"updated-secret-value", 1_600_000_000);
+    let (dup_id, dup_digest) = drop_one("fresh-key", b"fresh-secret-value-2", 1_700_000_601);
+
+    // List inbox over ctl and inspect metadata.
+    let (items, vault_gen) = match s.call(&CtlRequest::InboxList {}) {
+        CtlReply::InboxList {
+            items,
+            truncated,
+            vault_generation,
+        } => {
+            assert!(!truncated);
+            assert_eq!(items.len(), 3);
+            (items, vault_generation)
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    let over_row = items.iter().find(|i| i.id == over_id).unwrap();
+    assert_eq!(over_row.status, InboxStatusView::Overwrites);
+    assert!(over_row.older_than_existing);
+    assert_eq!(over_row.existing_updated_unix, Some(seeded.updated_unix));
+    assert_eq!(over_row.existing_rotations, Some(0));
+    assert_eq!(over_row.existing_tag.as_deref(), Some(seeded.tag.as_str()));
+
+    // 1. Stale vault_generation rejected.
+    expect_ctl_error(
+        s.call(&CtlRequest::InboxAccept {
+            entries: vec![CtlInboxAcceptEntry {
+                id: fresh_id.clone(),
+                digest: fresh_digest.clone(),
+                expected_dest: CtlInboxDestExpectation::Absent {},
+            }],
+            overwrite: false,
+            expected_vault_generation: vault_gen + 1,
+        }),
+        ErrorCode::InboxDigestMismatch,
+    );
+    s.conn.expect_closed();
+
+    // 2. Duplicate destination name in one ctl batch rejected (`invalid_request`).
+    let mut s = ctl_session(&root);
+    expect_ctl_error(
+        s.call(&CtlRequest::InboxAccept {
+            entries: vec![
+                CtlInboxAcceptEntry {
+                    id: fresh_id.clone(),
+                    digest: fresh_digest.clone(),
+                    expected_dest: CtlInboxDestExpectation::Absent {},
+                },
+                CtlInboxAcceptEntry {
+                    id: dup_id.clone(),
+                    digest: dup_digest.clone(),
+                    expected_dest: CtlInboxDestExpectation::Absent {},
+                },
+            ],
+            overwrite: true,
+            expected_vault_generation: vault_gen,
+        }),
+        ErrorCode::InvalidRequest,
+    );
+    s.conn.expect_closed();
+
+    // 3. Stale expected_dest tag on overwrite rejected (`inbox_digest_mismatch`).
+    let mut s = ctl_session(&root);
+    expect_ctl_error(
+        s.call(&CtlRequest::InboxAccept {
+            entries: vec![CtlInboxAcceptEntry {
+                id: over_id.clone(),
+                digest: over_digest.clone(),
+                expected_dest: CtlInboxDestExpectation::Present {
+                    updated_unix: seeded.updated_unix,
+                    rotations: 0,
+                    tag: "00000000".into(),
+                },
+            }],
+            overwrite: true,
+            expected_vault_generation: vault_gen,
+        }),
+        ErrorCode::InboxDigestMismatch,
+    );
+    s.conn.expect_closed();
+
+    // 4. Reject duplicate entry, then accept both fresh & overwrite cleanly.
+    let mut s = ctl_session(&root);
+    match s.call(&CtlRequest::InboxReject { id: dup_id.clone() }) {
+        CtlReply::InboxReject { id } => assert_eq!(id, dup_id),
+        other => panic!("unexpected {other:?}"),
+    }
+    match s.call(&CtlRequest::InboxAccept {
+        entries: vec![
+            CtlInboxAcceptEntry {
+                id: fresh_id.clone(),
+                digest: fresh_digest.clone(),
+                expected_dest: CtlInboxDestExpectation::Absent {},
+            },
+            CtlInboxAcceptEntry {
+                id: over_id.clone(),
+                digest: over_digest.clone(),
+                expected_dest: CtlInboxDestExpectation::Present {
+                    updated_unix: seeded.updated_unix,
+                    rotations: 0,
+                    tag: seeded.tag.clone(),
+                },
+            },
+        ],
+        overwrite: true,
+        expected_vault_generation: vault_gen,
+    }) {
+        CtlReply::InboxAccept { imported, skipped } => {
+            assert_eq!(imported, vec![fresh_id, over_id]);
+            assert!(skipped.is_empty());
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    let accepts = events(&root, "inbox_accept");
+    assert_eq!(accepts.len(), 2);
+    assert!(accepts.iter().all(|e| e["socket"] == "admin:ctl"));
+    let rejects = events(&root, "inbox_reject");
+    assert_eq!(rejects.len(), 1);
+    assert_eq!(rejects[0]["socket"], "admin:ctl");
+}
+
+#[test]
+fn ctl_client_ek_pin_mismatch_and_session_ek_secret_put() {
+    use pentimento_core::crypto::keyfile::decode_public_key_armored;
+    use pentimento_core::crypto::pqc::ek_fingerprint;
+
+    let (root, _d) = running();
+    let pub_armored = std::fs::read_to_string(root.paths().vault_pub()).unwrap();
+    let ek = decode_public_key_armored(&pub_armored).unwrap();
+    let actual_fp = hex_lower(&ek_fingerprint(&ek));
+    let wrong_fp = "00000000000000000000000000000000";
+    assert_ne!(actual_fp, wrong_fp);
+
+    // 1. Wrong `--ek-pin` on `secret_list` emits `ek_pin_mismatch` with observed fingerprint.
+    {
+        let mut c = CtlClientProc::spawn(&root, &["--ek-pin", wrong_fp], &[]);
+        c.send(&init_line(PASSWORD));
+        expect_session_ready(&c);
+        c.send(r#"{"cmd":"secret_list"}"#);
+        let err = expect_ctl_client_error(&c, "ek_pin_mismatch");
+        assert_eq!(err["ek_fingerprint"], actual_fp, "{err}");
+        assert_eq!(c.finish().0, 1);
+    }
+
+    // 2. `secret_put` without prior `secret_list` and without `--ek-pin` is rejected.
+    {
+        let mut c = CtlClientProc::spawn(&root, &[], &[]);
+        c.send(&init_line(PASSWORD));
+        expect_session_ready(&c);
+        let cmd = serde_json::json!({
+            "cmd": "secret_put",
+            "name": "no-pin-key",
+            "value_hex": hex_lower(b"secret-value-12345"),
+            "mode": "create",
+            "vault_pub_armored": pub_armored,
+        });
+        c.send(&cmd.to_string());
+        let err = expect_ctl_client_error(&c, "invalid_request");
+        assert!(
+            err["message"]
+                .as_str()
+                .unwrap()
+                .contains("verified session EK"),
+            "{err}"
+        );
+        assert_eq!(c.finish().0, 1);
+    }
+
+    // 3. `secret_list` latches `session_ek`, allowing `secret_put` without `vault_pub_armored`.
+    {
+        let mut c = CtlClientProc::spawn(&root, &["--ek-pin", &actual_fp], &[]);
+        c.send(&init_line(PASSWORD));
+        expect_session_ready(&c);
+        c.send(r#"{"cmd":"secret_list"}"#);
+        let list = expect_event(&c, "secret_list");
+        assert_eq!(list["ek_fingerprint"], actual_fp);
+        let put_cmd = serde_json::json!({
+            "cmd": "secret_put",
+            "name": "session-ek-key",
+            "value_hex": hex_lower(b"secret-value-67890"),
+            "mode": "create",
+        });
+        c.send(&put_cmd.to_string());
+        let put_ev = expect_event(&c, "secret_put");
+        assert_eq!(put_ev["created"], true);
+        assert_eq!(put_ev["item"]["name"], "session-ek-key");
+        assert_eq!(c.finish().0, 0);
+    }
+}

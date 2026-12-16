@@ -349,6 +349,11 @@ pub enum ClientMsg {
         body_b64: String,
         mac: String,
     },
+    /// Admin socket: unauthenticated locked-vault write-only Sealed Inbox drop
+    /// (`sealed_b64` is standard Base64 of a `PNAI` v1 envelope).
+    CtlInboxDrop {
+        sealed_b64: String,
+    },
 }
 
 /// Daemon → client control messages.
@@ -527,6 +532,12 @@ pub enum DaemonMsg {
         seq: u64,
         body_b64: String,
         mac: String,
+    },
+    /// Admin socket: `ctl_inbox_drop` persisted `inbox/<id>.pvin` with the
+    /// given 64-lowercase-hex BLAKE3 `digest`.
+    CtlInboxDropOk {
+        id: String,
+        digest: String,
     },
 }
 

@@ -69,6 +69,32 @@ final class CtlEventDecodingTests: XCTestCase {
         "{\"seq\":1204,\"ts\":\"2026-12-11T09:15:40Z\",\"event\":\"exec_start\",\"tool\":\"gh\",\"argv\":[\"issue\",\"view\",\"7\"],\"decision\":\"allowed\"}",
     ]
 
+    private static let fixturePubArmored =
+        "-----BEGIN PENTIMENTO PUBLIC KEY-----\nAAAA\n-----END PENTIMENTO PUBLIC KEY-----\n"
+
+    private static let fixtureSecretMeta = CtlSecretMeta(
+        name: "github-token",
+        createdUnix: 1_700_000_000,
+        updatedUnix: 1_700_003_600,
+        rotations: 1,
+        multiline: false,
+        tag: "a4f9c102",
+        referencedByTools: ["gh"]
+    )
+
+    private static let fixtureInboxEntry = CtlInboxEntryView(
+        id: "0123456789abcdef",
+        digest: String(repeating: "00", count: 32),
+        status: .overwrites,
+        name: "github-token",
+        valueLen: 24,
+        createdUnix: 1_700_003_500,
+        existingUpdatedUnix: 1_700_003_600,
+        existingRotations: 1,
+        existingTag: "a4f9c102",
+        olderThanExisting: true
+    )
+
     private static let expectedEvents: [CtlClientEvent] = [
         .kdf(salt: "00112233445566778899aabbccddeeff", kdfId: 2, locked: false),
         .ready(.none),
@@ -91,11 +117,36 @@ final class CtlEventDecodingTests: XCTestCase {
             infoTruncated: false,
             warningsTruncated: false
         )),
+        .secretList(CtlSecretListResult(
+            secrets: [fixtureSecretMeta],
+            truncated: false,
+            ekFingerprint: "aabbccddeeff00112233445566778899",
+            vaultPubArmored: fixturePubArmored,
+            inboxCount: 1
+        )),
+        .secretPut(CtlSecretPutResult(item: fixtureSecretMeta, created: true)),
+        .secretRm(name: "github-token"),
+        .inboxDropped(CtlInboxDropResult(
+            id: "0123456789abcdef",
+            digest: String(repeating: "00", count: 32)
+        )),
+        .inboxList(CtlInboxListResult(
+            items: [fixtureInboxEntry],
+            truncated: false,
+            vaultGeneration: 42
+        )),
+        .inboxAccepted(CtlInboxAcceptResult(imported: ["0123456789abcdef"], skipped: [])),
+        .inboxRejected(id: "0123456789abcdef"),
         .error(CtlClientErrorInfo(
             code: "kdf_pin_mismatch",
             message: "host KDF parameters differ from the pinned values",
             salt: "0123456789abcdeffedcba9876543210",
             kdfId: 1
+        )),
+        .error(CtlClientErrorInfo(
+            code: "ek_pin_mismatch",
+            message: "host vault public key differs from the pinned fingerprint",
+            ekFingerprint: "aabbccddeeff00112233445566778899"
         )),
         .error(CtlClientErrorInfo(
             code: "rate_limited",
@@ -110,7 +161,7 @@ final class CtlEventDecodingTests: XCTestCase {
 
     func testDecodesEveryFixtureEvent() throws {
         let lines = try eventLines()
-        XCTAssertEqual(lines.count, 15)
+        XCTAssertEqual(lines.count, 23)
         let decoder = JSONDecoder()
         let decoded = try lines.map { try decoder.decode(CtlClientEvent.self, from: $0) }
         XCTAssertEqual(decoded.count, Self.expectedEvents.count)
@@ -153,24 +204,31 @@ final class CtlEventDecodingTests: XCTestCase {
             }
             return nil
         }
-        XCTAssertEqual(errors.map(\.code), ["kdf_pin_mismatch", "rate_limited", "wrong_password_or_tampered", "session_expired"])
+        XCTAssertEqual(errors.map(\.code), ["kdf_pin_mismatch", "ek_pin_mismatch", "rate_limited", "wrong_password_or_tampered", "session_expired"])
 
         let pin = errors[0]
         XCTAssertEqual(pin.salt, "0123456789abcdeffedcba9876543210")
         XCTAssertEqual(pin.kdfId, 1)
         XCTAssertNil(pin.retryAfterSecs)
+        XCTAssertNil(pin.ekFingerprint)
 
-        let rate = errors[1]
+        let ekPin = errors[1]
+        XCTAssertEqual(ekPin.ekFingerprint, "aabbccddeeff00112233445566778899")
+        XCTAssertNil(ekPin.salt)
+        XCTAssertNil(ekPin.kdfId)
+
+        let rate = errors[2]
         XCTAssertEqual(rate.retryAfterSecs, 30)
         XCTAssertNil(rate.salt)
         XCTAssertNil(rate.kdfId)
 
-        for plain in errors[2...] {
+        for plain in errors[3...] {
             XCTAssertNil(plain.retryAfterSecs)
             XCTAssertNil(plain.salt)
             XCTAssertNil(plain.kdfId)
+            XCTAssertNil(plain.ekFingerprint)
         }
-        XCTAssertEqual(errors[3].message, "control session expired")
+        XCTAssertEqual(errors[4].message, "control session expired")
     }
 
     func testUnknownEventIsProtocolError() {
@@ -247,11 +305,63 @@ final class CtlEventDecodingTests: XCTestCase {
 
     func testCommandLinesMatchFixture() throws {
         let lines = try fixtureLineBytes()
-        XCTAssertGreaterThanOrEqual(lines.count, 8)
-        let commands: [CtlClientCommand] = [.status, .lock, .extendTtl(3600), .auditTail(500), .auditVerify]
+        XCTAssertGreaterThanOrEqual(lines.count, 15)
+        let commands: [CtlClientCommand] = [.status, .lock, .extendTtl(3600), .auditTail(500), .auditVerify, .secretList]
         for (offset, command) in commands.enumerated() {
             XCTAssertEqual(command.line, lines[3 + offset], "command \(command)")
         }
+        XCTAssertEqual(CtlClientCommand.inboxList.line, lines[12])
+
+        // Secret-bearing lines built via zeroing builders match fixture byte-for-byte.
+        var secretBytes = Array("ghp_fixture_secret_value".utf8)
+        defer { KeychainStore.zeroBytes(&secretBytes) }
+
+        var putSpy: [UInt8]?
+        var putLine = secretBytes.withUnsafeBufferPointer { ptr in
+            CtlSecretPutLine.build(
+                name: "github-token",
+                value: ptr,
+                mode: .create,
+                vaultPubArmored: Self.fixturePubArmored,
+                intermediateSpy: { putSpy = $0 }
+            )
+        }
+        XCTAssertEqual(putLine, lines[9])
+        XCTAssertTrue(try XCTUnwrap(putSpy).allSatisfy { $0 == 0 }, "secret_put hex intermediate must be zeroed")
+        KeychainStore.zeroBytes(&putLine)
+
+        var dropSpy: [UInt8]?
+        var dropLine = secretBytes.withUnsafeBufferPointer { ptr in
+            CtlInboxDropLine.build(
+                name: "github-token",
+                value: ptr,
+                vaultPubArmored: Self.fixturePubArmored,
+                intermediateSpy: { dropSpy = $0 }
+            )
+        }
+        XCTAssertEqual(dropLine, lines[11])
+        XCTAssertTrue(try XCTUnwrap(dropSpy).allSatisfy { $0 == 0 }, "inbox_drop hex intermediate must be zeroed")
+        KeychainStore.zeroBytes(&dropLine)
+
+        // JSON-encoded non-secret commands match fixture structurally.
+        func jsonDict(_ bytes: [UInt8]) throws -> NSDictionary {
+            let trimmed = bytes.last == 0x0A ? Array(bytes.dropLast()) : bytes
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(trimmed)) as? NSDictionary)
+        }
+        XCTAssertEqual(try jsonDict(CtlClientCommand.secretRm("github-token").line), try jsonDict(lines[10]))
+        let acceptCmd = CtlClientCommand.inboxAccept(
+            entries: [
+                CtlInboxAcceptEntry(
+                    id: "0123456789abcdef",
+                    digest: String(repeating: "00", count: 32),
+                    expectedDest: .present(updatedUnix: 1_700_003_600, rotations: 1, tag: "a4f9c102")
+                )
+            ],
+            overwrite: true,
+            expectedVaultGeneration: 42
+        )
+        XCTAssertEqual(try jsonDict(acceptCmd.line), try jsonDict(lines[13]))
+        XCTAssertEqual(try jsonDict(CtlClientCommand.inboxReject("0123456789abcdef").line), try jsonDict(lines[14]))
     }
 
     func testArgumentsNeverCarryPassword() {
@@ -265,10 +375,13 @@ final class CtlEventDecodingTests: XCTestCase {
         XCTAssertEqual(empty, without)
 
         let pin = "00112233445566778899aabbccddeeff:2"
+        let ekPin = "aabbccddeeff00112233445566778899"
         let with = CtlClientArgs.arguments(sshTarget: "user@host", remoteBin: "/opt/pvault", kdfPin: pin)
         XCTAssertEqual(with, ["ctl-client", "--ssh", "user@host", "--remote-bin", "/opt/pvault", "--kdf-pin", pin])
+        let withBoth = CtlClientArgs.arguments(sshTarget: "user@host", remoteBin: "/opt/pvault", kdfPin: pin, ekPin: ekPin)
+        XCTAssertEqual(withBoth, ["ctl-client", "--ssh", "user@host", "--remote-bin", "/opt/pvault", "--kdf-pin", pin, "--ek-pin", ekPin])
 
-        for arg in without + with {
+        for arg in without + with + withBoth {
             XCTAssertFalse(arg.contains(password))
             XCTAssertFalse(arg.contains(hex))
         }

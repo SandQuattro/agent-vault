@@ -14,6 +14,8 @@ final class FakeCtlRunner: CtlClientRunning {
     /// `cache.isWarm` when `start` ran (`nil` without a cache).
     private(set) var cacheWarmAtStart: Bool?
     private(set) var commands: [CtlClientCommand] = []
+    /// Raw copies of lines passed through `sendSecretLine`, captured before the buffer is swapped.
+    private(set) var secretLines: [[UInt8]] = []
     private(set) var stdinClosed = false
     private(set) var terminated = false
     var startError: Error?
@@ -45,6 +47,16 @@ final class FakeCtlRunner: CtlClientRunning {
 
     func send(_ command: CtlClientCommand) {
         commands.append(command)
+    }
+
+    func sendSecretLine(_ bytes: inout [UInt8]) {
+        secretLines.append(bytes.map { $0 })
+        KeychainStore.zeroBytes(&bytes)
+        bytes = []
+    }
+
+    var secretLineTexts: [String] {
+        secretLines.map { String(decoding: $0, as: UTF8.self) }
     }
 
     func closeStdin() {

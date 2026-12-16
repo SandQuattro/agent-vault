@@ -17,6 +17,7 @@ enum KeyState: Equatable {
 enum SecureWindowKind: Hashable, Sendable {
     case rules
     case audit
+    case secrets
 }
 
 enum PopoverTab: Hashable {
@@ -36,15 +37,19 @@ final class AppModel: ObservableObject {
     let passwordCache: PasswordCache
 
     /// Rules window state; created on first use.
-    lazy var policyEditor: PolicyEditorModel = PolicyEditorModel(
-        settings: settings,
-        cache: passwordCache,
-        runnerFactory: { PolicyClientRunner() },
-        checker: PolicyCheckRunner(),
-        touchID: SystemTouchID(unavailableMessage: TouchIDGate.rulesUnavailableMessage),
-        pendingCount: { [weak self] in self?.engine.pending.count ?? 0 },
-        now: Date.init
-    )
+    private var hasInstantiatedPolicyEditor = false
+    lazy var policyEditor: PolicyEditorModel = {
+        hasInstantiatedPolicyEditor = true
+        return PolicyEditorModel(
+            settings: settings,
+            cache: passwordCache,
+            runnerFactory: { PolicyClientRunner() },
+            checker: PolicyCheckRunner(),
+            touchID: SystemTouchID(unavailableMessage: TouchIDGate.rulesUnavailableMessage),
+            pendingCount: { [weak self] in self?.engine.pending.count ?? 0 },
+            now: Date.init
+        )
+    }()
 
     /// Popover Vault strip state (status, Unlock, +TTL, Lock); created on first use.
     lazy var vaultControl: VaultControlModel = makeVaultControl()
@@ -60,6 +65,35 @@ final class AppModel: ObservableObject {
         },
         now: Date.init
     )
+
+    /// Write-only Secrets window state; created on first use.
+    private var hasInstantiatedSecretsManager = false
+    lazy var secretsManager: SecretsModel = {
+        hasInstantiatedSecretsManager = true
+        return SecretsModel(
+            settings: settings,
+            cache: passwordCache,
+            runnerFactory: { CtlClientRunner() },
+            touchID: SystemTouchID(unavailableMessage: TouchIDGate.controlUnavailableMessage),
+            vaultIsLocked: { [weak self] in
+                self?.vaultControl.displayedLocked == true
+            },
+            onRequestUnlock: { [weak self] in
+                self?.vaultControl.requestUnlock(ttlSecs: VaultControlModel.defaultUnlockTTL)
+            },
+            onSecretsChanged: { [weak self] names, truncated, isComplete, host in
+                guard let self, self.hasInstantiatedPolicyEditor else { return }
+                self.policyEditor.syncSecrets(
+                    names,
+                    truncated: truncated,
+                    isCompleteSnapshot: isComplete,
+                    forHost: host
+                )
+            },
+            pasteboardWriter: pasteboardWriter,
+            now: Date.init
+        )
+    }()
 
     @Published var keyState: KeyState = .loading
     @Published var activeTab: PopoverTab = .approvals
@@ -82,6 +116,7 @@ final class AppModel: ObservableObject {
     private var policyEditorWindowController: PolicyEditorWindowController?
     private var vaultPanelController: VaultPasswordPanelController?
     private var auditWindowController: AuditWindowController?
+    private var secretsWindowController: SecretsWindowController?
 
     convenience init() {
         self.init(
@@ -210,9 +245,10 @@ final class AppModel: ObservableObject {
         )
     }
 
-    /// Closing Rules wipes the cache (and its discard alert says so) unless Audit is open.
+    /// Closing Rules wipes the cache (and its discard alert says so) unless another secure
+    /// window (Audit or Secrets) is open.
     var isRulesOnlySecureWindow: Bool {
-        !openSecureWindows.contains(.audit)
+        openSecureWindows.subtracting([.rules]).isEmpty
     }
 
     // MARK: - Audit window
@@ -242,6 +278,41 @@ final class AppModel: ObservableObject {
                 self?.secureWindowDidClose(.audit)
             }
         )
+    }
+
+    // MARK: - Secrets window
+
+    /// Shows the write-only Secrets Manager window.
+    func openSecrets() {
+        guard canOpenPolicyEditor else { return }
+        let controller: SecretsWindowController
+        if let existing = secretsWindowController {
+            controller = existing
+        } else {
+            controller = makeSecretsWindowController()
+            secretsWindowController = controller
+        }
+        secureWindowDidOpen(.secrets)
+        controller.show()
+        secretsManager.windowOpened()
+    }
+
+    /// The Secrets controller, wired to the secure-window rule (internal for tests).
+    func makeSecretsWindowController() -> SecretsWindowController {
+        SecretsWindowController(
+            model: secretsManager,
+            cache: passwordCache,
+            onClose: { [weak self] in
+                self?.secureWindowDidClose(.secrets)
+            }
+        )
+    }
+
+    /// Shutdown helper called from `applicationWillTerminate` without forcing lazy creation.
+    func shutdownSecretsIfLoaded() {
+        if hasInstantiatedSecretsManager {
+            secretsManager.shutdown()
+        }
     }
 
     private func wireCallbacks() {
@@ -719,6 +790,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model?.vaultControl.shutdown()
         // Stop any audit helper and close its sheets.
         model?.auditViewer.shutdown()
+        // Stop any secrets helper and clear in-memory form buffers.
+        model?.shutdownSecretsIfLoaded()
         model?.engine.stop()
         TouchIDGate.onModalBegin = nil
         TouchIDGate.onModalEnd = nil

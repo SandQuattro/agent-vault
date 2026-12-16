@@ -1,8 +1,12 @@
 //! `pvault ctl-stdio [--control-only]` (the host relay of a vault-control
 //! session) and `pvault ctl-client` (the Mac helper's NDJSON front-end).
 
+use std::io::{self, BufRead, Read};
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
+
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::approver::engine::{validate_remote_bin, validate_ssh_target};
 use crate::cli::CtlClientArgs;
@@ -60,6 +64,59 @@ pub fn run_stdio(paths: &PvPaths, control_only: bool) -> ! {
     }
 }
 
+/// A minimal `BufRead` wrapper whose internal staging buffer is zeroized on
+/// refill and on drop, paired with a cloned fd 0 `File` so secret-bearing
+/// NDJSON lines bypass `std::io::Stdin`'s unzeroized internal buffer.
+struct ZeroizingBufReader<R> {
+    inner: R,
+    buf: Zeroizing<[u8; 8192]>,
+    pos: usize,
+    cap: usize,
+}
+
+impl<R> ZeroizingBufReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            buf: Zeroizing::new([0u8; 8192]),
+            pos: 0,
+            cap: 0,
+        }
+    }
+}
+
+impl<R: Read> Read for ZeroizingBufReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let avail = self.fill_buf()?;
+        let n = avail.len().min(out.len());
+        out[..n].copy_from_slice(&avail[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl<R: Read> BufRead for ZeroizingBufReader<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.pos >= self.cap {
+            self.buf.zeroize();
+            self.pos = 0;
+            self.cap = 0;
+            let n = self.inner.read(&mut self.buf[..])?;
+            self.cap = n;
+        }
+        Ok(&self.buf[self.pos..self.cap])
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.pos = (self.pos + amt).min(self.cap);
+        if self.pos == self.cap {
+            self.buf.zeroize();
+            self.pos = 0;
+            self.cap = 0;
+        }
+    }
+}
+
 /// `pvault ctl-client`: exit `0` on stdin EOF, `1` after any `error`
 /// event, `2` on a usage error.
 pub fn run_client(args: &CtlClientArgs, paths: Option<&PvPaths>) -> ExitCode {
@@ -88,13 +145,22 @@ pub fn run_client(args: &CtlClientArgs, paths: Option<&PvPaths>) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // `StdinLock` is `!Send`, so the reader thread takes a `BufReader` over
-    // `Stdin` (note: std's internal `Stdin` buffer is itself unzeroized).
-    let input = std::io::BufReader::new(std::io::stdin());
+    // Clone fd 0 into a raw `File` wrapped in `ZeroizingBufReader` so secret
+    // values on stdin bypass `std::io::Stdin`'s unzeroized 8 KiB buffer and
+    // can be sent to the reader thread.
+    let stdin_fd = match std::io::stdin().as_fd().try_clone_to_owned() {
+        Ok(fd) => fd,
+        Err(e) => {
+            eprintln!("pvault: io_error: cannot clone stdin: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let input = ZeroizingBufReader::new(std::fs::File::from(stdin_fd));
     let mut out = std::io::stdout();
     ExitCode::from(run_ctl_coordinator(
         transport,
         args.kdf_pin,
+        args.ek_pin,
         ClientTiming::from_env(),
         input,
         &mut out,

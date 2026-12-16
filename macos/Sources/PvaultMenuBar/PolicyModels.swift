@@ -222,6 +222,18 @@ struct LoadedPolicy: Codable, Equatable, Sendable {
         case secrets
         case secretsTruncated = "secrets_truncated"
     }
+
+    func replacingSecrets(_ newSecrets: [String], truncated: Bool) -> LoadedPolicy {
+        LoadedPolicy(
+            basePairDigest: basePairDigest,
+            version: version,
+            storedCounter: storedCounter,
+            signer: signer,
+            tools: tools,
+            secrets: newSecrets,
+            secretsTruncated: truncated
+        )
+    }
 }
 
 /// Payload of the `preview` event.
@@ -233,13 +245,15 @@ struct PreviewInfo: Codable, Equatable, Sendable {
     let warnings: [String]
 }
 
-/// Payload of the `error` event. `code` is an `ErrorCode` wire string or `session_expired`.
+/// Payload of the `error` event. `code` is an `ErrorCode` wire string, `session_expired`,
+/// or `ek_pin_mismatch`.
 struct PolicyClientErrorInfo: Codable, Equatable, Sendable {
     let code: String
     let message: String
     let retryAfterSecs: UInt64?
     let salt: String?
     let kdfId: UInt8?
+    let ekFingerprint: String?
 
     enum CodingKeys: String, CodingKey {
         case code
@@ -247,6 +261,7 @@ struct PolicyClientErrorInfo: Codable, Equatable, Sendable {
         case retryAfterSecs = "retry_after_secs"
         case salt
         case kdfId = "kdf_id"
+        case ekFingerprint = "ek_fingerprint"
     }
 
     init(
@@ -254,13 +269,15 @@ struct PolicyClientErrorInfo: Codable, Equatable, Sendable {
         message: String,
         retryAfterSecs: UInt64? = nil,
         salt: String? = nil,
-        kdfId: UInt8? = nil
+        kdfId: UInt8? = nil,
+        ekFingerprint: String? = nil
     ) {
         self.code = code
         self.message = message
         self.retryAfterSecs = retryAfterSecs
         self.salt = salt
         self.kdfId = kdfId
+        self.ekFingerprint = ekFingerprint
     }
 }
 

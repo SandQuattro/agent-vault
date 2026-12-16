@@ -219,7 +219,8 @@ impl AdminConn<'_> {
             | ClientMsg::CtlAuthInit
             | ClientMsg::CtlAuthResponse { .. }
             | ClientMsg::CtlUnlock { .. }
-            | ClientMsg::Ctl { .. } => Err(err(
+            | ClientMsg::Ctl { .. }
+            | ClientMsg::CtlInboxDrop { .. } => Err(err(
                 ErrorCode::ProtocolViolation,
                 "request not allowed in a policy-edit session",
             )),

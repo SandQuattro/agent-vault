@@ -74,6 +74,13 @@ struct PopoverView: View {
                 .font(.caption)
                 .disabled(!model.canOpenPolicyEditor)
                 .help("Edit tool rules of the vault policy on the SSH host")
+                Button("Secrets\u{2026}") {
+                    model.openSecrets()
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+                .disabled(!model.canOpenPolicyEditor)
+                .help("Write-only secrets manager and Sealed Inbox on the SSH host")
                 Button("Audit\u{2026}") {
                     model.openAudit()
                 }

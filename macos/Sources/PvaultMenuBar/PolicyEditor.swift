@@ -981,6 +981,20 @@ final class PolicyEditorModel: ObservableObject {
         selectedTool = names.sorted().first
     }
 
+    /// Updates the cached secret-name list (used by env-var pickers) in place when the
+    /// Rules window already has a policy loaded for `target`, without touching unsaved tool
+    /// drafts or triggering Touch ID.
+    func syncSecrets(
+        _ secrets: [String],
+        truncated: Bool,
+        isCompleteSnapshot: Bool = true,
+        forHost target: String
+    ) {
+        guard !target.isEmpty, let current = loaded, sessionHost == target else { return }
+        let mergedTruncated = isCompleteSnapshot ? truncated : (current.secretsTruncated || truncated)
+        loaded = current.replacingSecrets(secrets, truncated: mergedTruncated)
+    }
+
     private func cancelEffectiveTasks() {
         for task in effectiveTasks.values {
             task.cancel()

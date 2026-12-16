@@ -15,29 +15,48 @@
 //! `notify_ttl()` runs after `state` is released, `audit_tail` reads under
 //! `audit` alone and `audit_verify` holds `state` → `audit` for the scan.
 
+use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use pentimento_core::crypto::keyfile::encode_public_key_armored;
+use pentimento_core::crypto::pqc::ek_fingerprint;
 use zeroize::Zeroizing;
 
-use super::admin::{auth_fields, clamp_ttl, with_unlocked, AdminConn, Flow, UnlockFlavor};
+use super::admin::{
+    auth_fields, clamp_ttl, latched_dk, status_view, with_unlocked, AdminConn, Flow, UnlockFlavor,
+    CTL_AUDIT_SOCKET,
+};
 use super::policy_edit::{check_epoch, reply_fits};
 use super::{
-    audit_unlocked, key32, lock_ignore_poison, lock_state, DaemonShared, LockReason, UnlockedState,
-    VaultState,
+    accepted_policy, audit_unlocked, key32, lock_ignore_poison, lock_state, DaemonShared,
+    LockReason, UnlockedState, VaultState,
 };
 use crate::audit::{
     tail_raw, truncate_at_char_boundary, verify_audit, AuditEvent, RawTail, VerifyReport,
 };
 use crate::ctl::wire::{
-    ctl_client_mac, ctl_server_mac, ctl_session_key, open_ctl_request, seal_ctl_reply, CtlReply,
-    CtlRequest, CTL_AUDIT_LINES_BUDGET, CTL_AUDIT_LINE_MAX, CTL_MAX_AUDIT_TAIL,
-    CTL_VERIFY_ERROR_MAX, CTL_VERIFY_ITEM_MAX, CTL_VERIFY_LIST_MAX,
+    ctl_client_mac, ctl_server_mac, ctl_session_key, open_ctl_request, seal_ctl_reply,
+    secret_change_tag, CtlInboxAcceptEntry, CtlInboxDestExpectation, CtlInboxEntryView, CtlReply,
+    CtlRequest, CtlSecretMeta, SecretPutMode, CTL_AUDIT_LINES_BUDGET, CTL_AUDIT_LINE_MAX,
+    CTL_MAX_AUDIT_TAIL, CTL_MAX_SECRETS_LIST, CTL_VERIFY_ERROR_MAX, CTL_VERIFY_ITEM_MAX,
+    CTL_VERIFY_LIST_MAX, MAX_SEALED_B64_LEN,
 };
 use crate::ipc::frame::{write_control, MAX_FRAME_LEN};
-use crate::ipc::proto::{ClientMsg, DaemonMsg};
+use crate::ipc::proto::{ClientMsg, DaemonMsg, InboxAcceptEntry};
+use crate::paths::ensure_dir_0700;
+use crate::policy::schema::EnvValue;
+use crate::policy::sign::ParsedPolicy;
 use crate::vault::format::{macs_equal, parse_header, read_vault_file};
-use crate::{hex_decode, hex_lower, random_array, ErrorCode, PvError, PvResult};
+use crate::vault::inbox::{
+    count_inbox_entries, is_valid_inbox_filename, list_inbox_with_truncated, new_inbox_filename,
+    open_ctl_sealed_secret, read_inbox_file, validate_inbox_v1_bytes, InboxStatus,
+    CTL_SEAL_MODE_CREATE, CTL_SEAL_MODE_ROTATE, INBOX_SEAL_LIMIT, MAX_INBOX_FILE_LEN,
+};
+use crate::vault::store::{validate_secret_name, SecretEntry, VaultBody, SCOPE_GLOBAL};
+use crate::{fs_io, hex_decode, hex_lower, now_unix, random_array, ErrorCode, PvError, PvResult};
 
 /// A pending `ctl_auth_init` challenge.
 pub(crate) struct CtlChallengeState {
@@ -72,6 +91,129 @@ fn too_large() -> PvError {
         ErrorCode::ProtocolError,
         "control reply exceeds the frame limit",
     )
+}
+
+fn ensure_reply_fits(sealed: DaemonMsg, max_frame_len: usize) -> PvResult<DaemonMsg> {
+    if reply_fits(&sealed, max_frame_len)? {
+        Ok(sealed)
+    } else {
+        Err(too_large())
+    }
+}
+
+/// Builds a map from secret name to sorted global-policy tool names that
+/// reference `secret:<name>` in `[tools.<tool>.env]`.
+fn secret_tool_refs(st: &UnlockedState) -> HashMap<String, Vec<String>> {
+    let mut refs: HashMap<String, Vec<String>> = HashMap::new();
+    let Some(policy) = accepted_policy(st, SCOPE_GLOBAL) else {
+        return refs;
+    };
+    let ParsedPolicy::Global(global) = policy.as_ref() else {
+        return refs;
+    };
+    for (tool_name, rule) in &global.tools {
+        for env_val in rule.env.values() {
+            if let EnvValue::Secret(secret_name) = env_val {
+                let list = refs.entry(secret_name.clone()).or_default();
+                if list.last().is_none_or(|last| last != tool_name) {
+                    list.push(tool_name.clone());
+                }
+            }
+        }
+    }
+    refs
+}
+
+fn build_secret_meta(
+    entry: &SecretEntry,
+    audit_key: &[u8; 32],
+    refs: &HashMap<String, Vec<String>>,
+) -> CtlSecretMeta {
+    let bytes = entry.value.as_slice();
+    CtlSecretMeta {
+        name: entry.name.clone(),
+        created_unix: entry.created_unix,
+        updated_unix: entry.updated_unix,
+        rotations: entry.rotations,
+        multiline: bytes.contains(&b'\n') || bytes.contains(&b'\r'),
+        tag: secret_change_tag(audit_key, &entry.name, bytes),
+        referenced_by_tools: refs.get(&entry.name).cloned().unwrap_or_default(),
+    }
+}
+
+/// Seals a `secret_list` reply within `max_frame_len`, capping at
+/// [`CTL_MAX_SECRETS_LIST`] and dropping trailing entries (with `truncated =
+/// true`) if the sealed frame would otherwise exceed the limit.
+pub(crate) fn seal_secret_list(
+    k_sess: &[u8; 32],
+    seq: u64,
+    mut secrets: Vec<CtlSecretMeta>,
+    ek_fingerprint: String,
+    vault_pub_armored: String,
+    inbox_count: usize,
+    max_frame_len: usize,
+) -> PvResult<DaemonMsg> {
+    let mut truncated = false;
+    if secrets.len() > CTL_MAX_SECRETS_LIST {
+        secrets.truncate(CTL_MAX_SECRETS_LIST);
+        truncated = true;
+    }
+    loop {
+        let reply = CtlReply::SecretList {
+            secrets,
+            truncated,
+            ek_fingerprint: ek_fingerprint.clone(),
+            vault_pub_armored: vault_pub_armored.clone(),
+            inbox_count,
+        };
+        let sealed = seal_ctl_reply(k_sess, seq, &reply)?;
+        if reply_fits(&sealed, max_frame_len)? {
+            return Ok(sealed);
+        }
+        let CtlReply::SecretList { secrets: s, .. } = reply else {
+            return Err(too_large());
+        };
+        secrets = s;
+        if secrets.is_empty() {
+            return Err(too_large());
+        }
+        let k = (secrets.len() / 10).max(1);
+        secrets.truncate(secrets.len().saturating_sub(k));
+        truncated = true;
+    }
+}
+
+/// Seals an `inbox_list` reply within `max_frame_len`, dropping trailing items
+/// (with `truncated = true`) if needed.
+pub(crate) fn seal_inbox_list(
+    k_sess: &[u8; 32],
+    seq: u64,
+    mut items: Vec<CtlInboxEntryView>,
+    mut truncated: bool,
+    vault_generation: u64,
+    max_frame_len: usize,
+) -> PvResult<DaemonMsg> {
+    loop {
+        let reply = CtlReply::InboxList {
+            items,
+            truncated,
+            vault_generation,
+        };
+        let sealed = seal_ctl_reply(k_sess, seq, &reply)?;
+        if reply_fits(&sealed, max_frame_len)? {
+            return Ok(sealed);
+        }
+        let CtlReply::InboxList { items: it, .. } = reply else {
+            return Err(too_large());
+        };
+        items = it;
+        if items.is_empty() {
+            return Err(too_large());
+        }
+        let k = (items.len() / 10).max(1);
+        items.truncate(items.len().saturating_sub(k));
+        truncated = true;
+    }
 }
 
 /// Seals an `audit_tail` reply that fits in one frame of `max_frame_len`.
@@ -209,7 +351,8 @@ impl AdminConn<'_> {
             | ClientMsg::PolicyEdit { .. }
             | ClientMsg::CtlAuthInit
             | ClientMsg::CtlAuthResponse { .. }
-            | ClientMsg::CtlUnlock { .. } => Err(err(
+            | ClientMsg::CtlUnlock { .. }
+            | ClientMsg::CtlInboxDrop { .. } => Err(err(
                 ErrorCode::ProtocolViolation,
                 "request not allowed in a control session",
             )),
@@ -411,6 +554,114 @@ impl AdminConn<'_> {
         Ok(Flow::Continue)
     }
 
+    /// `ctl_inbox_drop`: unauthenticated write-only drop of a `PNAI` v1 blob
+    /// into `inbox/<id>.pvin`, available while the vault is locked or unlocked.
+    pub(crate) fn ctl_inbox_drop(
+        &mut self,
+        w: &mut UnixStream,
+        sealed_b64: &str,
+    ) -> PvResult<Flow> {
+        if self.authenticated {
+            return Err(err(ErrorCode::InvalidRequest, "already authenticated"));
+        }
+        if sealed_b64.len() > MAX_SEALED_B64_LEN {
+            return Err(err(
+                ErrorCode::InvalidRequest,
+                "sealed inbox payload too large",
+            ));
+        }
+        let bytes = STANDARD
+            .decode(sealed_b64)
+            .map_err(|_| err(ErrorCode::InboxEntryInvalid, "invalid base64 inbox payload"))?;
+        if bytes.len() > MAX_INBOX_FILE_LEN {
+            return Err(err(
+                ErrorCode::InboxEntryInvalid,
+                "inbox entry exceeds size limit",
+            ));
+        }
+        let shared = self.shared;
+        let expected_ek_fp = {
+            let mut guard = lock_ignore_poison(&shared.state);
+            let expired = matches!(
+                &*guard,
+                VaultState::Unlocked(st) if st.deadline <= Instant::now()
+            );
+            if expired {
+                let old = lock_state(shared, &mut guard, LockReason::TtlExpired);
+                drop(guard);
+                drop(old);
+                None
+            } else {
+                match &*guard {
+                    VaultState::Unlocked(st) => Some(ek_fingerprint(&st.ek)),
+                    VaultState::Locked => None,
+                }
+            }
+        };
+        let expected_ek_fp = match expected_ek_fp {
+            Some(fp) => fp,
+            None => {
+                let vault_bytes = read_vault_file(&shared.paths.vault_pv())?;
+                let hdr = parse_header(&vault_bytes)?;
+                ek_fingerprint(&hdr.ek)
+            }
+        };
+        validate_inbox_v1_bytes(&bytes, &expected_ek_fp)?;
+        let digest = blake3::hash(&bytes);
+        let digest_hex = hex_lower(digest.as_bytes());
+
+        // Serialized independently of `state` (never nested with `state`).
+        let id = {
+            let _guard = lock_ignore_poison(&shared.inbox_drop_lock);
+            let inbox_dir = shared.paths.inbox_dir();
+            ensure_dir_0700(&inbox_dir)?;
+            let mut valid_count = 0usize;
+            let mut duplicate_id: Option<String> = None;
+            for entry in std::fs::read_dir(&inbox_dir)? {
+                let entry = entry?;
+                let fname = entry.file_name();
+                let Some(name_str) = fname.to_str().filter(|n| is_valid_inbox_filename(n)) else {
+                    continue;
+                };
+                valid_count += 1;
+                if let Some(stem) = name_str.strip_suffix(".pvin") {
+                    if let Ok((_, existing_digest)) = read_inbox_file(&inbox_dir, stem) {
+                        if existing_digest == *digest.as_bytes() {
+                            duplicate_id = Some(stem.to_owned());
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(existing_id) = duplicate_id {
+                existing_id
+            } else {
+                if valid_count >= INBOX_SEAL_LIMIT {
+                    return Err(PvError::new(
+                        ErrorCode::InboxFull,
+                        format!("sealed inbox is full ({INBOX_SEAL_LIMIT} entries)"),
+                    ));
+                }
+                let filename = new_inbox_filename()?;
+                let id = filename
+                    .strip_suffix(".pvin")
+                    .ok_or_else(|| err(ErrorCode::IoError, "invalid generated inbox filename"))?
+                    .to_owned();
+                fs_io::write_atomic(&inbox_dir.join(&filename), &bytes, 0o600, false)?;
+                id
+            }
+        };
+
+        write_control(
+            w,
+            &DaemonMsg::CtlInboxDropOk {
+                id,
+                digest: digest_hex,
+            },
+        )?;
+        Ok(Flow::Continue)
+    }
+
     fn ctl_session(&mut self) -> PvResult<&mut CtlSession> {
         self.ctl
             .as_mut()
@@ -418,16 +669,30 @@ impl AdminConn<'_> {
     }
 
     /// Sends `e` as a MAC'd `{"op":"error",…}` reply for `seq` and closes.
-    fn ctl_fail(&mut self, w: &mut UnixStream, seq: u64, e: PvError) -> PvResult<Flow> {
+    fn ctl_fail(&mut self, w: &mut UnixStream, seq: u64, mut e: PvError) -> PvResult<Flow> {
         let session = self.ctl_session()?;
         let reply = seal_ctl_reply(
             &session.k_sess,
             seq,
             &CtlReply::Error {
                 code: e.code,
-                message: e.message,
+                message: e.message.clone(),
             },
         )?;
+        let reply = if reply_fits(&reply, MAX_FRAME_LEN)? {
+            reply
+        } else {
+            truncate_at_char_boundary(&mut e.message, 512);
+            let fallback = seal_ctl_reply(
+                &session.k_sess,
+                seq,
+                &CtlReply::Error {
+                    code: e.code,
+                    message: e.message,
+                },
+            )?;
+            ensure_reply_fits(fallback, MAX_FRAME_LEN)?
+        };
         write_control(w, &reply)?;
         Ok(Flow::Close)
     }
@@ -457,6 +722,18 @@ impl AdminConn<'_> {
             CtlRequest::ExtendTtl { ttl_secs } => self.ctl_extend_ttl(seq, ttl_secs),
             CtlRequest::AuditTail { n } => self.ctl_audit_tail(seq, n),
             CtlRequest::AuditVerify {} => self.ctl_audit_verify(seq),
+            CtlRequest::SecretList {} => self.ctl_secret_list(seq),
+            CtlRequest::SecretPut { sealed_b64, mode } => {
+                self.ctl_secret_put(seq, &sealed_b64, mode)
+            }
+            CtlRequest::SecretRm { name } => self.ctl_secret_rm(seq, &name),
+            CtlRequest::InboxList {} => self.ctl_inbox_list(seq),
+            CtlRequest::InboxAccept {
+                entries,
+                overwrite,
+                expected_vault_generation,
+            } => self.ctl_inbox_accept(seq, &entries, overwrite, expected_vault_generation),
+            CtlRequest::InboxReject { id } => self.ctl_inbox_reject(seq, &id),
         };
         match result {
             Ok(reply) => {
@@ -552,6 +829,239 @@ impl AdminConn<'_> {
             ))
         })?;
         seal_audit_verify(&session.k_sess, seq, report, MAX_FRAME_LEN)
+    }
+
+    /// `secret_list`: metadata-only list of vault secrets plus the vault's
+    /// authoritative `ek_fingerprint`, armored `vault.pub`, and pending inbox
+    /// count.
+    fn ctl_secret_list(&mut self, seq: u64) -> PvResult<DaemonMsg> {
+        let shared = self.shared;
+        let session = self.ctl_session()?;
+        let (secrets, ek_fp, vault_pub_armored) = with_session_unlocked(shared, session, |st| {
+            let body = VaultBody::decode(st.body.as_slice())?;
+            let audit_key = key32(&st.audit_mac_key)?;
+            let refs = secret_tool_refs(st);
+            let mut items: Vec<CtlSecretMeta> = body
+                .secrets
+                .iter()
+                .map(|entry| build_secret_meta(entry, &audit_key, &refs))
+                .collect();
+            items.sort_by(|a, b| a.name.cmp(&b.name));
+            let ek_fp = hex_lower(&ek_fingerprint(&st.ek));
+            let pub_armored = encode_public_key_armored(&st.ek);
+            Ok((items, ek_fp, pub_armored))
+        })?;
+        let inbox_count = count_inbox_entries(&shared.paths.inbox_dir()).unwrap_or(0);
+        seal_secret_list(
+            &session.k_sess,
+            seq,
+            secrets,
+            ek_fp,
+            vault_pub_armored,
+            inbox_count,
+            MAX_FRAME_LEN,
+        )
+    }
+
+    /// `secret_put`: opens a `PNAI` v2 envelope bound to `mode`, creates or
+    /// rotates the secret under `state`, persists + rebuilds scrubber + audits.
+    fn ctl_secret_put(
+        &mut self,
+        seq: u64,
+        sealed_b64: &str,
+        mode: SecretPutMode,
+    ) -> PvResult<DaemonMsg> {
+        let shared = self.shared;
+        let session = self.ctl_session()?;
+        if sealed_b64.len() > MAX_SEALED_B64_LEN {
+            return Err(err(
+                ErrorCode::InvalidRequest,
+                "sealed secret payload too large",
+            ));
+        }
+        let bytes = Zeroizing::new(STANDARD.decode(sealed_b64).map_err(|_| {
+            err(
+                ErrorCode::InboxEntryInvalid,
+                "invalid base64 secret payload",
+            )
+        })?);
+        let (mode_byte, event, created) = match mode {
+            SecretPutMode::Create => (CTL_SEAL_MODE_CREATE, AuditEvent::SecretSet, true),
+            SecretPutMode::Rotate => (CTL_SEAL_MODE_ROTATE, AuditEvent::SecretRotate, false),
+        };
+        let item_meta = with_session_unlocked(shared, session, |st| {
+            let dk = latched_dk(st)?;
+            let item = open_ctl_sealed_secret(&bytes, &dk, &st.ek, mode_byte)?;
+            drop(dk);
+            let audit_key = key32(&st.audit_mac_key)?;
+            let refs = secret_tool_refs(st);
+            AdminConn::apply_secret_mutation(
+                shared,
+                st,
+                event,
+                &item.name,
+                Some(CTL_AUDIT_SOCKET),
+                |body| {
+                    let now = now_unix();
+                    match mode {
+                        SecretPutMode::Create => body.secret_set(&item.name, &item.value, now)?,
+                        SecretPutMode::Rotate => {
+                            body.secret_rotate(&item.name, &item.value, now)?
+                        }
+                    }
+                    let entry = body.secret(&item.name).ok_or_else(|| {
+                        err(ErrorCode::ProtocolError, "secret missing after mutation")
+                    })?;
+                    Ok(build_secret_meta(entry, &audit_key, &refs))
+                },
+            )
+        })?;
+        let sealed = seal_ctl_reply(
+            &session.k_sess,
+            seq,
+            &CtlReply::SecretPut {
+                item: item_meta,
+                created,
+            },
+        )?;
+        ensure_reply_fits(sealed, MAX_FRAME_LEN)
+    }
+
+    /// `secret_rm`: deletes `name` from the vault under `state`.
+    fn ctl_secret_rm(&mut self, seq: u64, name: &str) -> PvResult<DaemonMsg> {
+        let shared = self.shared;
+        let session = self.ctl_session()?;
+        validate_secret_name(name)?;
+        with_session_unlocked(shared, session, |st| {
+            AdminConn::apply_secret_mutation(
+                shared,
+                st,
+                AuditEvent::SecretRm,
+                name,
+                Some(CTL_AUDIT_SOCKET),
+                |body| body.secret_rm(name),
+            )
+        })?;
+        let sealed = seal_ctl_reply(
+            &session.k_sess,
+            seq,
+            &CtlReply::SecretRm {
+                name: name.to_owned(),
+            },
+        )?;
+        ensure_reply_fits(sealed, MAX_FRAME_LEN)
+    }
+
+    /// `inbox_list`: lists pending Sealed Inbox items with overwrite revision
+    /// metadata and the current `vault_generation`.
+    fn ctl_inbox_list(&mut self, seq: u64) -> PvResult<DaemonMsg> {
+        let shared = self.shared;
+        let session = self.ctl_session()?;
+        let (items, truncated, vault_generation) = with_session_unlocked(shared, session, |st| {
+            let body = VaultBody::decode(st.body.as_slice())?;
+            let dk = latched_dk(st)?;
+            let (listing, truncated) =
+                list_inbox_with_truncated(&shared.paths.inbox_dir(), &dk, &st.ek, &body)?;
+            drop(dk);
+            let audit_key = key32(&st.audit_mac_key)?;
+            let vault_generation = st.generation;
+            let views: Vec<CtlInboxEntryView> = listing
+                .into_iter()
+                .map(|l| {
+                    let existing = (l.status == InboxStatus::Overwrites)
+                        .then(|| l.name.as_deref().and_then(|n| body.secret(n)))
+                        .flatten();
+                    let (
+                        existing_updated_unix,
+                        existing_rotations,
+                        existing_tag,
+                        older_than_existing,
+                    ) = match existing {
+                        Some(ex) => (
+                            Some(ex.updated_unix),
+                            Some(ex.rotations),
+                            Some(secret_change_tag(&audit_key, &ex.name, ex.value.as_slice())),
+                            l.created_unix.is_some_and(|c| c < ex.updated_unix),
+                        ),
+                        None => (None, None, None, false),
+                    };
+                    CtlInboxEntryView {
+                        id: l.id,
+                        digest: hex_lower(&l.digest),
+                        status: status_view(l.status),
+                        name: l.name,
+                        value_len: l.value_len,
+                        created_unix: l.created_unix,
+                        existing_updated_unix,
+                        existing_rotations,
+                        existing_tag,
+                        older_than_existing,
+                    }
+                })
+                .collect();
+            Ok((views, truncated, vault_generation))
+        })?;
+        seal_inbox_list(
+            &session.k_sess,
+            seq,
+            items,
+            truncated,
+            vault_generation,
+            MAX_FRAME_LEN,
+        )
+    }
+
+    /// `inbox_accept`: verifies `vault_generation`, digests, destination
+    /// expectations, and non-duplicate destination names before importing.
+    fn ctl_inbox_accept(
+        &mut self,
+        seq: u64,
+        entries: &[CtlInboxAcceptEntry],
+        overwrite: bool,
+        expected_vault_generation: u64,
+    ) -> PvResult<DaemonMsg> {
+        let shared = self.shared;
+        let session = self.ctl_session()?;
+        let ipc_entries: Vec<InboxAcceptEntry> = entries
+            .iter()
+            .map(|e| InboxAcceptEntry {
+                id: e.id.clone(),
+                digest: e.digest.clone(),
+            })
+            .collect();
+        let expectations: Vec<CtlInboxDestExpectation> =
+            entries.iter().map(|e| e.expected_dest.clone()).collect();
+        let (imported, skipped) = with_session_unlocked(shared, session, |st| {
+            AdminConn::apply_inbox_accept(
+                shared,
+                st,
+                &ipc_entries,
+                overwrite,
+                Some(CTL_AUDIT_SOCKET),
+                Some((expected_vault_generation, &expectations)),
+            )
+        })?;
+        let sealed = seal_ctl_reply(
+            &session.k_sess,
+            seq,
+            &CtlReply::InboxAccept { imported, skipped },
+        )?;
+        ensure_reply_fits(sealed, MAX_FRAME_LEN)
+    }
+
+    /// `inbox_reject`: unlinks `inbox/<id>.pvin` and audits `inbox_reject`.
+    fn ctl_inbox_reject(&mut self, seq: u64, id: &str) -> PvResult<DaemonMsg> {
+        let shared = self.shared;
+        let session = self.ctl_session()?;
+        with_session_unlocked(shared, session, |st| {
+            AdminConn::apply_inbox_reject(shared, st, id, Some(CTL_AUDIT_SOCKET))
+        })?;
+        let sealed = seal_ctl_reply(
+            &session.k_sess,
+            seq,
+            &CtlReply::InboxReject { id: id.to_owned() },
+        )?;
+        ensure_reply_fits(sealed, MAX_FRAME_LEN)
     }
 }
 

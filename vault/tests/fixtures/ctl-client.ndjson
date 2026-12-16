@@ -6,6 +6,13 @@
 {"cmd":"extend_ttl","ttl_secs":3600}
 {"cmd":"audit_tail","n":500}
 {"cmd":"audit_verify"}
+{"cmd":"secret_list"}
+{"cmd":"secret_put","name":"github-token","value_hex":"6768705f666978747572655f7365637265745f76616c7565","mode":"create","vault_pub_armored":"-----BEGIN PENTIMENTO PUBLIC KEY-----\nAAAA\n-----END PENTIMENTO PUBLIC KEY-----\n"}
+{"cmd":"secret_rm","name":"github-token"}
+{"cmd":"inbox_drop","name":"github-token","value_hex":"6768705f666978747572655f7365637265745f76616c7565","vault_pub_armored":"-----BEGIN PENTIMENTO PUBLIC KEY-----\nAAAA\n-----END PENTIMENTO PUBLIC KEY-----\n"}
+{"cmd":"inbox_list"}
+{"cmd":"inbox_accept","entries":[{"id":"0123456789abcdef","digest":"0000000000000000000000000000000000000000000000000000000000000000","expected_dest":{"state":"present","updated_unix":1700003600,"rotations":1,"tag":"a4f9c102"}}],"overwrite":true,"expected_vault_generation":42}
+{"cmd":"inbox_reject","id":"0123456789abcdef"}
 {"event":"kdf","salt":"00112233445566778899aabbccddeeff","kdf_id":2,"locked":false}
 {"event":"ready","auth":"none"}
 {"event":"ready","auth":"session"}
@@ -17,7 +24,15 @@
 {"event":"ttl_extended","ttl_secs":3600,"status":{"locked":false,"ttl_remaining_secs":27612,"mlock":"locked","pending_approvals":1,"kdf_id":2,"weak_password":false,"signer_fingerprint":"1A2B-3C4D-5E6F-7081-92A3-B4C5-D6E7-F809","generation":42,"daemon_pid":4242,"session_ttl_cap_secs":86400}}
 {"event":"audit_tail","lines":["{\"seq\":1201,\"ts\":\"2026-12-11T09:14:02Z\",\"event\":\"exec_start\",\"tool\":\"gh\",\"argv\":[\"pr\",\"list\"],\"decision\":\"allowed\",\"x_future\":1}","{\"seq\":1202,\"ts\":\"2026-12-11T09:14:05Z\",\"event\":\"ctl_auth\",\"decision\":\"denied\",\"code\":\"auth_failed\"}","{\"seq\":1203,\"event\":","{\"seq\":1204,\"ts\":\"2026-12-11T09:15:40Z\",\"event\":\"exec_start\",\"tool\":\"gh\",\"argv\":[\"issue\",\"view\",\"7\"],\"decision\":\"allowed\"}"],"cut":[3],"requested":500,"truncated":true}
 {"event":"audit_verify","ok":true,"files":2,"entries":12345,"checkpoints":41,"info":["checkpoint 41 verified"],"warnings":[],"error":null,"info_truncated":false,"warnings_truncated":false}
+{"event":"secret_list","secrets":[{"name":"github-token","created_unix":1700000000,"updated_unix":1700003600,"rotations":1,"multiline":false,"tag":"a4f9c102","referenced_by_tools":["gh"]}],"truncated":false,"ek_fingerprint":"aabbccddeeff00112233445566778899","vault_pub_armored":"-----BEGIN PENTIMENTO PUBLIC KEY-----\nAAAA\n-----END PENTIMENTO PUBLIC KEY-----\n","inbox_count":1}
+{"event":"secret_put","item":{"name":"github-token","created_unix":1700000000,"updated_unix":1700003600,"rotations":1,"multiline":false,"tag":"a4f9c102","referenced_by_tools":["gh"]},"created":true}
+{"event":"secret_rm","name":"github-token"}
+{"event":"inbox_dropped","id":"0123456789abcdef","digest":"0000000000000000000000000000000000000000000000000000000000000000"}
+{"event":"inbox_list","items":[{"id":"0123456789abcdef","digest":"0000000000000000000000000000000000000000000000000000000000000000","status":"overwrites","name":"github-token","value_len":24,"created_unix":1700003500,"existing_updated_unix":1700003600,"existing_rotations":1,"existing_tag":"a4f9c102","older_than_existing":true}],"truncated":false,"vault_generation":42}
+{"event":"inbox_accepted","imported":["0123456789abcdef"],"skipped":[]}
+{"event":"inbox_rejected","id":"0123456789abcdef"}
 {"event":"error","code":"kdf_pin_mismatch","message":"host KDF parameters differ from the pinned values","salt":"0123456789abcdeffedcba9876543210","kdf_id":1}
+{"event":"error","code":"ek_pin_mismatch","message":"host vault public key differs from the pinned fingerprint","ek_fingerprint":"aabbccddeeff00112233445566778899"}
 {"event":"error","code":"rate_limited","message":"too many failed authentication attempts; retry in 30s","retry_after_secs":30}
 {"event":"error","code":"wrong_password_or_tampered","message":"wrong password or tampered vault"}
 {"event":"error","code":"session_expired","message":"control session expired"}

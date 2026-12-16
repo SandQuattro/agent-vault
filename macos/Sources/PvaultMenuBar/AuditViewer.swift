@@ -543,7 +543,9 @@ final class AuditViewerModel: ObservableObject {
         case .error(let info):
             handleError(info)
 
-        case .status, .locked, .unlocked, .alreadyUnlocked, .ttlExtended:
+        case .status, .locked, .unlocked, .alreadyUnlocked, .ttlExtended,
+             .secretList, .secretPut, .secretRm,
+             .inboxDropped, .inboxList, .inboxAccepted, .inboxRejected:
             // Never requested by the Audit window.
             break
         }

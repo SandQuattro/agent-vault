@@ -31,11 +31,15 @@ fn temp_sibling(dir: &Path) -> PvResult<PathBuf> {
 }
 
 /// Writes `data` to `path` atomically via a synced `.<16 hex>.tmp` sibling
-/// created with `mode` (masked by the umask), then fsyncs the parent dir.
-///
-/// With `overwrite == false` an existing `path` is never replaced and the call
-/// fails with an `io_error` mentioning "already exists".
-pub fn write_atomic(path: &Path, data: &[u8], mode: u32, overwrite: bool) -> PvResult<()> {
+/// created with `mode` (masked by the umask), **without** fsyncing the parent
+/// directory. Callers that need directory durability call [`fsync_dir`] after
+/// reconciling any in-memory state with the published file.
+pub fn write_atomic_no_dirsync(
+    path: &Path,
+    data: &[u8],
+    mode: u32,
+    overwrite: bool,
+) -> PvResult<()> {
     let dir = parent_dir(path);
     let tmp = temp_sibling(dir)?;
     let res = write_and_publish(&tmp, path, data, mode, overwrite);
@@ -43,7 +47,17 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: u32, overwrite: bool) -> PvR
         let _ = fs::remove_file(&tmp);
         return res;
     }
-    fsync_dir(dir)
+    Ok(())
+}
+
+/// Writes `data` to `path` atomically via a synced `.<16 hex>.tmp` sibling
+/// created with `mode` (masked by the umask), then fsyncs the parent dir.
+///
+/// With `overwrite == false` an existing `path` is never replaced and the call
+/// fails with an `io_error` mentioning "already exists".
+pub fn write_atomic(path: &Path, data: &[u8], mode: u32, overwrite: bool) -> PvResult<()> {
+    write_atomic_no_dirsync(path, data, mode, overwrite)?;
+    fsync_dir(parent_dir(path))
 }
 
 fn write_and_publish(

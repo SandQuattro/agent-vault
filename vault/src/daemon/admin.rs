@@ -192,7 +192,7 @@ pub(crate) fn denial_err(d: Denial) -> PvError {
 }
 
 /// Rebuilds the ML-KEM decapsulation key from the latched `dk` bytes.
-fn latched_dk(st: &UnlockedState) -> PvResult<MlKem1024DecapsulationKey> {
+pub(crate) fn latched_dk(st: &UnlockedState) -> PvResult<MlKem1024DecapsulationKey> {
     let mut dk_bytes = Zeroizing::new([0u8; ML_KEM_1024_DK_LEN]);
     if st.dk.len() != dk_bytes.len() {
         return Err(err(ErrorCode::CryptoError, "latched dk has wrong length"));
@@ -201,7 +201,7 @@ fn latched_dk(st: &UnlockedState) -> PvResult<MlKem1024DecapsulationKey> {
     Ok(MlKem1024DecapsulationKey::from_bytes(*dk_bytes))
 }
 
-fn status_view(s: InboxStatus) -> InboxStatusView {
+pub(crate) fn status_view(s: InboxStatus) -> InboxStatusView {
     match s {
         InboxStatus::New => InboxStatusView::New,
         InboxStatus::Overwrites => InboxStatusView::Overwrites,
@@ -563,6 +563,7 @@ impl AdminConn<'_> {
                 self.shared.request_shutdown();
                 Ok(Flow::Close)
             }
+            ClientMsg::CtlInboxDrop { sealed_b64 } => self.ctl_inbox_drop(w, &sealed_b64),
             // Everything below needs a working audit log.
             msg if !self.shared.audit_ok() => {
                 drop(msg);
@@ -817,7 +818,30 @@ impl AdminConn<'_> {
     }
 
     /// Decodes the latched body, applies `f`, persists it, audits `event`
-    /// for `name`, replies `ok`.
+    /// Applies `f` to `st`'s decoded `VaultBody`, persists (`persist_body`
+    /// publishes, latches RAM + scrubber, then `fsync_dir`), and appends the
+    /// audit event (tagging `socket` when called from a scoped `ctl` session).
+    pub(crate) fn apply_secret_mutation<T>(
+        shared: &DaemonShared,
+        st: &mut UnlockedState,
+        event: AuditEvent,
+        name: &str,
+        source_socket: Option<&str>,
+        f: impl FnOnce(&mut VaultBody) -> PvResult<T>,
+    ) -> PvResult<T> {
+        let mut body = VaultBody::decode(st.body.as_slice())?;
+        let out = f(&mut body)?;
+        persist_body(shared, st, &body)?;
+        drop(body);
+        let mut fields = secret_fields(name);
+        fields.socket = source_socket.map(str::to_owned);
+        audit_unlocked(shared, st, event, &fields)?;
+        Ok(out)
+    }
+
+    /// Runs `f` against `st.body`, persists the updated body, rebuilds the
+    /// scrubber (inside `persist_body`), writes an audit entry for `name`,
+    /// replies `ok`.
     fn mutate_body(
         &mut self,
         w: &mut UnixStream,
@@ -827,12 +851,7 @@ impl AdminConn<'_> {
     ) -> PvResult<Flow> {
         let shared = self.shared;
         with_unlocked(shared, |st| {
-            let mut body = VaultBody::decode(st.body.as_slice())?;
-            f(&mut body)?;
-            persist_body(shared, st, &body)?;
-            drop(body);
-            rebuild_scrubber(st)?;
-            audit_unlocked(shared, st, event, &secret_fields(name))
+            Self::apply_secret_mutation(shared, st, event, name, None, f)
         })?;
         write_control(w, &DaemonMsg::Ok)?;
         Ok(Flow::Continue)
@@ -862,20 +881,17 @@ impl AdminConn<'_> {
         Ok(Flow::Continue)
     }
 
-    /// `inbox_accept{entries, overwrite}`: every `(id, digest)` pair is
-    /// re-read and must match its digest (`inbox_digest_mismatch`) and open
-    /// cleanly before anything is imported, so a bad batch changes nothing.
-    /// Then, per entry: a name collision without `overwrite` is skipped
-    /// (file kept); otherwise `secret_set` / `secret_rotate` → persist →
-    /// unlink → audit `inbox_accept` (`argv = [id, name]`). The scrubber is
-    /// rebuilt whenever anything was imported. Replies with imported and
-    /// skipped ids.
-    fn inbox_accept(
-        &mut self,
-        w: &mut UnixStream,
+    /// Shared core of `inbox_accept` for both CLI (`source_socket = None`,
+    /// `ctl_expectations = None`) and `ctl` (`source_socket = Some("admin:ctl")`,
+    /// `ctl_expectations = Some((expected_gen, expectations))`).
+    pub(crate) fn apply_inbox_accept(
+        shared: &DaemonShared,
+        st: &mut UnlockedState,
         entries: &[InboxAcceptEntry],
         overwrite: bool,
-    ) -> PvResult<Flow> {
+        source_socket: Option<&str>,
+        ctl_expectations: Option<(u64, &[crate::ctl::wire::CtlInboxDestExpectation])>,
+    ) -> PvResult<(Vec<String>, Vec<String>)> {
         if entries.len() > INBOX_LIST_LIMIT {
             return Err(err(ErrorCode::InvalidRequest, "too many inbox entries"));
         }
@@ -892,100 +908,180 @@ impl AdminConn<'_> {
             }
             wanted.push((e.id.as_str(), hex_decode::<32>(&e.digest)?));
         }
-        let shared = self.shared;
+        if let Some((expected_gen, expectations)) = ctl_expectations {
+            if expectations.len() != entries.len() {
+                return Err(err(
+                    ErrorCode::InvalidRequest,
+                    "expectations length mismatch",
+                ));
+            }
+            if st.generation != expected_gen {
+                return Err(PvError::new(
+                    ErrorCode::InboxDigestMismatch,
+                    "vault changed since inbox was listed",
+                ));
+            }
+        }
         let dir = shared.paths.inbox_dir();
-        let (imported, skipped) = with_unlocked(shared, |st| {
-            let dk = latched_dk(st)?;
-            let mut items = Vec::with_capacity(wanted.len());
-            for (id, expected) in &wanted {
-                let (bytes, actual) = read_inbox_file(&dir, id)?;
-                if !macs_equal(&actual, expected) {
-                    return Err(PvError::new(
-                        ErrorCode::InboxDigestMismatch,
-                        format!("inbox entry {id} changed since it was listed"),
+        let dk = latched_dk(st)?;
+        let mut items = Vec::with_capacity(wanted.len());
+        for (id, expected) in &wanted {
+            let (bytes, actual) = read_inbox_file(&dir, id)?;
+            if !macs_equal(&actual, expected) {
+                return Err(PvError::new(
+                    ErrorCode::InboxDigestMismatch,
+                    format!("inbox entry {id} changed since it was listed"),
+                ));
+            }
+            items.push((*id, open_inbox_item(&bytes, &dk, &st.ek)?));
+        }
+        drop(dk);
+
+        let mut body = VaultBody::decode(st.body.as_slice())?;
+        if let Some((_, expectations)) = ctl_expectations {
+            // Ctl-only: reject duplicate destination names in one batch and
+            // verify every destination state against the reviewed expectation.
+            let mut seen_names = std::collections::HashSet::with_capacity(items.len());
+            let audit_key = super::key32(&st.audit_mac_key)?;
+            for ((_, item), expected_dest) in items.iter().zip(expectations.iter()) {
+                if !seen_names.insert(item.name.as_str()) {
+                    return Err(err(
+                        ErrorCode::InvalidRequest,
+                        "duplicate destination secret name in inbox_accept batch",
                     ));
                 }
-                items.push((*id, open_inbox_item(&bytes, &dk, &st.ek)?));
-            }
-            drop(dk);
-            let mut body = VaultBody::decode(st.body.as_slice())?;
-            let (mut imported, mut skipped) = (Vec::new(), Vec::new());
-            let result = (|| -> PvResult<()> {
-                for (id, item) in &items {
-                    let exists = body.secret(&item.name).is_some();
-                    if exists && !overwrite {
-                        skipped.push((*id).to_owned());
-                        continue;
-                    }
-                    let mut next = body.clone();
-                    if exists {
-                        next.secret_rotate(&item.name, &item.value, now_unix())?;
-                    } else {
-                        next.secret_set(&item.name, &item.value, now_unix())?;
-                    }
-                    persist_body(shared, st, &next)?;
-                    body = next;
-                    imported.push((*id).to_owned());
-                    audit_unlocked(
-                        shared,
-                        st,
-                        AuditEvent::InboxAccept,
-                        &AuditFields {
-                            argv: Some(vec![(*id).to_owned(), item.name.clone()]),
-                            ..AuditFields::default()
+                match (body.secret(&item.name), expected_dest) {
+                    (None, crate::ctl::wire::CtlInboxDestExpectation::Absent {}) => {}
+                    (
+                        Some(existing),
+                        crate::ctl::wire::CtlInboxDestExpectation::Present {
+                            updated_unix,
+                            rotations,
+                            tag,
                         },
-                    )?;
-                    match std::fs::remove_file(dir.join(format!("{id}.pvin"))) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(e.into()),
+                    ) if existing.updated_unix == *updated_unix
+                        && existing.rotations == *rotations
+                        && crate::ctl::wire::secret_change_tag(
+                            &audit_key,
+                            &existing.name,
+                            existing.value.as_slice(),
+                        ) == *tag => {}
+                    _ => {
+                        return Err(PvError::new(
+                            ErrorCode::InboxDigestMismatch,
+                            format!(
+                                "destination secret {:?} changed since inbox was listed",
+                                item.name
+                            ),
+                        ));
                     }
                 }
-                Ok(())
-            })();
-            drop(body);
-            // Even a failure part-way must not leave imported secrets unscrubbed.
-            if !imported.is_empty() {
-                rebuild_scrubber(st)?;
             }
-            result.map(|()| (imported, skipped))
+        }
+
+        let (mut imported, mut skipped) = (Vec::new(), Vec::new());
+        let result = (|| -> PvResult<()> {
+            for (id, item) in &items {
+                let exists = body.secret(&item.name).is_some();
+                if exists && !overwrite {
+                    skipped.push((*id).to_owned());
+                    continue;
+                }
+                let mut next = body.clone();
+                if exists {
+                    next.secret_rotate(&item.name, &item.value, now_unix())?;
+                } else {
+                    next.secret_set(&item.name, &item.value, now_unix())?;
+                }
+                persist_body(shared, st, &next)?;
+                body = next;
+                imported.push((*id).to_owned());
+                audit_unlocked(
+                    shared,
+                    st,
+                    AuditEvent::InboxAccept,
+                    &AuditFields {
+                        argv: Some(vec![(*id).to_owned(), item.name.clone()]),
+                        socket: source_socket.map(str::to_owned),
+                        ..AuditFields::default()
+                    },
+                )?;
+                match std::fs::remove_file(dir.join(format!("{id}.pvin"))) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Ok(())
+        })();
+        drop(body);
+        result.map(|()| (imported, skipped))
+    }
+
+    /// `inbox_accept{entries, overwrite}`: every `(id, digest)` pair is
+    /// re-read and must match its digest (`inbox_digest_mismatch`) and open
+    /// cleanly before anything is imported, so a bad batch changes nothing.
+    /// Then, per entry: a name collision without `overwrite` is skipped
+    /// (file kept); otherwise `secret_set` / `secret_rotate` → persist →
+    /// unlink → audit `inbox_accept` (`argv = [id, name]`). The scrubber is
+    /// rebuilt whenever anything was imported. Replies with imported and
+    /// skipped ids.
+    fn inbox_accept(
+        &mut self,
+        w: &mut UnixStream,
+        entries: &[InboxAcceptEntry],
+        overwrite: bool,
+    ) -> PvResult<Flow> {
+        let shared = self.shared;
+        let (imported, skipped) = with_unlocked(shared, |st| {
+            Self::apply_inbox_accept(shared, st, entries, overwrite, None, None)
         })?;
         write_control(w, &DaemonMsg::InboxAcceptReply { imported, skipped })?;
         Ok(Flow::Continue)
     }
 
-    /// `inbox_reject{id}`: unlinks `inbox/<id>.pvin` (even a corrupt or
-    /// foreign entry; a symlink is removed, never followed) and audits
-    /// `inbox_reject`.
-    fn inbox_reject(&mut self, w: &mut UnixStream, id: &str) -> PvResult<Flow> {
+    /// Shared core of `inbox_reject`: unlinks `inbox/<id>.pvin` (without
+    /// touching `st.body` or `st.scrubber`) and audits `inbox_reject`.
+    pub(crate) fn apply_inbox_reject(
+        shared: &DaemonShared,
+        st: &mut UnlockedState,
+        id: &str,
+        source_socket: Option<&str>,
+    ) -> PvResult<()> {
         if !is_valid_inbox_filename(&format!("{id}.pvin")) {
             return Err(err(
                 ErrorCode::InboxEntryInvalid,
                 "inbox id must be 16 lowercase hex digits",
             ));
         }
-        let shared = self.shared;
-        with_unlocked(shared, |st| {
-            match std::fs::remove_file(shared.paths.inbox_dir().join(format!("{id}.pvin"))) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(PvError::new(
-                        ErrorCode::InboxEntryInvalid,
-                        format!("no inbox entry {id}"),
-                    ));
-                }
-                Err(e) => return Err(e.into()),
+        match std::fs::remove_file(shared.paths.inbox_dir().join(format!("{id}.pvin"))) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(PvError::new(
+                    ErrorCode::InboxEntryInvalid,
+                    format!("no inbox entry {id}"),
+                ));
             }
-            audit_unlocked(
-                shared,
-                st,
-                AuditEvent::InboxReject,
-                &AuditFields {
-                    argv: Some(vec![id.to_owned()]),
-                    ..AuditFields::default()
-                },
-            )
-        })?;
+            Err(e) => return Err(e.into()),
+        }
+        audit_unlocked(
+            shared,
+            st,
+            AuditEvent::InboxReject,
+            &AuditFields {
+                argv: Some(vec![id.to_owned()]),
+                socket: source_socket.map(str::to_owned),
+                ..AuditFields::default()
+            },
+        )
+    }
+
+    /// `inbox_reject{id}`: unlinks `inbox/<id>.pvin` (even a corrupt or
+    /// foreign entry; a symlink is removed, never followed) and audits
+    /// `inbox_reject`.
+    fn inbox_reject(&mut self, w: &mut UnixStream, id: &str) -> PvResult<Flow> {
+        let shared = self.shared;
+        with_unlocked(shared, |st| Self::apply_inbox_reject(shared, st, id, None))?;
         write_control(w, &DaemonMsg::Ok)?;
         Ok(Flow::Continue)
     }

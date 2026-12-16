@@ -126,6 +126,11 @@ pub enum ClientError {
         salt: [u8; 16],
         kdf_id: u8,
     },
+    /// The observed (not the pinned) vault ML-KEM-1024 encapsulation key
+    /// fingerprint.
+    EkPinMismatch {
+        ek_fingerprint: [u8; 16],
+    },
     SessionExpired,
     /// A plain (un-MAC'd) `error` frame after `ready`.
     Unauthenticated {
@@ -161,6 +166,10 @@ impl ClientError {
                 salt: Some(hex_lower(salt)),
                 kdf_id: Some(*kdf_id),
             },
+            ClientError::EkPinMismatch { .. } => PolicyClientEvent::error(
+                crate::ctl::ndjson::EK_PIN_MISMATCH,
+                "host vault public key differs from the pinned fingerprint",
+            ),
             ClientError::SessionExpired => {
                 PolicyClientEvent::error(SESSION_EXPIRED, "policy-edit session expired")
             }

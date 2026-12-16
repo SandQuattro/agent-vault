@@ -225,7 +225,7 @@ fn purge_vault_files(paths: &PvPaths, warnings: &mut Vec<String>) -> bool {
         if let Ok(entries) = fs::read_dir(&inbox_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if p.extension().and_then(|e| e.to_str()) == Some("pnai") {
+                if p.extension().and_then(|e| e.to_str()) == Some("pvin") {
                     match remove_file_if_regular_or_socket(&p) {
                         Ok(true) => touched = true,
                         Ok(false) => {}
@@ -400,7 +400,7 @@ mod tests {
         fs::write(paths.policy_toml(), b"schema = 1\n").unwrap();
         fs::write(paths.policy_sig(), b"SIG").unwrap();
         fs::write(paths.audit_log(), b"{}\n").unwrap();
-        fs::write(paths.inbox_dir().join("item.pnai"), b"PNAI").unwrap();
+        fs::write(paths.inbox_dir().join("item.pvin"), b"PNAI").unwrap();
         fs::write(paths.home().join("my-backup.png"), b"PNG").unwrap();
 
         let report = uninstall(&paths, true).unwrap();

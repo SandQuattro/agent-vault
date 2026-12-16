@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use crate::ctl::wire::EkPin;
 use crate::policy::presets::PresetName;
 use crate::policy::schema::HomeMode;
 use crate::policy_edit::wire::KdfPin;
@@ -170,7 +171,7 @@ pub enum ShellHookCmd {
 #[derive(Debug, clap::Args)]
 pub struct UninstallArgs {
     /// Also delete `vault.pv`, `vault.pub`, `signer.ppk`, `policy.toml`,
-    /// `policy.toml.sig`, `audit.log*` and sealed `inbox/*.pnai` files.
+    /// `policy.toml.sig`, `audit.log*` and sealed `inbox/*.pvin` files.
     #[arg(long)]
     pub purge_vault: bool,
     /// Skip the interactive `/dev/tty` confirmation prompt for `--purge-vault`.
@@ -198,7 +199,8 @@ pub struct PolicyClientArgs {
 #[derive(Debug, clap::Args)]
 pub struct CtlStdioArgs {
     /// Relay `Control` frames only (never `RootKey`), accepting a daemon
-    /// that runs a different `pvault` binary (for status and lock).
+    /// that runs a different `pvault` binary (for status, lock, and
+    /// `inbox_drop`).
     #[arg(long)]
     pub control_only: bool,
 }
@@ -217,11 +219,21 @@ pub struct CtlClientArgs {
     /// checked before any key derivation.
     #[arg(long, value_name = "SALT_HEX:KDF_ID", value_parser = parse_kdf_pin_arg)]
     pub kdf_pin: Option<KdfPin>,
+    /// Expected vault ML-KEM-1024 encapsulation key fingerprint
+    /// (`<32 lowercase hex>`), checked against `secret_list` and required for
+    /// locked `inbox_drop`.
+    #[arg(long, value_name = "EK_FP_HEX", value_parser = parse_ek_pin_arg)]
+    pub ek_pin: Option<EkPin>,
 }
 
 /// Parses `--kdf-pin` (see [`crate::policy_edit::wire::parse_kdf_pin`]).
 pub fn parse_kdf_pin_arg(s: &str) -> Result<KdfPin, String> {
     crate::policy_edit::wire::parse_kdf_pin(s).map_err(|e| e.message)
+}
+
+/// Parses `--ek-pin` (see [`crate::ctl::wire::parse_ek_pin`]).
+pub fn parse_ek_pin_arg(s: &str) -> Result<EkPin, String> {
+    crate::ctl::wire::parse_ek_pin(s).map_err(|e| e.message)
 }
 
 /// Arguments for `pvault approver-client`.

@@ -333,6 +333,16 @@ A **Vault** strip in the menu bar popover (between the connection line and the t
 
 - **Unlock…** (15 min, 1 hour or 8 hours; 8 hours matches `pvault unlock`) unlocks a locked vault with the master password.
 - **+TTL** ("Keep unlocked 15 min / 1 hour / 8 hours") sets how long an unlocked vault stays unlocked, clamped by the host's session cap.
+
+### Write-only Secrets Manager from the Mac (`Secrets…`)
+
+The **Secrets…** button in the popover footer (next to **Rules…** and **Audit…**) opens a write-only secrets manager backed by the same `pvault ctl-client` helper (`admin.sock` over `ssh … pvault ctl-stdio`):
+
+- **Strictly write-only:** stored secret values are never returned by the daemon or displayed in the GUI. The list shows metadata only (`name`, `tag`, `rotations`, `multiline`, relative `updated_unix`, and advisory global-policy tool references). Clicking a secret name copies only its safe reference `secret:<name>`.
+- **Post-quantum E2E sealing (`PNAI` v2 / v1):**
+  - When the vault is **unlocked**, `ctl-client` verifies the host's ML-KEM-1024 public key (`vault.pub`) against the MAC'd `secret_list` reply and optional `--ek-pin`, seals the value locally into a domain-separated `PNAI` v2 envelope bound to `create` or `rotate`, and submits `secret_put` so a Mode H SSH relay never sees the plaintext secret.
+  - When the vault is **locked**, you can still submit secrets to the **Sealed Inbox** (`PNAI` v1, mandatory `--ek-pin`) using the host's pinned `vault.pub`; once unlocked, pending inbox items appear in the Secrets window with `NEW` / `OVERWRITES` / `CORRUPT` / `EK_MISMATCH` badges, local-origin tags (**From this Mac** vs **External / unverified**), and revision-bound **Accept** / **Reject**.
+- **Hardened inputs & live sync:** smart paste strips trailing newlines in single-line mode and switches to a hardened multiline editor (undo disabled, substitutions/spellcheck/Writing Tools off, raw text kept out of `NSTextView.textStorage` and clipboard/Services/drag/Accessibility blocked while masked) on internal newlines. Changes sync secret names into an already-open **Rules…** window without losing unsaved tool drafts. **Settings → Forget host pins** clears KDF pins, vault EK pins, and local inbox drop receipts.
 - **Lock** locks the vault at once.
 - **Forget** wipes the cached password in RAM and deletes the saved Login Keychain entry for the current host (the vault is not locked). The status line ("Password cached · N min left" or "Touch ID password saved") and its **Forget** button show whenever a password is cached or saved.
 - **Details** lists the last status: mlock, KDF, weak-password flag, signer fingerprint, policy generation, `pvaultd` pid and the time it was fetched, marked "(authenticated)" when it came from a MAC'd session op and "(unauthenticated)" otherwise. The status refreshes when the popover opens (at most every 10 s), after every action and on ⟳; while the approver stream is connected, its live locked/TTL values take precedence.

@@ -56,30 +56,11 @@
 
 ---
 
-## Крупная фича (требует отдельного дизайн-спека)
+## Крупная фича (реализовано ✅)
 
-### Этап 7. Write-only окно «Secrets…» в `PvaultMenuBar.app`
-Полноценное добавление, ротация и удаление секретов с Mac без SSH-терминала, с сохранением строгой write-only модели (сырые значения никогда не читаются обратно в GUI).
-
-#### Архитектурный выбор транспорта (проработать в спеке)
-1. **Вариант A — Sealed Inbox (`PNAI`, ML-KEM-1024) — предпочтительный:**
-   - Mac кэширует `vault.pub` хоста с TOFU-пином отпечатка (аналогично `policyKdfPins`).
-   - Новый секрет шифруется локально на Mac на `vault.pub` и передаётся на хост в виде запечатанного `PNAI`-конверта — релей/агент в Mode H вообще не видит plaintext.
-   - Работает **даже когда vault заблокирован** (секрет ждёт в inbox); если vault разблокирован, в той же MAC-сессии сразу выполняется `inbox_accept` по `(id, digest)` под Touch ID.
-2. **Вариант B — Расширение `PNAVCTRL` с E2E-шифрованием payload:**
-   - Сейчас `PNAVCTRL` делает MAC без шифрования; перед отправкой секрета нужно добавить AEAD-шифрование на сессионном ключе.
-3. **Метаданные (`secret_list`) и удаление (`secret_rm`):**
-   - Возвращать только `name`, `created_unix`, `updated_unix`, `rotations`, `multiline: bool` и (опционально) необратимый короткий отпечаток (первые 6 hex символов BLAKE3 от значения вместо открытых хвостовых символов — помогает убедиться, что ключ ротировался, без утечки символов секрета).
-   - При `secret_rm` предупреждать, если секрет упоминается в текущем `policy.toml`.
-
-#### UX-детали окна `SecretsWindowView`
-- Зарегистрировать `SecureWindowKind.secrets` в `AppModel` (общий `PasswordCache` + Touch ID + автоочистка при закрытии последнего защищённого окна).
-- Поиск/фильтр по списку (появляется при 3+ секретах), счётчик ротаций, относительное время обновления, бейдж `multiline`, клик по имени копирует `secret:<name>`.
-- **Умная форма ввода:**
-  - Авто-нормализация имени по клику (`Use <normalized>`).
-  - При совпадении имени — бейдж «Overwrites existing» и переключение кнопки Save → **Rotate**.
-  - Детектор случайных пробелов по краям значения + кнопка **Trim spaces** в 1 клик.
-  - Умная вставка (`paste`): обрезать хвостовой `\n` в однострочном поле; при внутренних переносах автоматически переключаться в multiline.
-  - Запрет `copy`/`cut`/`drag` на замаскированном multiline-поле.
-  - 2-шаговое inline-подтверждение удаления (автосброс через 3.5 сек, отмена по `Esc`).
-- После сохранения — баннер успеха с 1-click кнопкой **Copy `secret:<name>`** и автоматическое обновление списка секретов в открытом окне `Rules…`.
+### Этап 7. Write-only окно «Secrets…» в `PvaultMenuBar.app` — ✅ done
+Реализовано по ревью-спеку [`plans/2026-12-16-mac-secrets-manager/spec.md`](../plans/2026-12-16-mac-secrets-manager/spec.md) (rev 4):
+- **Постквантовое E2E-запечатывание (`PNAI` v2 + v1):** прямые записи (`secret_put` в режимах `create`/`rotate`) используют доменно-разделённый `PNAI` v2 (`CTX_CTL_SEAL`, AAD включает `mode_byte`), а дропы при заблокированном vault (`ctl_inbox_drop`) используют `PNAI` v1 с обязательным `--ek-pin`, дедупликацией и проверкой лимита (64).
+- **Сверка ревизий и защита от отката:** `inbox_accept` привязан к `expected_vault_generation` и `expected_dest` (`absent` или `present{updated_unix, rotations, tag}`), отлавливает дубли имён в батче (`ctl`-only, без поломки CLI) и помечает в UI `From this Mac` vs `External / unverified` и `Older than current`.
+- **Zeroing-пайплайн:** `ZeroizingBufReader<File>` поверх клонированного fd 0 + `sync_channel(8)` в `pvault ctl-client`; `NDJSONHelperProcess.writeSecretLine` через `swap` + `defer { zeroBytes }` в Swift; `PasteInterceptingSecureField` и защищённый `SecureMultilineField` (`allowsUndo = false`, блокировка copy/cut/drag/Services/Accessibility при маскировании).
+- **Окно `SecretsWindowView` + интеграция:** `SecureWindowKind.secrets`, независимые `hostVaultPubPins` и `localInboxDrops` в `Settings` («Forget host pins»), живая синхронизация списка имён секретов в открытое окно `Rules…` без потери черновиков.

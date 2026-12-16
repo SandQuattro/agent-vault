@@ -17,17 +17,22 @@ use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use pentimento_core::crypto::keyfile::decode_public_key_armored;
+use pentimento_core::crypto::pqc::{ek_fingerprint, MlKem1024EncapsulationKey};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::commands::ctl::CONTROL_ONLY_STALE_WARNING;
 use crate::ctl::ndjson::{
     ctl_event_line, parse_ctl_command, CtlClientCmd, CtlClientEvent, ReadyAuth,
-    COMMAND_NOT_ALLOWED, CTL_MAX_COMMAND_LINE, CTL_SESSION_EXPIRED_MESSAGE,
+    COMMAND_NOT_ALLOWED, CTL_MAX_COMMAND_LINE, CTL_SESSION_EXPIRED_MESSAGE, EK_PIN_MISMATCH,
     FIRST_COMMAND_MUST_BE_INIT_OR_UNLOCK,
 };
 use crate::ctl::wire::{
     ctl_client_mac, ctl_server_mac, ctl_session_key, ctl_unlock_client_mac, ctl_unlock_server_mac,
-    open_ctl_reply, seal_ctl_request, CtlReply, CtlRequest, CTL_MAX_AUDIT_TAIL,
+    open_ctl_reply, seal_ctl_request, CtlInboxAcceptEntry, CtlReply, CtlRequest, EkPin,
+    SecretPutMode, CTL_MAX_AUDIT_TAIL,
 };
 use crate::ipc::proto::{ClientMsg, DaemonMsg, StatusInfo};
 use crate::policy_edit::client::{
@@ -38,7 +43,12 @@ use crate::policy_edit::ndjson::{INVALID_COMMAND, SESSION_EXPIRED};
 use crate::policy_edit::wire::KdfPin;
 use crate::shim::{self, PeerTrust, STALE_BINARY_MESSAGE};
 use crate::vault::format::{derive_keys, derive_root, macs_equal};
-use crate::{hex_decode, hex_lower, random_array, ErrorCode, PvError, PvResult};
+use crate::vault::inbox::{
+    is_valid_inbox_filename, seal_ctl_secret, seal_inbox_item, InboxItem, CTL_SEAL_MODE_CREATE,
+    CTL_SEAL_MODE_ROTATE,
+};
+use crate::vault::store::validate_secret_name;
+use crate::{hex_decode, hex_lower, now_unix, random_array, ErrorCode, PvError, PvResult};
 
 /// Reply deadline of a plain `lock` (a daemon `audit_verify` scan may be
 /// finishing).
@@ -158,6 +168,9 @@ pub struct CtlSession {
     next_seq: u64,
     ready_at: Instant,
     timing: ClientTiming,
+    /// Verified vault ML-KEM-1024 encapsulation key obtained from a MAC'd
+    /// `secret_list` reply in this session.
+    session_ek: Option<Box<MlKem1024EncapsulationKey>>,
 }
 
 impl std::fmt::Debug for CtlSession {
@@ -278,6 +291,171 @@ impl CtlSession {
         }
     }
 
+    /// Op `secret_list`: decodes and cross-checks `vault_pub_armored` against
+    /// `ek_fingerprint` and optional `ek_pin`, latching `session_ek` on match.
+    pub fn secret_list(&mut self, ek_pin: Option<&EkPin>) -> Result<CtlClientEvent, ClientError> {
+        match self.call(&CtlRequest::SecretList {}, None)? {
+            CtlReply::SecretList {
+                secrets,
+                truncated,
+                ek_fingerprint: rep_fp,
+                vault_pub_armored,
+                inbox_count,
+            } => {
+                let ek = decode_public_key_armored(&vault_pub_armored)
+                    .map_err(|_| protocol_error("invalid vault_pub_armored in secret_list"))?;
+                let computed_fp = ek_fingerprint(&ek);
+                if hex_lower(&computed_fp) != rep_fp {
+                    return Err(protocol_error(
+                        "ek_fingerprint does not match vault_pub_armored",
+                    ));
+                }
+                if let Some(pin) = ek_pin {
+                    if computed_fp != pin.0 {
+                        return Err(ClientError::EkPinMismatch {
+                            ek_fingerprint: computed_fp,
+                        });
+                    }
+                }
+                self.session_ek = Some(Box::new(ek));
+                Ok(CtlClientEvent::SecretList {
+                    secrets,
+                    truncated,
+                    ek_fingerprint: rep_fp,
+                    vault_pub_armored,
+                    inbox_count,
+                })
+            }
+            _ => Err(protocol_error("unexpected reply to control secret_list")),
+        }
+    }
+
+    /// Op `secret_put`: requires `session_ek` or `ek_pin`, seals `PNAI` v2
+    /// locally to the verified EK, and sends `CtlRequest::SecretPut`.
+    pub fn secret_put(
+        &mut self,
+        name: &str,
+        value_hex: Zeroizing<String>,
+        mode: SecretPutMode,
+        vault_pub_armored: Option<&str>,
+        ek_pin: Option<&EkPin>,
+    ) -> Result<CtlClientEvent, ClientError> {
+        if self.session_ek.is_none() && ek_pin.is_none() {
+            return Err(pv(
+                ErrorCode::InvalidRequest,
+                "secret_put requires a verified session EK or --ek-pin",
+            ));
+        }
+        let provided = vault_pub_armored.filter(|s| !s.is_empty());
+        let decoded_ek;
+        let ek: &MlKem1024EncapsulationKey = match provided {
+            None => self.session_ek.as_deref().ok_or_else(|| {
+                pv(
+                    ErrorCode::InvalidRequest,
+                    "secret_put requires vault_pub_armored or a prior secret_list in this session",
+                )
+            })?,
+            Some(armored) => {
+                let parsed = decode_public_key_armored(armored)
+                    .map_err(|_| pv(ErrorCode::InvalidRequest, "invalid vault_pub_armored"))?;
+                let fp = ek_fingerprint(&parsed);
+                if let Some(pin) = ek_pin {
+                    if fp != pin.0 {
+                        return Err(ClientError::EkPinMismatch { ek_fingerprint: fp });
+                    }
+                }
+                if let Some(ref sess_ek) = self.session_ek {
+                    if fp != ek_fingerprint(sess_ek) {
+                        return Err(ClientError::EkPinMismatch { ek_fingerprint: fp });
+                    }
+                }
+                decoded_ek = parsed;
+                &decoded_ek
+            }
+        };
+        let value = decode_password_hex(&value_hex)
+            .ok_or_else(|| pv(ErrorCode::InvalidRequest, "value_hex is not valid hex"))?;
+        drop(value_hex);
+        let item = InboxItem {
+            name: name.to_owned(),
+            value,
+            created_unix: now_unix(),
+        };
+        let mode_byte = match mode {
+            SecretPutMode::Create => CTL_SEAL_MODE_CREATE,
+            SecretPutMode::Rotate => CTL_SEAL_MODE_ROTATE,
+        };
+        let sealed = seal_ctl_secret(ek, &item, mode_byte)?;
+        drop(item);
+        let sealed_b64 = STANDARD.encode(&sealed);
+        match self.call(&CtlRequest::SecretPut { sealed_b64, mode }, None)? {
+            CtlReply::SecretPut { item, created } => {
+                Ok(CtlClientEvent::SecretPut { item, created })
+            }
+            _ => Err(protocol_error("unexpected reply to control secret_put")),
+        }
+    }
+
+    /// Op `secret_rm`.
+    pub fn secret_rm(&mut self, name: &str) -> Result<CtlClientEvent, ClientError> {
+        validate_secret_name(name)?;
+        match self.call(
+            &CtlRequest::SecretRm {
+                name: name.to_owned(),
+            },
+            None,
+        )? {
+            CtlReply::SecretRm { name } => Ok(CtlClientEvent::SecretRm { name }),
+            _ => Err(protocol_error("unexpected reply to control secret_rm")),
+        }
+    }
+
+    /// Op `inbox_list`.
+    pub fn inbox_list(&mut self) -> Result<CtlClientEvent, ClientError> {
+        match self.call(&CtlRequest::InboxList {}, None)? {
+            CtlReply::InboxList {
+                items,
+                truncated,
+                vault_generation,
+            } => Ok(CtlClientEvent::InboxList {
+                items,
+                truncated,
+                vault_generation,
+            }),
+            _ => Err(protocol_error("unexpected reply to control inbox_list")),
+        }
+    }
+
+    /// Op `inbox_accept`.
+    pub fn inbox_accept(
+        &mut self,
+        entries: Vec<CtlInboxAcceptEntry>,
+        overwrite: bool,
+        expected_vault_generation: u64,
+    ) -> Result<CtlClientEvent, ClientError> {
+        match self.call(
+            &CtlRequest::InboxAccept {
+                entries,
+                overwrite,
+                expected_vault_generation,
+            },
+            None,
+        )? {
+            CtlReply::InboxAccept { imported, skipped } => {
+                Ok(CtlClientEvent::InboxAccepted { imported, skipped })
+            }
+            _ => Err(protocol_error("unexpected reply to control inbox_accept")),
+        }
+    }
+
+    /// Op `inbox_reject`.
+    pub fn inbox_reject(&mut self, id: &str) -> Result<CtlClientEvent, ClientError> {
+        match self.call(&CtlRequest::InboxReject { id: id.to_owned() }, None)? {
+            CtlReply::InboxReject { id } => Ok(CtlClientEvent::InboxRejected { id }),
+            _ => Err(protocol_error("unexpected reply to control inbox_reject")),
+        }
+    }
+
     /// Whether the session lifetime has passed at `now`.
     pub fn expired(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.ready_at) >= self.timing.session_max
@@ -360,6 +538,7 @@ pub fn open_session(
         next_seq: 1,
         ready_at: Instant::now(),
         timing,
+        session_ek: None,
     })
 }
 
@@ -452,6 +631,62 @@ pub fn plain_lock(conn: &mut Conn) -> Result<(), ClientError> {
     }
 }
 
+/// Plain (unauthenticated) `ctl_inbox_drop` (`ReadyAuth::None` only).
+/// Requires `--ek-pin`, seals `PNAI` v1 locally, and verifies the returned
+/// filename id and `blake3` digest against the sealed blob.
+pub fn plain_inbox_drop(
+    conn: &mut Conn,
+    name: &str,
+    value_hex: Zeroizing<String>,
+    vault_pub_armored: &str,
+    ek_pin: Option<&EkPin>,
+) -> Result<CtlClientEvent, ClientError> {
+    let Some(pin) = ek_pin else {
+        return Err(pv(
+            ErrorCode::InvalidRequest,
+            "inbox_drop requires --ek-pin",
+        ));
+    };
+    let ek = decode_public_key_armored(vault_pub_armored)
+        .map_err(|_| pv(ErrorCode::InvalidRequest, "invalid vault_pub_armored"))?;
+    let fp = ek_fingerprint(&ek);
+    if fp != pin.0 {
+        return Err(ClientError::EkPinMismatch { ek_fingerprint: fp });
+    }
+    let value = decode_password_hex(&value_hex)
+        .ok_or_else(|| pv(ErrorCode::InvalidRequest, "value_hex is not valid hex"))?;
+    drop(value_hex);
+    let item = InboxItem {
+        name: name.to_owned(),
+        value,
+        created_unix: now_unix(),
+    };
+    let sealed = seal_inbox_item(&ek, &item)?;
+    drop(item);
+    let expected_digest = hex_lower(blake3::hash(&sealed).as_bytes());
+    let sealed_b64 = STANDARD.encode(&sealed);
+    conn.send(&ClientMsg::CtlInboxDrop { sealed_b64 })?;
+    match conn.recv()? {
+        DaemonMsg::CtlInboxDropOk { id, digest } => {
+            if !is_valid_inbox_filename(&format!("{id}.pvin")) {
+                return Err(protocol_error("malformed inbox id in ctl_inbox_drop_ok"));
+            }
+            if digest != expected_digest {
+                return Err(protocol_error("inbox drop digest mismatch"));
+            }
+            Ok(CtlClientEvent::InboxDropped { id, digest })
+        }
+        DaemonMsg::Error {
+            code: ErrorCode::ProtocolViolation,
+            message,
+        } if message.contains("unknown variant") => {
+            Err(pv(ErrorCode::DaemonStaleBinary, CTL_STALE_DAEMON_MESSAGE))
+        }
+        DaemonMsg::Error { code, message } => Err(pv(code, message)),
+        _ => Err(protocol_error("unexpected reply to ctl_inbox_drop")),
+    }
+}
+
 /// The NDJSON `error` event for `e`.
 pub fn ctl_error_event(e: &ClientError) -> CtlClientEvent {
     match e {
@@ -464,6 +699,7 @@ pub fn ctl_error_event(e: &ClientError) -> CtlClientEvent {
             retry_after_secs: Some(*retry_after_secs),
             salt: None,
             kdf_id: None,
+            ek_fingerprint: None,
         },
         ClientError::KdfPinMismatch { salt, kdf_id } => CtlClientEvent::Error {
             code: ErrorCode::KdfPinMismatch.as_str().to_owned(),
@@ -471,6 +707,15 @@ pub fn ctl_error_event(e: &ClientError) -> CtlClientEvent {
             retry_after_secs: None,
             salt: Some(hex_lower(salt)),
             kdf_id: Some(*kdf_id),
+            ek_fingerprint: None,
+        },
+        ClientError::EkPinMismatch { ek_fingerprint } => CtlClientEvent::Error {
+            code: EK_PIN_MISMATCH.to_owned(),
+            message: "host vault public key differs from the pinned fingerprint".to_owned(),
+            retry_after_secs: None,
+            salt: None,
+            kdf_id: None,
+            ek_fingerprint: Some(hex_lower(ek_fingerprint)),
         },
         ClientError::SessionExpired => {
             CtlClientEvent::error(SESSION_EXPIRED, CTL_SESSION_EXPIRED_MESSAGE)
@@ -531,6 +776,7 @@ fn decode_password(password_hex: Zeroizing<String>) -> Result<Zeroizing<Vec<u8>>
 pub fn run_ctl_coordinator(
     transport: Transport,
     pin: Option<KdfPin>,
+    ek_pin: Option<EkPin>,
     timing: ClientTiming,
     input: impl BufRead + Send + 'static,
     out: &mut impl Write,
@@ -538,6 +784,7 @@ pub fn run_ctl_coordinator(
     coordinate_ctl(
         |mode| open_ctl(&transport, mode, timing),
         pin,
+        ek_pin,
         timing,
         input,
         out,
@@ -547,11 +794,12 @@ pub fn run_ctl_coordinator(
 fn coordinate_ctl(
     mut connect: impl FnMut(RelayMode) -> PvResult<Conn>,
     pin: Option<KdfPin>,
+    ek_pin: Option<EkPin>,
     timing: ClientTiming,
     mut input: impl BufRead + Send + 'static,
     out: &mut impl Write,
 ) -> u8 {
-    let (tx, rx) = mpsc::channel::<CmdItem>();
+    let (tx, rx) = mpsc::sync_channel::<CmdItem>(8);
     let reader = std::thread::Builder::new()
         .name("pvault-ctl-stdin".to_owned())
         .spawn(move || {
@@ -603,7 +851,7 @@ fn coordinate_ctl(
             ) {
                 return 1;
             }
-            plain_loop(conn, &rx, out)
+            plain_loop(conn, ek_pin, &rx, out)
         }
         CtlClientCmd::Init {
             password_hex: Some(h),
@@ -624,7 +872,7 @@ fn coordinate_ctl(
             ) {
                 return 1;
             }
-            session_loop(session, &rx, out)
+            session_loop(session, ek_pin, &rx, out)
         }
         CtlClientCmd::Unlock {
             password_hex,
@@ -641,13 +889,13 @@ fn coordinate_ctl(
                     if !emit(out, &CtlClientEvent::Unlocked { ttl_secs, status }) {
                         return 1;
                     }
-                    plain_loop(conn, &rx, out)
+                    plain_loop(conn, ek_pin, &rx, out)
                 }
                 Ok(UnlockOutcome::AlreadyUnlocked { session, status }) => {
                     if !emit(out, &CtlClientEvent::AlreadyUnlocked { status }) {
                         return 1;
                     }
-                    session_loop(session, &rx, out)
+                    session_loop(session, ek_pin, &rx, out)
                 }
                 Err(e) => fail(out, &ctl_error_event(&e)),
             }
@@ -699,8 +947,13 @@ fn unlock_handshake(
     unlock_or_session(conn, &ch, pin.as_ref(), password, ttl_secs, timing)
 }
 
-/// Plain mode (no keepalive): `status` and `lock` only.
-fn plain_loop(mut conn: Conn, rx: &Receiver<CmdItem>, out: &mut impl Write) -> u8 {
+/// Plain mode (no keepalive): `status`, `lock`, and `inbox_drop`.
+fn plain_loop(
+    mut conn: Conn,
+    ek_pin: Option<EkPin>,
+    rx: &Receiver<CmdItem>,
+    out: &mut impl Write,
+) -> u8 {
     loop {
         let cmd = match rx.recv() {
             Err(_) => return 0,
@@ -721,6 +974,17 @@ fn plain_loop(mut conn: Conn, rx: &Receiver<CmdItem>, out: &mut impl Write) -> u
                 // A failing follow-up never turns the completed lock into an error.
                 status: plain_status(&mut conn).ok(),
             }),
+            CtlClientCmd::InboxDrop {
+                name,
+                value_hex,
+                vault_pub_armored,
+            } => plain_inbox_drop(
+                &mut conn,
+                &name,
+                value_hex,
+                &vault_pub_armored,
+                ek_pin.as_ref(),
+            ),
             _ => return fail(out, &invalid_request(COMMAND_NOT_ALLOWED)),
         };
         match result {
@@ -736,7 +1000,12 @@ fn plain_loop(mut conn: Conn, rx: &Receiver<CmdItem>, out: &mut impl Write) -> u
 
 /// Session mode: MAC'd ops, `ping` while idle, expiry checked only between
 /// commands.
-fn session_loop(mut session: CtlSession, rx: &Receiver<CmdItem>, out: &mut impl Write) -> u8 {
+fn session_loop(
+    mut session: CtlSession,
+    ek_pin: Option<EkPin>,
+    rx: &Receiver<CmdItem>,
+    out: &mut impl Write,
+) -> u8 {
     loop {
         let now = Instant::now();
         if session.expired(now) {
@@ -760,9 +1029,31 @@ fn session_loop(mut session: CtlSession, rx: &Receiver<CmdItem>, out: &mut impl 
                         .map(|(ttl_secs, status)| CtlClientEvent::TtlExtended { ttl_secs, status }),
                     CtlClientCmd::AuditTail { n } => session.audit_tail(n),
                     CtlClientCmd::AuditVerify {} => session.audit_verify(),
+                    CtlClientCmd::SecretList {} => session.secret_list(ek_pin.as_ref()),
+                    CtlClientCmd::SecretPut {
+                        name,
+                        value_hex,
+                        mode,
+                        vault_pub_armored,
+                    } => session.secret_put(
+                        &name,
+                        value_hex,
+                        mode,
+                        vault_pub_armored.as_deref(),
+                        ek_pin.as_ref(),
+                    ),
+                    CtlClientCmd::SecretRm { name } => session.secret_rm(&name),
+                    CtlClientCmd::InboxList {} => session.inbox_list(),
+                    CtlClientCmd::InboxAccept {
+                        entries,
+                        overwrite,
+                        expected_vault_generation,
+                    } => session.inbox_accept(entries, overwrite, expected_vault_generation),
+                    CtlClientCmd::InboxReject { id } => session.inbox_reject(&id),
                     CtlClientCmd::Lock {}
                     | CtlClientCmd::Init { .. }
-                    | CtlClientCmd::Unlock { .. } => {
+                    | CtlClientCmd::Unlock { .. }
+                    | CtlClientCmd::InboxDrop { .. } => {
                         return fail(out, &invalid_request(COMMAND_NOT_ALLOWED))
                     }
                 }
@@ -794,7 +1085,7 @@ mod tests {
     use std::thread::JoinHandle;
 
     use super::*;
-    use crate::ctl::ndjson::tests::{FIXTURE, FIXTURE_PIN_SALT};
+    use crate::ctl::ndjson::tests::{FIXTURE, FIXTURE_EK_FP, FIXTURE_PIN_SALT};
     use crate::ctl::wire::{open_ctl_request, seal_ctl_reply};
     use crate::ipc::frame::{parse_control, read_frame_blocking, write_control, FrameType};
     use crate::ipc::proto::PROTO_VERSION;
@@ -1335,22 +1626,28 @@ mod tests {
                     salt: FIXTURE_PIN_SALT,
                     kdf_id: 1,
                 },
-                lines[19],
+                lines[33],
+            ),
+            (
+                ClientError::EkPinMismatch {
+                    ek_fingerprint: FIXTURE_EK_FP,
+                },
+                lines[34],
             ),
             (
                 ClientError::RateLimited {
                     retry_after_secs: 30,
                 },
-                lines[20],
+                lines[35],
             ),
             (
                 pv(
                     ErrorCode::WrongPasswordOrTampered,
                     "wrong password or tampered vault",
                 ),
-                lines[21],
+                lines[36],
             ),
-            (ClientError::SessionExpired, lines[22]),
+            (ClientError::SessionExpired, lines[37]),
         ];
         for (err, line) in cases {
             assert_eq!(ctl_event_line(&ctl_error_event(&err)), format!("{line}\n"));
@@ -1399,6 +1696,7 @@ mod tests {
                 hello(&mut c)?;
                 Ok(c)
             },
+            None,
             None,
             timing(),
             std::io::Cursor::new(lines.as_bytes().to_vec()),

@@ -33,14 +33,28 @@ use crate::vault::format::{parse_header, read_vault_file, AEAD_TAG_LEN};
 use crate::vault::store::{validate_secret_name, validate_secret_value, VaultBody};
 use crate::{fs_io, hex_lower, random_array, sys, ErrorCode, PvError, PvResult};
 
-// C5 — inbox key-derivation context.
+// C5 — inbox key-derivation contexts.
 pub const CTX_INBOX: &str = "pentimento.app.agent-vault.v1.inbox";
+/// Key-derivation context for direct `ctl` `secret_put` envelopes (`PNAI` v2);
+/// distinct from [`CTX_INBOX`] so direct-write ciphertexts can never be replayed
+/// into the unauthenticated Sealed Inbox.
+pub const CTX_CTL_SEAL: &str = "pentimento.app.agent-vault.v1.ctl-secret-put";
 
 // C16 — inbox contract.
 pub const INBOX_MAGIC: [u8; 4] = *b"PNAI";
 pub const INBOX_VERSION: u8 = 0x01;
 pub const INBOX_PREFIX_LEN: usize = 1617;
 pub const MAX_INBOX_FILE_LEN: usize = 71_680;
+/// `PNAI` v2 direct-write envelope version (`secret_put`).
+pub const CTL_SEAL_VERSION: u8 = 0x02;
+/// `PNAI` v2 prefix length (`INBOX_PREFIX_LEN + 1` for `mode_byte`).
+pub const CTL_SEAL_PREFIX_LEN: usize = 1618;
+/// Maximum size in bytes of a `PNAI` v2 direct-write envelope.
+pub const MAX_CTL_SEAL_LEN: usize = MAX_INBOX_FILE_LEN + 1;
+/// `mode_byte` for `SecretPutMode::Create` inside a `PNAI` v2 prefix.
+pub const CTL_SEAL_MODE_CREATE: u8 = 0x01;
+/// `mode_byte` for `SecretPutMode::Rotate` inside a `PNAI` v2 prefix.
+pub const CTL_SEAL_MODE_ROTATE: u8 = 0x02;
 pub const INBOX_SEAL_LIMIT: usize = 64;
 pub const INBOX_LIST_LIMIT: usize = 256;
 
@@ -78,23 +92,34 @@ const OFF_CT_LEN: usize = OFF_NONCE + NONCE_LEN;
 const PVIN_SUFFIX: &str = ".pvin";
 const ID_LEN: usize = 16;
 
+/// Offsets inside the `PNAI` v2 (`secret_put`) prefix.
+const OFF_V2_MODE: usize = 5;
+const OFF_V2_EK_FP: usize = 6;
+const OFF_V2_KEM_CT: usize = OFF_V2_EK_FP + ML_KEM_FINGERPRINT_LEN;
+const OFF_V2_NONCE: usize = OFF_V2_KEM_CT + ML_KEM_1024_CT_LEN;
+const OFF_V2_CT_LEN: usize = OFF_V2_NONCE + NONCE_LEN;
+
 const _: () = {
     assert!(OFF_CT_LEN + 4 == INBOX_PREFIX_LEN);
     assert!(INBOX_PREFIX_LEN == 4 + 1 + 16 + 1568 + 24 + 4);
+    assert!(OFF_V2_CT_LEN + 4 == CTL_SEAL_PREFIX_LEN);
+    assert!(CTL_SEAL_PREFIX_LEN == 4 + 1 + 1 + 16 + 1568 + 24 + 4);
 };
 
-/// `blake3::derive_key(CTX_INBOX, ss || blake3(prefix))`.
-fn derive_inbox_key(ss: &[u8; 32], prefix: &[u8]) -> Zeroizing<[u8; 32]> {
+/// `blake3::derive_key(ctx, ss || blake3(prefix))`.
+fn derive_sealed_key(ctx: &str, ss: &[u8; 32], prefix: &[u8]) -> Zeroizing<[u8; 32]> {
     let mut ikm = Zeroizing::new([0u8; 64]);
     let (a, b) = ikm.split_at_mut(32);
     a.copy_from_slice(ss);
     b.copy_from_slice(blake3::hash(prefix).as_bytes());
-    Zeroizing::new(blake3::derive_key(CTX_INBOX, &*ikm))
+    Zeroizing::new(blake3::derive_key(ctx, &*ikm))
 }
 
-/// Seals `item` to `ek` as a complete `.pvin` file. The name and value are
-/// validated first (`invalid_secret_name` / `invalid_secret_value`).
-pub fn seal_inbox_item(ek: &MlKem1024EncapsulationKey, item: &InboxItem) -> PvResult<Vec<u8>> {
+fn derive_inbox_key(ss: &[u8; 32], prefix: &[u8]) -> Zeroizing<[u8; 32]> {
+    derive_sealed_key(CTX_INBOX, ss, prefix)
+}
+
+fn encode_inbox_payload(item: &InboxItem) -> PvResult<Zeroizing<Vec<u8>>> {
     validate_secret_name(&item.name)?;
     validate_secret_value(&item.value)?;
     let name = item.name.as_bytes();
@@ -109,7 +134,36 @@ pub fn seal_inbox_item(ek: &MlKem1024EncapsulationKey, item: &InboxItem) -> PvRe
     plain.extend_from_slice(&value_len.to_be_bytes());
     plain.extend_from_slice(&item.value);
     plain.extend_from_slice(&item.created_unix.to_be_bytes());
+    Ok(plain)
+}
 
+fn decode_inbox_payload(plain: &[u8]) -> PvResult<InboxItem> {
+    let mut r = Reader { buf: plain };
+    let [name_len] = r.array::<1>()?;
+    let name = std::str::from_utf8(r.take(usize::from(name_len))?)
+        .map_err(|_| entry_invalid("inbox entry name is not UTF-8"))?
+        .to_owned();
+    let value_len = u32::from_be_bytes(r.array()?);
+    let value_len =
+        usize::try_from(value_len).map_err(|_| entry_invalid("inbox value too long"))?;
+    let value = Zeroizing::new(r.take(value_len)?.to_vec());
+    let created_unix = u64::from_be_bytes(r.array()?);
+    if !r.buf.is_empty() {
+        return Err(entry_invalid("trailing bytes in inbox payload"));
+    }
+    validate_secret_name(&name).map_err(|e| entry_invalid(e.message))?;
+    validate_secret_value(&value).map_err(|e| entry_invalid(e.message))?;
+    Ok(InboxItem {
+        name,
+        value,
+        created_unix,
+    })
+}
+
+/// Seals `item` to `ek` as a complete `.pvin` file (`PNAI` v1). The name and
+/// value are validated first (`invalid_secret_name` / `invalid_secret_value`).
+pub fn seal_inbox_item(ek: &MlKem1024EncapsulationKey, item: &InboxItem) -> PvResult<Vec<u8>> {
+    let plain = encode_inbox_payload(item)?;
     let total = INBOX_PREFIX_LEN + plain.len() + AEAD_TAG_LEN;
     if total > MAX_INBOX_FILE_LEN {
         return Err(entry_invalid("inbox entry too large"));
@@ -128,6 +182,46 @@ pub fn seal_inbox_item(ek: &MlKem1024EncapsulationKey, item: &InboxItem) -> PvRe
     out.extend_from_slice(&ct_len.to_be_bytes());
     debug_assert_eq!(out.len(), INBOX_PREFIX_LEN);
     let key = derive_inbox_key(ss.as_bytes(), &out);
+    drop(ss);
+    let ct = encrypt_aead(&key, &nonce, &out, &plain)?;
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// Seals `item` to `ek` as a direct-write `PNAI` v2 envelope bound to
+/// `mode_byte` ([`CTL_SEAL_MODE_CREATE`] or [`CTL_SEAL_MODE_ROTATE`]).
+///
+/// Rejected by [`open_inbox_item`] and [`validate_inbox_v1_bytes`] so a
+/// captured direct-write blob can never be replayed into the unauthenticated
+/// Sealed Inbox.
+pub fn seal_ctl_secret(
+    ek: &MlKem1024EncapsulationKey,
+    item: &InboxItem,
+    mode_byte: u8,
+) -> PvResult<Vec<u8>> {
+    if mode_byte != CTL_SEAL_MODE_CREATE && mode_byte != CTL_SEAL_MODE_ROTATE {
+        return Err(entry_invalid("invalid ctl seal mode"));
+    }
+    let plain = encode_inbox_payload(item)?;
+    let total = CTL_SEAL_PREFIX_LEN + plain.len() + AEAD_TAG_LEN;
+    if total > MAX_CTL_SEAL_LEN {
+        return Err(entry_invalid("sealed secret entry too large"));
+    }
+    let ct_len = u32::try_from(plain.len() + AEAD_TAG_LEN)
+        .map_err(|_| entry_invalid("sealed secret entry too large"))?;
+
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&INBOX_MAGIC);
+    out.push(CTL_SEAL_VERSION);
+    out.push(mode_byte);
+    out.extend_from_slice(&ek_fingerprint(ek));
+    let (kem_ct, ss) = ml_kem_1024_encapsulate(ek, &mut getrandom::SysRng)?;
+    out.extend_from_slice(&kem_ct.0);
+    let nonce = random_array::<NONCE_LEN>()?;
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct_len.to_be_bytes());
+    debug_assert_eq!(out.len(), CTL_SEAL_PREFIX_LEN);
+    let key = derive_sealed_key(CTX_CTL_SEAL, ss.as_bytes(), &out);
     drop(ss);
     let ct = encrypt_aead(&key, &nonce, &out, &plain)?;
     out.extend_from_slice(&ct);
@@ -204,8 +298,23 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Opens a `.pvin` file. Every structural, fingerprint, size, AEAD and
-/// payload-validation failure is [`ErrorCode::InboxEntryInvalid`].
+/// Validates `file` as a structurally valid `PNAI` v1 inbox blob sealed to
+/// `expected_ek_fp` (rejecting v2 direct-write blobs and foreign vaults).
+pub(crate) fn validate_inbox_v1_bytes(
+    file: &[u8],
+    expected_ek_fp: &[u8; ML_KEM_FINGERPRINT_LEN],
+) -> PvResult<()> {
+    let parsed = parse_prefix(file)?;
+    if parsed.ek_fp != *expected_ek_fp {
+        return Err(entry_invalid(
+            "inbox entry is sealed to a different vault.pub",
+        ));
+    }
+    Ok(())
+}
+
+/// Opens a `.pvin` file (`PNAI` v1). Every structural, fingerprint, size, AEAD
+/// and payload-validation failure is [`ErrorCode::InboxEntryInvalid`].
 pub fn open_inbox_item(
     file: &[u8],
     dk: &MlKem1024DecapsulationKey,
@@ -224,27 +333,51 @@ pub fn open_inbox_item(
     let plain = decrypt_aead(&key, &parsed.nonce, parsed.prefix, parsed.ct)
         .map_err(|_| entry_invalid("inbox entry authentication failed"))?;
     drop(key);
+    decode_inbox_payload(&plain)
+}
 
-    let mut r = Reader { buf: &plain };
-    let [name_len] = r.array::<1>()?;
-    let name = std::str::from_utf8(r.take(usize::from(name_len))?)
-        .map_err(|_| entry_invalid("inbox entry name is not UTF-8"))?
-        .to_owned();
-    let value_len = u32::from_be_bytes(r.array()?);
-    let value_len =
-        usize::try_from(value_len).map_err(|_| entry_invalid("inbox value too long"))?;
-    let value = Zeroizing::new(r.take(value_len)?.to_vec());
-    let created_unix = u64::from_be_bytes(r.array()?);
-    if !r.buf.is_empty() {
-        return Err(entry_invalid("trailing bytes in inbox payload"));
+/// Opens a direct-write `PNAI` v2 envelope (`secret_put`) and verifies that its
+/// AAD-bound `mode_byte` matches `expected_mode_byte`. Rejects `PNAI` v1 blobs.
+pub fn open_ctl_sealed_secret(
+    file: &[u8],
+    dk: &MlKem1024DecapsulationKey,
+    ek: &MlKem1024EncapsulationKey,
+    expected_mode_byte: u8,
+) -> PvResult<InboxItem> {
+    if file.len() > MAX_CTL_SEAL_LEN {
+        return Err(entry_invalid("sealed secret entry too large"));
     }
-    validate_secret_name(&name).map_err(|e| entry_invalid(e.message))?;
-    validate_secret_value(&value).map_err(|e| entry_invalid(e.message))?;
-    Ok(InboxItem {
-        name,
-        value,
-        created_unix,
-    })
+    if file.len() < CTL_SEAL_PREFIX_LEN + AEAD_TAG_LEN
+        || file[..OFF_VERSION] != INBOX_MAGIC
+        || file[OFF_VERSION] != CTL_SEAL_VERSION
+    {
+        return Err(entry_invalid("not a PNAI v2 sealed secret entry"));
+    }
+    let mode_byte = file[OFF_V2_MODE];
+    if mode_byte != expected_mode_byte {
+        return Err(entry_invalid("sealed secret mode mismatch"));
+    }
+    let ct_len = u32::from_be_bytes(array_at::<4>(file, OFF_V2_CT_LEN)?);
+    if usize::try_from(ct_len).ok() != Some(file.len() - CTL_SEAL_PREFIX_LEN) {
+        return Err(entry_invalid("sealed secret entry length mismatch"));
+    }
+    let (prefix, ct) = file.split_at(CTL_SEAL_PREFIX_LEN);
+    let ek_fp = array_at::<ML_KEM_FINGERPRINT_LEN>(file, OFF_V2_EK_FP)?;
+    if ek_fp != ek_fingerprint(ek) {
+        return Err(entry_invalid(
+            "sealed secret entry is sealed to a different vault.pub",
+        ));
+    }
+    let kem_ct = array_at::<ML_KEM_1024_CT_LEN>(file, OFF_V2_KEM_CT)?;
+    let nonce = array_at::<NONCE_LEN>(file, OFF_V2_NONCE)?;
+    let ss = ml_kem_1024_decapsulate(dk, &MlKem1024Ciphertext(kem_ct))
+        .map_err(|_| entry_invalid("sealed secret decapsulation failed"))?;
+    let key = derive_sealed_key(CTX_CTL_SEAL, ss.as_bytes(), prefix);
+    drop(ss);
+    let plain = decrypt_aead(&key, &nonce, prefix, ct)
+        .map_err(|_| entry_invalid("sealed secret authentication failed"))?;
+    drop(key);
+    decode_inbox_payload(&plain)
 }
 
 /// `^[0-9a-f]{16}$`.
@@ -355,17 +488,16 @@ fn classify(
     }
 }
 
-/// Lists up to [`INBOX_LIST_LIMIT`] inbox files (lowest ids first, sorted by
-/// id). Unreadable, corrupt or foreign-`ek` files are reported with status
-/// `Corrupt` / `EkMismatch` instead of failing the listing; a file removed
-/// while listing is skipped.
-pub fn list_inbox(
+/// Like [`list_inbox`] but also reports whether more than [`INBOX_LIST_LIMIT`]
+/// valid entries existed in `dir`.
+pub(crate) fn list_inbox_with_truncated(
     dir: &Path,
     dk: &MlKem1024DecapsulationKey,
     ek: &MlKem1024EncapsulationKey,
     body: &VaultBody,
-) -> PvResult<Vec<InboxListing>> {
+) -> PvResult<(Vec<InboxListing>, bool)> {
     let mut ids = inbox_ids(dir)?;
+    let truncated = ids.len() > INBOX_LIST_LIMIT;
     ids.truncate(INBOX_LIST_LIMIT);
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
@@ -385,7 +517,20 @@ pub fn list_inbox(
             }),
         }
     }
-    Ok(out)
+    Ok((out, truncated))
+}
+
+/// Lists up to [`INBOX_LIST_LIMIT`] inbox files (lowest ids first, sorted by
+/// id). Unreadable, corrupt or foreign-`ek` files are reported with status
+/// `Corrupt` / `EkMismatch` instead of failing the listing; a file removed
+/// while listing is skipped.
+pub fn list_inbox(
+    dir: &Path,
+    dk: &MlKem1024DecapsulationKey,
+    ek: &MlKem1024EncapsulationKey,
+    body: &VaultBody,
+) -> PvResult<Vec<InboxListing>> {
+    list_inbox_with_truncated(dir, dk, ek, body).map(|(items, _)| items)
 }
 
 /// Reads `dir/<id>.pvin` (`id` = 16 lowercase hex) with
@@ -813,5 +958,61 @@ mod tests {
         // Garbage local vault.pub is rejected.
         fs::write(paths.vault_pub(), b"not a key").unwrap();
         assert_invalid(check_local_pubkey(&paths.vault_pub(), &paths));
+    }
+
+    #[test]
+    fn pnai_v2_round_trip_and_domain_separation() {
+        let (ek, dk) = keys();
+        let (ek2, _dk2) = keys();
+        let secret_item = item("api-key", b"super-secret-value-123");
+
+        let v1 = seal_inbox_item(&ek, &secret_item).unwrap();
+        let v2_create = seal_ctl_secret(&ek, &secret_item, CTL_SEAL_MODE_CREATE).unwrap();
+        let v2_rotate = seal_ctl_secret(&ek, &secret_item, CTL_SEAL_MODE_ROTATE).unwrap();
+
+        assert_eq!(v2_create.len(), v1.len() + 1);
+        assert_eq!(v2_create[OFF_VERSION], CTL_SEAL_VERSION);
+        assert_eq!(v2_create[OFF_V2_MODE], CTL_SEAL_MODE_CREATE);
+        assert_eq!(v2_rotate[OFF_V2_MODE], CTL_SEAL_MODE_ROTATE);
+
+        // Happy paths.
+        let opened_create =
+            open_ctl_sealed_secret(&v2_create, &dk, &ek, CTL_SEAL_MODE_CREATE).unwrap();
+        assert_eq!(opened_create.name, "api-key");
+        assert_eq!(opened_create.value.as_slice(), b"super-secret-value-123");
+        let opened_rotate =
+            open_ctl_sealed_secret(&v2_rotate, &dk, &ek, CTL_SEAL_MODE_ROTATE).unwrap();
+        assert_eq!(opened_rotate.value.as_slice(), b"super-secret-value-123");
+
+        // Strict v1 <-> v2 cross-rejection.
+        assert_invalid(open_inbox_item(&v2_create, &dk, &ek));
+        assert_invalid(validate_inbox_v1_bytes(&v2_create, &ek_fingerprint(&ek)));
+        assert_invalid(open_ctl_sealed_secret(&v1, &dk, &ek, CTL_SEAL_MODE_CREATE));
+
+        // Mode mismatch & foreign EK rejection.
+        assert_invalid(open_ctl_sealed_secret(
+            &v2_create,
+            &dk,
+            &ek,
+            CTL_SEAL_MODE_ROTATE,
+        ));
+        assert_invalid(open_ctl_sealed_secret(
+            &v2_rotate,
+            &dk,
+            &ek,
+            CTL_SEAL_MODE_CREATE,
+        ));
+        assert_invalid(seal_ctl_secret(&ek, &secret_item, 0x03));
+
+        // validate_inbox_v1_bytes accepts matching v1 and rejects foreign EK.
+        validate_inbox_v1_bytes(&v1, &ek_fingerprint(&ek)).unwrap();
+        assert_invalid(validate_inbox_v1_bytes(&v1, &ek_fingerprint(&ek2)));
+        let v2_foreign = seal_ctl_secret(&ek2, &secret_item, CTL_SEAL_MODE_CREATE).unwrap();
+        assert_invalid(open_ctl_sealed_secret(
+            &v2_foreign,
+            &dk,
+            &ek,
+            CTL_SEAL_MODE_CREATE,
+        ));
     }
 }

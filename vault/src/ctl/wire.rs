@@ -8,14 +8,16 @@
 //! `prefix || u64_be(seq) || body_bytes`, verified over the decoded bytes
 //! **before** they are parsed as JSON (the policy-edit framing rules).
 
+use std::fmt;
+
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::ipc::proto::{ClientMsg, DaemonMsg, StatusInfo};
+use crate::ipc::proto::{ClientMsg, DaemonMsg, InboxStatusView, StatusInfo};
 use crate::policy_edit::wire::{keyed, open_body};
-use crate::{hex_lower, ErrorCode, PvError, PvResult};
+use crate::{hex_decode, hex_lower, ErrorCode, PvError, PvResult};
 
 /// Domain prefix of the control-session client authentication MAC.
 pub const CTL_CLIENT_PREFIX: &[u8] = b"PNAVCTRL-C\x01";
@@ -45,6 +47,55 @@ pub const CTL_VERIFY_LIST_MAX: usize = 64;
 pub const CTL_VERIFY_ITEM_MAX: usize = 512;
 /// Maximum bytes of `audit_verify`'s `error`.
 pub const CTL_VERIFY_ERROR_MAX: usize = 4096;
+/// Maximum secrets returned by one `secret_list` reply.
+pub const CTL_MAX_SECRETS_LIST: usize = 4096;
+/// Maximum Base64 length of `sealed_b64` (`ceil(MAX_CTL_SEAL_LEN / 3) * 4`).
+pub const MAX_SEALED_B64_LEN: usize = 95_576;
+/// Key-derivation context for [`secret_change_tag`]'s subkey (derived from
+/// `audit_mac_key`, distinct from direct audit MAC usage).
+pub const SECRET_TAG_CTX: &str = "pentimento.app.agent-vault.v1.secret-tag";
+/// Domain prefix of [`secret_change_tag`] (9 bytes, distinct from `AUDIT_MAC_PREFIX`).
+pub const SECRET_TAG_PREFIX: &[u8] = b"PNAVSTAG\x01";
+
+/// Expected ML-KEM-1024 `vault.pub` fingerprint (`--ek-pin`: 32 lowercase hex).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EkPin(pub [u8; 16]);
+
+impl fmt::Display for EkPin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&hex_lower(&self.0))
+    }
+}
+
+/// Parses `<32 lowercase hex>` into an [`EkPin`]; rejects uppercase or wrong length.
+pub fn parse_ek_pin(s: &str) -> PvResult<EkPin> {
+    if s.len() != 32 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(PvError::new(
+            ErrorCode::Usage,
+            "ek-pin must be 32 lowercase hex characters",
+        ));
+    }
+    let bytes = hex_decode::<16>(s).map_err(|_| {
+        PvError::new(
+            ErrorCode::Usage,
+            "ek-pin must be 32 lowercase hex characters",
+        )
+    })?;
+    Ok(EkPin(bytes))
+}
+
+/// Deterministic 8-lowercase-hex change tag for `(name, value)` keyed with a
+/// subkey derived from `audit_mac_key` (zero plaintext characters exposed, no
+/// offline brute-force oracle without `audit_mac_key`).
+pub fn secret_change_tag(audit_mac_key: &[u8; 32], name: &str, value: &[u8]) -> String {
+    let k_tag = Zeroizing::new(blake3::derive_key(SECRET_TAG_CTX, audit_mac_key));
+    let mut h = blake3::Hasher::new_keyed(&k_tag);
+    h.update(SECRET_TAG_PREFIX);
+    h.update(&[u8::try_from(name.len()).unwrap_or(u8::MAX)]);
+    h.update(name.as_bytes());
+    h.update(value);
+    hex_lower(&h.finalize().as_bytes()[..4])
+}
 
 /// `keyed(K_auth, "PNAVCTRL-C\x01" || nonce_s || nonce_c)`.
 pub fn ctl_client_mac(k_auth: &[u8; 32], nonce_s: &[u8; 32], nonce_c: &[u8; 32]) -> [u8; 32] {
@@ -111,15 +162,108 @@ pub fn ctl_unlock_server_mac(
     )
 }
 
+/// Direct-write mode for `CtlRequest::SecretPut`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretPutMode {
+    Create,
+    Rotate,
+}
+
+impl SecretPutMode {
+    /// Wire `mode_byte` bound in the `PNAI` v2 prefix AAD.
+    pub const fn as_seal_byte(self) -> u8 {
+        match self {
+            SecretPutMode::Create => crate::vault::inbox::CTL_SEAL_MODE_CREATE,
+            SecretPutMode::Rotate => crate::vault::inbox::CTL_SEAL_MODE_ROTATE,
+        }
+    }
+}
+
+/// Write-only secret metadata returned by `secret_list` / `secret_put`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CtlSecretMeta {
+    pub name: String,
+    pub created_unix: u64,
+    pub updated_unix: u64,
+    pub rotations: u32,
+    pub multiline: bool,
+    pub tag: String,
+    pub referenced_by_tools: Vec<String>,
+}
+
+/// Strict control-session inbox entry view (includes overwrite revision info).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CtlInboxEntryView {
+    pub id: String,
+    pub digest: String,
+    pub status: InboxStatusView,
+    pub name: Option<String>,
+    pub value_len: Option<u32>,
+    pub created_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_updated_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_rotations: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_tag: Option<String>,
+    pub older_than_existing: bool,
+}
+
+/// Expected destination state bound when accepting an inbox entry over `ctl`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CtlInboxDestExpectation {
+    Absent {},
+    Present {
+        updated_unix: u64,
+        rotations: u32,
+        tag: String,
+    },
+}
+
+/// Strict control-session inbox accept entry, pinned by `(id, digest)` and
+/// destination state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CtlInboxAcceptEntry {
+    pub id: String,
+    pub digest: String,
+    pub expected_dest: CtlInboxDestExpectation,
+}
+
 /// A control request body (`{"op": …}`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CtlRequest {
     Ping {},
     Status {},
-    ExtendTtl { ttl_secs: u64 },
-    AuditTail { n: usize },
+    ExtendTtl {
+        ttl_secs: u64,
+    },
+    AuditTail {
+        n: usize,
+    },
     AuditVerify {},
+    SecretList {},
+    SecretPut {
+        sealed_b64: String,
+        mode: SecretPutMode,
+    },
+    SecretRm {
+        name: String,
+    },
+    InboxList {},
+    InboxAccept {
+        entries: Vec<CtlInboxAcceptEntry>,
+        overwrite: bool,
+        expected_vault_generation: u64,
+    },
+    InboxReject {
+        id: String,
+    },
 }
 
 /// A control reply body (`{"op": …}`).
@@ -150,6 +294,32 @@ pub enum CtlReply {
         error: Option<String>,
         info_truncated: bool,
         warnings_truncated: bool,
+    },
+    SecretList {
+        secrets: Vec<CtlSecretMeta>,
+        truncated: bool,
+        ek_fingerprint: String,
+        vault_pub_armored: String,
+        inbox_count: usize,
+    },
+    SecretPut {
+        item: CtlSecretMeta,
+        created: bool,
+    },
+    SecretRm {
+        name: String,
+    },
+    InboxList {
+        items: Vec<CtlInboxEntryView>,
+        truncated: bool,
+        vault_generation: u64,
+    },
+    InboxAccept {
+        imported: Vec<String>,
+        skipped: Vec<String>,
+    },
+    InboxReject {
+        id: String,
     },
     Error {
         code: ErrorCode,
@@ -642,5 +812,99 @@ mod tests {
         // The worst-case single line (all control characters, each escaped
         // as `\u00XX`) still fits the budget, so the newest line always fits.
         const { assert!(CTL_AUDIT_LINE_MAX * 6 + 3 <= CTL_AUDIT_LINES_BUDGET) };
+        assert_eq!(CTL_MAX_SECRETS_LIST, 4096);
+        assert_eq!(
+            MAX_SEALED_B64_LEN,
+            crate::vault::inbox::MAX_CTL_SEAL_LEN.div_ceil(3) * 4
+        );
+        assert_eq!(MAX_SEALED_B64_LEN, 95_576);
+    }
+
+    #[test]
+    fn secret_change_tag_domain_separation_and_determinism() {
+        assert_ne!(SECRET_TAG_PREFIX, crate::audit::AUDIT_MAC_PREFIX);
+        let key = [0x42u8; 32];
+        let t1 = secret_change_tag(&key, "github-token", b"secret-value-1");
+        let t2 = secret_change_tag(&key, "github-token", b"secret-value-1");
+        let t3 = secret_change_tag(&key, "github-token", b"secret-value-2");
+        let t4 = secret_change_tag(&key, "other-token", b"secret-value-1");
+        assert_eq!(t1.len(), 8);
+        assert!(t1
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert_eq!(t1, t2);
+        assert_ne!(t1, t3);
+        assert_ne!(t1, t4);
+    }
+
+    #[test]
+    fn ek_pin_strict_parsing() {
+        let valid = "0123456789abcdef0123456789abcdef";
+        let pin = parse_ek_pin(valid).unwrap();
+        assert_eq!(hex_lower(&pin.0), valid);
+        for bad in [
+            "",
+            "0123456789abcdef",
+            "0123456789ABCDEF0123456789abcdef",
+            "0123456789abcdef0123456789abcdef00",
+            "0123456789abcdef0123456789abcdeg",
+        ] {
+            assert_eq!(
+                parse_ek_pin(bad).unwrap_err().code,
+                ErrorCode::Usage,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn secrets_and_inbox_wire_types_round_trip_and_deny_unknown_fields() {
+        let reqs = [
+            CtlRequest::SecretList {},
+            CtlRequest::SecretPut {
+                sealed_b64: "AAAA".into(),
+                mode: SecretPutMode::Create,
+            },
+            CtlRequest::SecretRm {
+                name: "github-token".into(),
+            },
+            CtlRequest::InboxList {},
+            CtlRequest::InboxAccept {
+                entries: vec![CtlInboxAcceptEntry {
+                    id: "0123456789abcdef".into(),
+                    digest: "00".repeat(32),
+                    expected_dest: CtlInboxDestExpectation::Absent {},
+                }],
+                overwrite: false,
+                expected_vault_generation: 7,
+            },
+            CtlRequest::InboxReject {
+                id: "0123456789abcdef".into(),
+            },
+        ];
+        for r in &reqs {
+            let s = serde_json::to_string(r).unwrap();
+            let got: CtlRequest = serde_json::from_str(&s).unwrap();
+            assert_eq!(&got, r);
+        }
+        // Reject unknown fields on top-level and nested types.
+        for bad in [
+            r#"{"op":"secret_list","x":1}"#,
+            r#"{"op":"secret_put","sealed_b64":"AA","mode":"create","x":1}"#,
+            r#"{"op":"inbox_accept","entries":[{"id":"0123456789abcdef","digest":"00","expected_dest":{"state":"absent","extra":1}}],"overwrite":false,"expected_vault_generation":1}"#,
+            r#"{"op":"inbox_accept","entries":[{"id":"0123456789abcdef","digest":"00","extra":1,"expected_dest":{"state":"absent"}}],"overwrite":false,"expected_vault_generation":1}"#,
+        ] {
+            assert!(serde_json::from_str::<CtlRequest>(bad).is_err(), "{bad}");
+        }
+        let bad_meta = r#"{"name":"a","created_unix":1,"updated_unix":1,"rotations":0,"multiline":false,"tag":"01234567","referenced_by_tools":[],"extra":1}"#;
+        assert!(
+            serde_json::from_str::<CtlSecretMeta>(bad_meta).is_err(),
+            "{bad_meta}"
+        );
+        let bad_view = r#"{"id":"0123456789abcdef","digest":"00","status":"new","name":"a","value_len":8,"created_unix":1,"older_than_existing":false,"extra":1}"#;
+        assert!(
+            serde_json::from_str::<CtlInboxEntryView>(bad_view).is_err(),
+            "{bad_view}"
+        );
     }
 }

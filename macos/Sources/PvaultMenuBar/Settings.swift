@@ -8,6 +8,23 @@ struct EngineSettingsSnapshot: Equatable, Sendable {
     let approverName: String
 }
 
+/// Trust-on-first-use vault public key pin (`vault.pub` ML-KEM-1024 EK) per host,
+/// saved only from an authenticated `secret_list` reply and completely independent
+/// of `policyKdfPins`.
+struct HostVaultPubPin: Codable, Equatable, Sendable {
+    let ekFingerprint: String
+    let vaultPubArmored: String
+}
+
+/// Receipt of a Sealed Inbox drop submitted by this Mac (carries no secret value).
+/// Used for origin tagging ("From this Mac") and missing-drop reconciliation after unlock.
+struct LocalInboxDropReceipt: Codable, Equatable, Sendable {
+    let id: String
+    let digest: String
+    let name: String
+    let createdUnix: UInt64
+}
+
 /// Application settings stored in `UserDefaults.standard`.
 /// Never uses `UserDefaults(suiteName: "com.pentimento.pvault-mac")` per Apple guidelines.
 @MainActor
@@ -20,13 +37,18 @@ final class AppSettings: ObservableObject {
         static let rememberPasswordWithTouchID = "rememberPasswordWithTouchID"
         static let launchAtLogin = "launchAtLogin"
         static let policyKdfPins = "policyKdfPins"
+        static let hostVaultPubPins = "hostVaultPubPins"
+        static let localInboxDrops = "localInboxDrops"
     }
+
+    static let maxLocalInboxDropsPerHost = 64
 
     private let defaults: UserDefaults
     private let bundlePath: String
     private var isSyncingLaunchAtLogin = false
 
     let engineConfigChanged = PassthroughSubject<Void, Never>()
+    let pinsForgotten = PassthroughSubject<Void, Never>()
 
     @Published var sshTarget: String {
         didSet {
@@ -77,11 +99,31 @@ final class AppSettings: ObservableObject {
     }
 
     /// Trust-on-first-use KDF pins `[sshTarget: "<salt_hex>:<kdf_id>"]`, one per host,
-    /// shared by Rules, vault control and Audit. The key `policyKdfPins` is unchanged so
-    /// existing pins keep working.
+    /// shared by Rules, vault control, Audit, and Secrets. The key `policyKdfPins` is
+    /// unchanged so existing pins keep working.
     @Published var policyKdfPins: [String: String] {
         didSet {
             defaults.set(policyKdfPins, forKey: Keys.policyKdfPins)
+        }
+    }
+
+    /// Trust-on-first-use vault public key (`vault.pub`) pins per host, independent of
+    /// `policyKdfPins`.
+    @Published var hostVaultPubPins: [String: HostVaultPubPin] {
+        didSet {
+            if let data = try? JSONEncoder().encode(hostVaultPubPins) {
+                defaults.set(data, forKey: Keys.hostVaultPubPins)
+            }
+        }
+    }
+
+    /// Host-scoped receipts of Sealed Inbox drops sent from this Mac (no secret values),
+    /// capped at `maxLocalInboxDropsPerHost` (64) per host.
+    @Published var localInboxDrops: [String: [LocalInboxDropReceipt]] {
+        didSet {
+            if let data = try? JSONEncoder().encode(localInboxDrops) {
+                defaults.set(data, forKey: Keys.localInboxDrops)
+            }
         }
     }
 
@@ -116,6 +158,20 @@ final class AppSettings: ObservableObject {
             ? true
             : defaults.bool(forKey: Keys.rememberPasswordWithTouchID)
         self.policyKdfPins = (defaults.dictionary(forKey: Keys.policyKdfPins) as? [String: String]) ?? [:]
+        if let rawPubPins = defaults.data(forKey: Keys.hostVaultPubPins),
+           let decoded = try? JSONDecoder().decode([String: HostVaultPubPin].self, from: rawPubPins)
+        {
+            self.hostVaultPubPins = decoded
+        } else {
+            self.hostVaultPubPins = [:]
+        }
+        if let rawDrops = defaults.data(forKey: Keys.localInboxDrops),
+           let decoded = try? JSONDecoder().decode([String: [LocalInboxDropReceipt]].self, from: rawDrops)
+        {
+            self.localInboxDrops = decoded
+        } else {
+            self.localInboxDrops = [:]
+        }
         let storedLaunch = defaults.bool(forKey: Keys.launchAtLogin)
         self.launchAtLogin = storedLaunch
         if URL(fileURLWithPath: bundlePath).pathExtension == "app",
@@ -153,8 +209,65 @@ final class AppSettings: ObservableObject {
         policyKdfPins[target] = pin
     }
 
+    func vaultPubPin(for target: String) -> HostVaultPubPin? {
+        hostVaultPubPins[target]
+    }
+
+    func setVaultPubPin(_ pin: HostVaultPubPin, for target: String) {
+        hostVaultPubPins[target] = pin
+    }
+
+    func inboxDropReceipts(for target: String) -> [LocalInboxDropReceipt] {
+        localInboxDrops[target] ?? []
+    }
+
+    func recordInboxDrop(_ receipt: LocalInboxDropReceipt, for target: String) {
+        var list = localInboxDrops[target] ?? []
+        list.removeAll { $0.id == receipt.id && $0.digest == receipt.digest }
+        list.append(receipt)
+        if list.count > Self.maxLocalInboxDropsPerHost {
+            list.removeFirst(list.count - Self.maxLocalInboxDropsPerHost)
+        }
+        localInboxDrops[target] = list
+    }
+
+    func removeInboxDrop(id: String, for target: String) {
+        guard var list = localInboxDrops[target] else { return }
+        list.removeAll { $0.id == id }
+        if list.isEmpty {
+            localInboxDrops.removeValue(forKey: target)
+        } else {
+            localInboxDrops[target] = list
+        }
+    }
+
+    func setInboxDrops(_ receipts: [LocalInboxDropReceipt], for target: String) {
+        if receipts.isEmpty {
+            localInboxDrops.removeValue(forKey: target)
+        } else {
+            localInboxDrops[target] = Array(receipts.suffix(Self.maxLocalInboxDropsPerHost))
+        }
+    }
+
+    /// True when any KDF pin, vault EK pin, or local inbox drop receipt is stored.
+    var hasAnyHostPinsOrReceipts: Bool {
+        !policyKdfPins.isEmpty || !hostVaultPubPins.isEmpty || !localInboxDrops.isEmpty
+    }
+
+    /// Count of unique hosts pinned across KDF and vault EK pins.
+    var pinnedHostCount: Int {
+        Set(policyKdfPins.keys).union(hostVaultPubPins.keys).count
+    }
+
     func forgetKdfPins() {
+        forgetAllHostPins()
+    }
+
+    func forgetAllHostPins() {
         policyKdfPins = [:]
+        hostVaultPubPins = [:]
+        localInboxDrops = [:]
+        pinsForgotten.send()
     }
 
     private func applyLaunchAtLogin(_ enabled: Bool) {
