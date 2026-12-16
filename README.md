@@ -325,7 +325,7 @@ A **Vault** strip in the menu bar popover (between the connection line and the t
 - **Unlock…** (15 min, 1 hour or 8 hours; 8 hours matches `pvault unlock`) unlocks a locked vault with the master password.
 - **+TTL** ("Keep unlocked 15 min / 1 hour / 8 hours") sets how long an unlocked vault stays unlocked, clamped by the host's session cap.
 - **Lock** locks the vault at once.
-- **Forget** wipes the cached password on this Mac (the vault is not locked). The line "Password cached · N min left" and its **Forget** button show only while a password is cached.
+- **Forget** wipes the cached password in RAM and deletes the saved Login Keychain entry for the current host (the vault is not locked). The status line ("Password cached · N min left" or "Touch ID password saved") and its **Forget** button show whenever a password is cached or saved.
 - **Details** lists the last status: mlock, KDF, weak-password flag, signer fingerprint, policy generation, `pvaultd` pid and the time it was fetched, marked "(authenticated)" when it came from a MAC'd session op and "(unauthenticated)" otherwise. The status refreshes when the popover opens (at most every 10 s), after every action and on ⟳; while the approver stream is connected, its live locked/TTL values take precedence.
 - **Audit…** (next to **Rules…**) opens a read-only window over the host's audit log, with filters, search and **Verify Chain**.
 
@@ -337,7 +337,9 @@ A **Vault** strip in the menu bar popover (between the connection line and the t
 
 **Touch ID.** With **Require Touch ID (approve, vault control, audit and rules)** enabled, **Unlock**, **+TTL**, reading the audit log and **Verify Chain** each need Touch ID, even with a cached password; if Touch ID is unavailable the action is refused before any password prompt, without a password fallback. **Lock**, status refresh, **Forget** and **Deny** never need Touch ID. Cancelling Touch ID keeps the cached password and starts nothing.
 
-**Shared password cache.** Rules, Unlock, +TTL and Audit share one RAM-only password cache with a 10-minute absolute TTL (use does not extend it). It is wiped on:
+When **Remember vault password in Keychain for Touch ID** is also enabled (on by default while **Require Touch ID** is on), a vault password that succeeds against the host daemon is saved per SSH target in this Mac's local file-based Login Keychain (`kSecAttrSynchronizable = false`, never synced to iCloud). Subsequent UI actions (**Unlock…**, **+TTL**, **Rules…**, **Audit…**) authenticate with Touch ID first and then load the password from Login Keychain without re-typing it, even after sleep, screen lock, **Lock**, or restarting the app. CLI tools and agents on the Linux host are unaffected. Turning off either Touch ID setting, clicking **Forget** / **Forget Password** / **Forget Saved Password**, or an authentication error (`auth_failed` / `wrong_password_or_tampered`) deletes the Keychain entry.
+
+**Shared password cache.** Rules, Unlock, +TTL and Audit share one RAM password cache with a 10-minute absolute TTL (use does not extend it). RAM-only wipes leave any Touch ID Login Keychain entry intact; explicit forget, wrong password, and disabling Touch ID delete both RAM and Keychain:
 
 | Trigger | Reason |
 |---|---|
