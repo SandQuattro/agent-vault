@@ -212,7 +212,7 @@ final class AuditViewerModel: ObservableObject {
             trustedPinOverride = nil
             return
         }
-        if cache.isWarm {
+        if cache.hasAvailablePassword {
             runGated(action)
         } else {
             askPassword(action)
@@ -315,7 +315,7 @@ final class AuditViewerModel: ObservableObject {
             return
         }
         guard touchIDUsable() else { return }
-        if cache.isWarm {
+        if cache.hasAvailablePassword {
             runGated(action)
         } else {
             askPassword(action)
@@ -349,8 +349,8 @@ final class AuditViewerModel: ObservableObject {
         }
     }
 
-    /// Runs `action` after Touch ID when required. Cancel/failure: nothing starts and the
-    /// password stays cached.
+    /// Runs `action` after Touch ID when required. Loads from Login Keychain only after Touch ID
+    /// succeeds. Cancel/failure: nothing starts and the password stays cached.
     private func runGated(_ action: Action) {
         guard settings.requireTouchID else {
             perform(action)
@@ -364,11 +364,46 @@ final class AuditViewerModel: ObservableObject {
             guard let self else { return }
             let result = await self.touchID.authorize(reason: reason)
             guard !Task.isCancelled, gen == self.gateGeneration else { return }
-            self.gateTask = nil
             switch result {
             case .success:
-                self.perform(action)
+                if !self.cache.isWarm && self.cache.hasSavedKeychainPassword {
+                    let loaded = await self.cache.loadFromKeychain(for: self.settings.sshTarget)
+                    guard !Task.isCancelled, gen == self.gateGeneration else { return }
+                    self.gateTask = nil
+                    switch loaded {
+                    case .loaded:
+                        self.perform(action)
+                    case .notFound:
+                        self.phase = .idle
+                        self.trustedPinOverride = nil
+                        if self.touchIDUsable() {
+                            self.askPassword(action)
+                        }
+                    case .cancelled:
+                        self.phase = .idle
+                        self.trustedPinOverride = nil
+                        self.errorMessage = "Keychain access cancelled"
+                    case .keychainLocked:
+                        self.phase = .idle
+                        self.trustedPinOverride = nil
+                        self.errorMessage = "macOS Keychain is locked; enter the vault password"
+                        if self.touchIDUsable() {
+                            self.askPassword(action)
+                        }
+                    case .error(let status):
+                        self.phase = .idle
+                        self.trustedPinOverride = nil
+                        self.errorMessage = "Keychain error \(status); enter the vault password"
+                        if self.touchIDUsable() {
+                            self.askPassword(action)
+                        }
+                    }
+                } else {
+                    self.gateTask = nil
+                    self.perform(action)
+                }
             case .failure(let error):
+                self.gateTask = nil
                 self.phase = .idle
                 self.trustedPinOverride = nil
                 self.errorMessage = error.userMessage
@@ -482,6 +517,7 @@ final class AuditViewerModel: ObservableObject {
             currentRun?.sawReady = true
             guard auth == .session else { return }
             applyPinRule()
+            cache.persistWarmPasswordIfEnabled(for: run.host)
             switch run.action {
             case .load:
                 runner?.send(.auditTail(run.lineCount))

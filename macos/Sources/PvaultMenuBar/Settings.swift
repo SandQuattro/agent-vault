@@ -17,6 +17,7 @@ final class AppSettings: ObservableObject {
         static let remoteBin = "remoteBin"
         static let approverName = "approverName"
         static let requireTouchID = "requireTouchID"
+        static let rememberPasswordWithTouchID = "rememberPasswordWithTouchID"
         static let launchAtLogin = "launchAtLogin"
         static let policyKdfPins = "policyKdfPins"
     }
@@ -59,6 +60,21 @@ final class AppSettings: ObservableObject {
         }
     }
 
+    /// Saves the vault master password per host in the local Login Keychain after a verified
+    /// unlock so future Mac app UI actions only need Touch ID. Only active while
+    /// `requireTouchID` is also enabled.
+    @Published var rememberPasswordWithTouchID: Bool {
+        didSet {
+            defaults.set(rememberPasswordWithTouchID, forKey: Keys.rememberPasswordWithTouchID)
+        }
+    }
+
+    /// Whether the Mac app may store and unlock the vault master password via Login Keychain
+    /// + Touch ID.
+    var isTouchIDPasswordStorageEnabled: Bool {
+        requireTouchID && rememberPasswordWithTouchID
+    }
+
     /// Trust-on-first-use KDF pins `[sshTarget: "<salt_hex>:<kdf_id>"]`, one per host,
     /// shared by Rules, vault control and Audit. The key `policyKdfPins` is unchanged so
     /// existing pins keep working.
@@ -84,6 +100,9 @@ final class AppSettings: ObservableObject {
         self.remoteBin = defaults.string(forKey: Keys.remoteBin) ?? "pvault"
         self.approverName = defaults.string(forKey: Keys.approverName) ?? "macbook"
         self.requireTouchID = defaults.bool(forKey: Keys.requireTouchID)
+        self.rememberPasswordWithTouchID = defaults.object(forKey: Keys.rememberPasswordWithTouchID) == nil
+            ? true
+            : defaults.bool(forKey: Keys.rememberPasswordWithTouchID)
         self.policyKdfPins = (defaults.dictionary(forKey: Keys.policyKdfPins) as? [String: String]) ?? [:]
         let storedLaunch = defaults.bool(forKey: Keys.launchAtLogin)
         self.launchAtLogin = storedLaunch

@@ -31,7 +31,8 @@ final class AppModel: ObservableObject {
     let keychain: KeychainStore
     let engine: EngineController
     let notifications: NotificationManager
-    /// RAM-only vault password shared by Rules, popover Unlock / +TTL and Audit.
+    /// Shared vault password cache (RAM + optional Touch ID-gated Login Keychain copy)
+    /// used by Rules, popover Unlock / +TTL and Audit.
     let passwordCache: PasswordCache
 
     /// Rules window state; created on first use.
@@ -86,7 +87,7 @@ final class AppModel: ObservableObject {
             keychain: KeychainStore(),
             engine: EngineController(),
             notifications: NotificationManager(),
-            passwordCache: PasswordCache()
+            passwordCache: PasswordCache(vaultPasswordStore: KeychainVaultPasswordStore())
         )
     }
 

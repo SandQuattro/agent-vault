@@ -4,6 +4,7 @@ struct SettingsView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var settings: AppSettings
     @ObservedObject var engine: EngineController
+    @ObservedObject var cache: PasswordCache
 
     @State private var showResetConfirm = false
 
@@ -45,10 +46,31 @@ struct SettingsView: View {
                     .font(.headline)
 
                 Toggle("Require Touch ID (approve, vault control, audit and rules)", isOn: $settings.requireTouchID)
-                Text("Approve, Unlock, +TTL, reading or verifying the audit log, and reading, previewing and signing rules need Touch ID. Deny, Lock and Status never do. Never falls back to the account password. Turning it off wipes the cached vault password.")
+                Text("Approve, Unlock, +TTL, reading or verifying the audit log, and reading, previewing and signing rules need Touch ID. Deny, Lock and Status never do. Never falls back to the account password. Turning it off wipes the cached and saved vault password.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+
+                Toggle("Remember vault password in Keychain for Touch ID", isOn: $settings.rememberPasswordWithTouchID)
+                    .disabled(!settings.requireTouchID)
+                Text("After a successful unlock in this app, saves the vault password for the current host in this Mac's local Login Keychain (never iCloud) so future Unlock, +TTL, Audit and Rules actions only need Touch ID. CLI tools and agents on the host still ask for the password as usual. Turning this off deletes all saved vault passwords.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if cache.hasSavedKeychainPassword || cache.isWarm {
+                    HStack(spacing: 8) {
+                        Button("Forget Saved Password") {
+                            cache.wipe(.forgetPassword)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Text(verbatim: cache.hasSavedKeychainPassword ? "Saved for this host (Touch ID)" : "Cached in memory")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
 
                 HStack(spacing: 8) {
                     Button("Forget host KDF pins") {

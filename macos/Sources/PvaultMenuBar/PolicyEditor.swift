@@ -243,7 +243,7 @@ final class PolicyEditorModel: ObservableObject {
         guard state == .locked || state == .editing, gateTask == nil, !sessionActive else { return }
         errorMessage = nil
         guard touchIDUsable() else { return }
-        if cache.isWarm {
+        if cache.hasAvailablePassword {
             runGated(.load)
         } else {
             needsPassword = true
@@ -631,8 +631,8 @@ final class PolicyEditorModel: ObservableObject {
         }
     }
 
-    /// Runs `op` after Touch ID when required. Cancel/failure: nothing starts and the
-    /// password stays cached.
+    /// Runs `op` after Touch ID when required. Loads from Login Keychain only after Touch ID
+    /// succeeds. Cancel/failure: nothing starts and the password stays cached.
     private func runGated(_ op: GatedOperation) {
         guard settings.requireTouchID else {
             perform(op)
@@ -645,11 +645,42 @@ final class PolicyEditorModel: ObservableObject {
             guard let self else { return }
             let result = await self.touchID.authorize(reason: reason)
             guard !Task.isCancelled, gen == self.gateGeneration else { return }
-            self.gateTask = nil
             switch result {
             case .success:
-                self.perform(op)
+                if op != .commit && !self.cache.isWarm && self.cache.hasSavedKeychainPassword {
+                    let loaded = await self.cache.loadFromKeychain(for: self.settings.sshTarget)
+                    guard !Task.isCancelled, gen == self.gateGeneration else { return }
+                    self.gateTask = nil
+                    switch loaded {
+                    case .loaded:
+                        self.perform(op)
+                    case .notFound:
+                        self.trustedPinOverride = nil
+                        if self.touchIDUsable() {
+                            self.needsPassword = true
+                        }
+                    case .cancelled:
+                        self.trustedPinOverride = nil
+                        self.errorMessage = "Keychain access cancelled"
+                    case .keychainLocked:
+                        self.trustedPinOverride = nil
+                        self.errorMessage = "macOS Keychain is locked; enter the vault password"
+                        if self.touchIDUsable() {
+                            self.needsPassword = true
+                        }
+                    case .error(let status):
+                        self.trustedPinOverride = nil
+                        self.errorMessage = "Keychain error \(status); enter the vault password"
+                        if self.touchIDUsable() {
+                            self.needsPassword = true
+                        }
+                    }
+                } else {
+                    self.gateTask = nil
+                    self.perform(op)
+                }
             case .failure(let error):
+                self.gateTask = nil
                 self.trustedPinOverride = nil
                 self.errorMessage = error.userMessage
             }
@@ -789,6 +820,7 @@ final class PolicyEditorModel: ObservableObject {
                 settings.setKdfPin(pin, for: sessionHost)
             }
             trustingThisSession = false
+            cache.persistWarmPasswordIfEnabled(for: sessionHost)
 
         case .loaded(let policy):
             applyLoaded(policy)

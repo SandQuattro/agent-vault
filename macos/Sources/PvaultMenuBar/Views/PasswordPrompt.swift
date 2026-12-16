@@ -116,8 +116,12 @@ struct SecurePasswordField: NSViewRepresentable {
 
 /// The vault-password prompt (Rules sheet, vault-control panel, Audit sheet).
 struct PasswordPrompt: View {
-    /// The shared RAM-only note shown by every caller before its `purposeNote`.
+    /// The shared RAM-only note shown by every caller before its `purposeNote` when Touch ID
+    /// Keychain storage is off.
     static let ramNote = "The password stays in this Mac's memory only, for at most 10 minutes from entry. It is wiped on sleep, screen lock, Lock, Forget, a wrong password, turning off Touch ID, changing the host, closing the last Rules or Audit window and quitting, and is never written to the Keychain, disk, logs or the pasteboard. AppKit may keep transient copies of the typed text that the app cannot zero."
+
+    /// Shown instead of `ramNote` when Touch ID + Keychain password storage is enabled.
+    static let keychainNote = "After authentication succeeds, the password is saved in this Mac's local Login Keychain (not synced to iCloud) for this host so future Unlock, +TTL, Audit and Rules actions only need Touch ID. RAM is still wiped after 10 minutes, sleep, screen lock, Lock or closing windows; turning off Touch ID, clicking Forget, or a wrong password deletes the Keychain copy. CLI tools and agents on the host never see it."
 
     /// Already escaped (`PolicyEditorModel.hostLabel`).
     let hostLabel: String
@@ -132,6 +136,7 @@ struct PasswordPrompt: View {
     /// Already escaped by the model.
     let errorMessage: String?
     let touchIDRequired: Bool
+    var rememberInKeychain: Bool = false
     let onSubmit: (SeedBuffer) -> Void
     let onCancel: () -> Void
 
@@ -170,7 +175,7 @@ struct PasswordPrompt: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Text(verbatim: Self.ramNote)
+            Text(verbatim: rememberInKeychain ? Self.keychainNote : Self.ramNote)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

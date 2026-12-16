@@ -344,13 +344,20 @@ final class VaultControlModel: ObservableObject {
         return lines
     }
 
-    /// `"Password cached · N min left"` (rounded up) while warm, else `nil`.
+    /// `"Password cached · N min left"` (rounded up) while warm, `"Touch ID password saved"`
+    /// when saved in Login Keychain for Touch ID, else `nil`.
     func cacheLine(now: Date) -> String? {
-        guard cache.isWarm, let expiresAt = cache.expiresAt else { return nil }
-        let remaining = expiresAt.timeIntervalSince(now)
-        guard remaining > 0 else { return nil }
-        let minutes = Int((remaining / 60).rounded(.up))
-        return "Password cached \u{00B7} " + String(minutes) + " min left"
+        if cache.isWarm, let expiresAt = cache.expiresAt {
+            let remaining = expiresAt.timeIntervalSince(now)
+            if remaining > 0 {
+                let minutes = Int((remaining / 60).rounded(.up))
+                return "Password cached \u{00B7} " + String(minutes) + " min left"
+            }
+        }
+        if cache.hasSavedKeychainPassword {
+            return "Touch ID password saved"
+        }
+        return nil
     }
 
     nonisolated static func kdfName(_ id: UInt8) -> String {
@@ -455,8 +462,16 @@ final class VaultControlModel: ObservableObject {
         guard touchIDUsable() else { return }
         let op = VaultOperation.unlock(ttlSecs: ttlSecs)
         if cache.isWarm {
-            // The password panel and its ROOT note are skipped: ask explicitly.
-            guard confirmer.confirm(warmUnlockConfirmation()) else { return }
+            // The password panel and its ROOT note are skipped: ask explicitly unless
+            // unlocking via Touch ID password storage with no relay-tamper warning.
+            if !cache.hasSavedKeychainPassword || approverReportsUnlocked {
+                guard confirmer.confirm(warmUnlockConfirmation()) else { return }
+            }
+            runGated(op)
+        } else if cache.hasSavedKeychainPassword {
+            if approverReportsUnlocked {
+                guard confirmer.confirm(warmUnlockConfirmation()) else { return }
+            }
             runGated(op)
         } else {
             showPasswordPanel(op)
@@ -470,7 +485,7 @@ final class VaultControlModel: ObservableObject {
         trustedPinOverride = nil
         guard touchIDUsable() else { return }
         let op = VaultOperation.extend(ttlSecs: ttlSecs)
-        if cache.isWarm {
+        if cache.hasAvailablePassword {
             runGated(op)
         } else {
             showPasswordPanel(op)
@@ -555,7 +570,7 @@ final class VaultControlModel: ObservableObject {
             trustedPinOverride = nil
             return
         }
-        if cache.isWarm {
+        if cache.hasAvailablePassword {
             runGated(op)
         } else {
             showPasswordPanel(op)
@@ -702,8 +717,8 @@ final class VaultControlModel: ObservableObject {
         }
     }
 
-    /// Runs `op` after Touch ID when required. Cancel/failure: nothing starts and the
-    /// password stays cached.
+    /// Runs `op` after Touch ID when required. Loads from Login Keychain only after Touch ID
+    /// succeeds. Cancel/failure: nothing starts and the password stays cached.
     private func runGated(_ op: VaultOperation) {
         guard settings.requireTouchID else {
             perform(op)
@@ -717,11 +732,47 @@ final class VaultControlModel: ObservableObject {
             guard let self else { return }
             let result = await self.touchID.authorize(reason: reason)
             guard !Task.isCancelled, gen == self.gateGeneration else { return }
-            self.gateTask = nil
             switch result {
             case .success:
-                self.perform(op)
+                if !self.cache.isWarm && self.cache.hasSavedKeychainPassword {
+                    let loaded = await self.cache.loadFromKeychain(for: self.settings.sshTarget)
+                    guard !Task.isCancelled, gen == self.gateGeneration else { return }
+                    self.gateTask = nil
+                    switch loaded {
+                    case .loaded:
+                        self.perform(op)
+                    case .notFound:
+                        self.phase = .idle
+                        self.trustedPinOverride = nil
+                        if self.touchIDUsable() {
+                            self.showPasswordPanel(op)
+                        }
+                    case .cancelled:
+                        self.phase = .idle
+                        self.trustedPinOverride = nil
+                        self.errorMessage = "Keychain access cancelled"
+                        self.onOpenPopover?()
+                    case .keychainLocked:
+                        self.phase = .idle
+                        self.trustedPinOverride = nil
+                        self.errorMessage = "macOS Keychain is locked; enter the vault password"
+                        if self.touchIDUsable() {
+                            self.showPasswordPanel(op)
+                        }
+                    case .error(let status):
+                        self.phase = .idle
+                        self.trustedPinOverride = nil
+                        self.errorMessage = "Keychain error \(status); enter the vault password"
+                        if self.touchIDUsable() {
+                            self.showPasswordPanel(op)
+                        }
+                    }
+                } else {
+                    self.gateTask = nil
+                    self.perform(op)
+                }
             case .failure(let error):
+                self.gateTask = nil
                 self.phase = .idle
                 self.trustedPinOverride = nil
                 self.errorMessage = error.userMessage
@@ -879,6 +930,7 @@ final class VaultControlModel: ObservableObject {
                 }
             case .session:
                 applyPinRule()
+                cache.persistWarmPasswordIfEnabled(for: run.host)
                 if let command = run.kind.sessionCommand {
                     runner?.send(command)
                 }
@@ -902,6 +954,7 @@ final class VaultControlModel: ObservableObject {
         case .unlocked(_, let status):
             guard case .unlock = run.kind else { return }
             // Never save a pin here: a relay that saw ROOT can forge `unlocked`.
+            cache.persistWarmPasswordIfEnabled(for: run.host)
             if let status {
                 setSnapshot(status, authenticated: false)
             } else {
@@ -913,6 +966,7 @@ final class VaultControlModel: ObservableObject {
         case .alreadyUnlocked(let status):
             guard case .unlock = run.kind else { return }
             applyPinRule()
+            cache.persistWarmPasswordIfEnabled(for: run.host)
             setSnapshot(status, authenticated: true)
             notice = "The vault is already unlocked on " + DisplayEscaping.visible(run.host)
                 + "; use +TTL to change how long it stays unlocked."
@@ -1048,6 +1102,7 @@ private struct VaultPasswordPanelContent: View {
             warning: request.warning,
             errorMessage: model.errorMessage,
             touchIDRequired: model.settings.requireTouchID,
+            rememberInKeychain: model.settings.isTouchIDPasswordStorageEnabled,
             onSubmit: { buffer in
                 model.submitPassword(buffer)
             },

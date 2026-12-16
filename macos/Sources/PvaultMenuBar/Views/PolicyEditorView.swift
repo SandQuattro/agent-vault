@@ -87,6 +87,7 @@ struct PolicyEditorView: View {
                 warning: nil,
                 errorMessage: model.errorMessage,
                 touchIDRequired: model.settings.requireTouchID,
+                rememberInKeychain: model.settings.isTouchIDPasswordStorageEnabled,
                 onSubmit: { buffer in
                     model.submitPassword(buffer)
                 },
@@ -266,9 +267,16 @@ struct PolicyEditorView: View {
     // MARK: - Footer
 
     private var footer: some View {
-        let lockHelp: String = cache.isWarm ? "Password cached in memory" : "No password cached"
+        let lockHelp: String
+        if cache.isWarm {
+            lockHelp = "Password cached in memory"
+        } else if cache.hasSavedKeychainPassword {
+            lockHelp = "Password saved in Login Keychain (Touch ID)"
+        } else {
+            lockHelp = "No password cached"
+        }
         return HStack(spacing: 10) {
-            Image(systemName: cache.isWarm ? "lock.open" : "lock")
+            Image(systemName: cache.isWarm ? "lock.open" : (cache.hasSavedKeychainPassword ? "touchid" : "lock"))
                 .foregroundStyle(cache.isWarm ? Color.orange : Color.secondary)
                 .help(lockHelp)
 
@@ -308,8 +316,8 @@ struct PolicyEditorView: View {
             Button("Forget Password") {
                 model.forgetPassword()
             }
-            .disabled(!cache.isWarm && model.state == .locked)
-            .help("Wipe the cached vault password")
+            .disabled(!cache.isWarm && !cache.hasSavedKeychainPassword && model.state == .locked)
+            .help("Wipe the cached and saved vault password")
 
             if model.state == .locked {
                 Button("Unlock\u{2026}") {

@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import Security
 
 /// A cancellable one-shot timer handed out by a `PasswordCacheScheduler`.
 protocol PasswordCacheTimer {
@@ -57,32 +58,31 @@ private final class PasswordCacheObserver {
     }
 }
 
-/// RAM-only cache for the UTF-8 vault password, shared by every vault-password consumer:
+/// Shared cache for the UTF-8 vault password used by every vault-password consumer:
 /// Rules (`PolicyEditorModel`), popover Unlock and +TTL (`VaultControlModel`) and Audit
 /// (`AuditViewerModel`). Each subscribes to `wipes`.
 ///
-/// The bytes live in a single-owner `SeedBuffer` (zeroed with `memset_s`). The TTL is
-/// 600 s absolute from `store`; using the password never extends it. The cache never
-/// touches persistent settings, the Keychain, the pasteboard, logs, files, process
-/// arguments or the environment.
+/// In RAM, the bytes live in a single-owner `SeedBuffer` (zeroed with `memset_s`) with a
+/// 600 s absolute TTL from `store`; using the password never extends it.
 ///
-/// Wipe triggers (one list for every consumer):
-///
-/// | Trigger                                                    | Reason             |
-/// |------------------------------------------------------------|--------------------|
-/// | 600 s absolute TTL                                         | `.ttlExpired`      |
-/// | `NSWorkspace.willSleepNotification`                        | `.sleep`           |
-/// | `"com.apple.screenIsLocked"`                               | `.screenLocked`    |
-/// | Popover **Lock** (confirmed)                               | `.vaultLocked`     |
-/// | Popover **Forget** or Rules **Forget Password**            | `.forgetPassword`  |
-/// | Helper `error` `auth_failed` / `wrong_password_or_tampered`| `.authFailed`      |
-/// | `requireTouchID` `true → false`                            | `.touchIDDisabled` |
-/// | `sshTarget` or `remoteBin` change                          | `.hostChanged`     |
-/// | The **last** open Rules/Audit window closes                | `.windowClosed`    |
-/// | `applicationWillTerminate`                                 | `.appTerminating`  |
+/// When both `requireTouchID` and `rememberPasswordWithTouchID` are enabled, a password
+/// that has been verified by the host daemon is also stored per host in the local Login
+/// Keychain (`VaultPasswordStoring`, never iCloud) and loaded back only after Touch ID
+/// succeeds. RAM-only wipes (`ttlExpired`, `sleep`, `screenLocked`, `vaultLocked`,
+/// `windowClosed`, `appTerminating`) leave the Keychain entry intact so future UI actions
+/// only need Touch ID; `forgetPassword`, `authFailed`, disabling Touch ID, or disabling
+/// `rememberPasswordWithTouchID` delete it from Keychain.
 @MainActor
 final class PasswordCache: ObservableObject {
     static let ttl: TimeInterval = 600
+
+    enum KeychainLoadOutcome: Equatable, Sendable {
+        case loaded
+        case notFound
+        case cancelled
+        case keychainLocked
+        case error(OSStatus)
+    }
 
     enum WipeReason: Equatable, Sendable {
         case ttlExpired
@@ -98,6 +98,9 @@ final class PasswordCache: ObservableObject {
     }
 
     @Published private(set) var isWarm: Bool = false
+    /// `true` when Touch ID password storage is enabled and the current SSH host has a
+    /// saved vault password in the local Login Keychain.
+    @Published private(set) var hasSavedKeychainPassword: Bool = false
     private(set) var expiresAt: Date?
     /// Emits exactly one reason per warm → cold transition, synchronously on the main
     /// actor, after the buffer is zeroed and `isWarm` is `false`. A cold cache emits nothing.
@@ -105,19 +108,24 @@ final class PasswordCache: ObservableObject {
 
     private let now: () -> Date
     private let scheduler: PasswordCacheScheduler
+    private let vaultPasswordStore: VaultPasswordStoring
     private var buffer: SeedBuffer?
     private var timer: PasswordCacheTimer?
     private var timerGeneration: UInt64 = 0
     private var observers: [PasswordCacheObserver] = []
     private var bindings: Set<AnyCancellable> = []
     private var lastRequireTouchID = false
+    private var lastRememberWithTouchID = false
+    private var currentHost = ""
+    private var persistedToKeychainForHost: String?
 
-    convenience init() {
+    convenience init(vaultPasswordStore: VaultPasswordStoring = NullVaultPasswordStore()) {
         self.init(
             now: Date.init,
             scheduler: DispatchPasswordCacheScheduler(),
             workspaceCenter: NSWorkspace.shared.notificationCenter,
-            distributedCenter: DistributedNotificationCenter.default()
+            distributedCenter: DistributedNotificationCenter.default(),
+            vaultPasswordStore: vaultPasswordStore
         )
     }
 
@@ -125,12 +133,19 @@ final class PasswordCache: ObservableObject {
         now: @escaping () -> Date,
         scheduler: PasswordCacheScheduler,
         workspaceCenter: NotificationCenter,
-        distributedCenter: NotificationCenter
+        distributedCenter: NotificationCenter,
+        vaultPasswordStore: VaultPasswordStoring = NullVaultPasswordStore()
     ) {
         self.now = now
         self.scheduler = scheduler
+        self.vaultPasswordStore = vaultPasswordStore
         observe(workspaceCenter, name: NSWorkspace.willSleepNotification, reason: .sleep)
         observe(distributedCenter, name: Notification.Name("com.apple.screenIsLocked"), reason: .screenLocked)
+    }
+
+    /// Whether the cache has a password in RAM or a Touch ID-gated copy in Keychain.
+    var hasAvailablePassword: Bool {
+        isWarm || hasSavedKeychainPassword
     }
 
     /// Takes ownership of `buffer`. Any previous buffer is zeroed; the absolute TTL restarts.
@@ -142,6 +157,7 @@ final class PasswordCache: ObservableObject {
         timer = nil
 
         self.buffer = buffer
+        persistedToKeychainForHost = nil
         let expiry = now().addingTimeInterval(Self.ttl)
         expiresAt = expiry
         timerGeneration &+= 1
@@ -163,13 +179,80 @@ final class PasswordCache: ObservableObject {
         return try buffer.withUnsafeBytes(body)
     }
 
+    /// Saves the currently cached RAM password to the local Login Keychain for `host` when
+    /// Touch ID password storage is enabled and this password has not already been saved for
+    /// `host`. Call only after the host daemon has authenticated the password.
+    func persistWarmPasswordIfEnabled(for host: String) {
+        guard lastRequireTouchID && lastRememberWithTouchID, !host.isEmpty else { return }
+        if persistedToKeychainForHost == host && hasSavedKeychainPassword {
+            return
+        }
+        guard let buffer, let expiresAt else { return }
+        if now() >= expiresAt {
+            wipe(.ttlExpired)
+            return
+        }
+        let status = vaultPasswordStore.savePassword(buffer, for: host)
+        if status == errSecSuccess {
+            persistedToKeychainForHost = host
+            if host == currentHost {
+                hasSavedKeychainPassword = true
+            }
+        }
+    }
+
+    /// Loads the saved password for `host` from the local Login Keychain into the RAM cache.
+    /// Callers MUST authenticate with Touch ID immediately before calling this method.
+    func loadFromKeychain(for host: String) async -> KeychainLoadOutcome {
+        guard lastRequireTouchID && lastRememberWithTouchID, !host.isEmpty else {
+            hasSavedKeychainPassword = false
+            return .notFound
+        }
+        let result = await vaultPasswordStore.loadPassword(for: host, userInteractionAllowed: true)
+        switch result {
+        case .password(let loaded):
+            guard lastRequireTouchID && lastRememberWithTouchID, host == currentHost else {
+                loaded.wipe()
+                return .notFound
+            }
+            store(loaded)
+            persistedToKeychainForHost = host
+            hasSavedKeychainPassword = true
+            return .loaded
+        case .notFound:
+            if host == currentHost {
+                hasSavedKeychainPassword = false
+            }
+            return .notFound
+        case .cancelled:
+            return .cancelled
+        case .keychainLocked:
+            return .keychainLocked
+        case .error(let status):
+            return .error(status)
+        }
+    }
+
     /// Zeroes and drops the buffer and cancels the timer. `wipes` emits once per
     /// warm → cold transition; wiping a cold cache emits nothing.
+    ///
+    /// Explicit forget, authentication failure and disabling Touch ID also delete the
+    /// saved Keychain copy even when the RAM cache is already cold.
     func wipe(_ reason: WipeReason) {
+        switch reason {
+        case .forgetPassword, .authFailed:
+            clearKeychainPassword(for: currentHost)
+        case .touchIDDisabled:
+            clearAllKeychainPasswords()
+        case .ttlExpired, .sleep, .screenLocked, .vaultLocked, .hostChanged, .windowClosed, .appTerminating:
+            break
+        }
+
         timer?.cancel()
         timer = nil
         timerGeneration &+= 1
         expiresAt = nil
+        persistedToKeychainForHost = nil
         guard let buffer else { return }
         buffer.wipe()
         self.buffer = nil
@@ -177,10 +260,17 @@ final class PasswordCache: ObservableObject {
         wipes.send(reason)
     }
 
-    /// Wipes when Touch ID is turned off (`true` → `false`) or the SSH host changes.
+    /// Wipes when Touch ID is turned off (`true` → `false`) or the SSH host changes, and
+    /// keeps Keychain password availability in sync with settings.
     func bind(settings: AppSettings) {
         bindings.removeAll()
         lastRequireTouchID = settings.requireTouchID
+        lastRememberWithTouchID = settings.rememberPasswordWithTouchID
+        currentHost = settings.sshTarget
+        refreshKeychainAvailability(
+            for: currentHost,
+            enabled: lastRequireTouchID && lastRememberWithTouchID
+        )
 
         settings.$requireTouchID
             .dropFirst()
@@ -190,18 +280,75 @@ final class PasswordCache: ObservableObject {
                 self.lastRequireTouchID = enabled
                 if wasEnabled && !enabled {
                     self.wipe(.touchIDDisabled)
+                } else {
+                    self.refreshKeychainAvailability(
+                        for: self.currentHost,
+                        enabled: enabled && self.lastRememberWithTouchID
+                    )
                 }
             }
             .store(in: &bindings)
 
-        Publishers.Merge(
-            settings.$sshTarget.removeDuplicates().dropFirst().map { _ in () },
-            settings.$remoteBin.removeDuplicates().dropFirst().map { _ in () }
-        )
-        .sink { [weak self] in
-            self?.wipe(.hostChanged)
+        settings.$rememberPasswordWithTouchID
+            .dropFirst()
+            .sink { [weak self] enabled in
+                guard let self else { return }
+                let wasEnabled = self.lastRememberWithTouchID
+                self.lastRememberWithTouchID = enabled
+                if wasEnabled && !enabled {
+                    self.clearAllKeychainPasswords()
+                } else {
+                    self.refreshKeychainAvailability(
+                        for: self.currentHost,
+                        enabled: self.lastRequireTouchID && enabled
+                    )
+                }
+            }
+            .store(in: &bindings)
+
+        settings.$sshTarget
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] newTarget in
+                guard let self else { return }
+                self.currentHost = newTarget
+                self.wipe(.hostChanged)
+                self.refreshKeychainAvailability(
+                    for: newTarget,
+                    enabled: self.lastRequireTouchID && self.lastRememberWithTouchID
+                )
+            }
+            .store(in: &bindings)
+
+        settings.$remoteBin
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] _ in
+                self?.wipe(.hostChanged)
+            }
+            .store(in: &bindings)
+    }
+
+    private func refreshKeychainAvailability(for host: String, enabled: Bool) {
+        guard enabled, !host.isEmpty else {
+            hasSavedKeychainPassword = false
+            return
         }
-        .store(in: &bindings)
+        hasSavedKeychainPassword = vaultPasswordStore.hasPassword(for: host)
+    }
+
+    private func clearKeychainPassword(for host: String) {
+        persistedToKeychainForHost = nil
+        if !host.isEmpty {
+            _ = vaultPasswordStore.deletePassword(for: host)
+        }
+        hasSavedKeychainPassword = false
+    }
+
+    private func clearAllKeychainPasswords() {
+        persistedToKeychainForHost = nil
+        _ = vaultPasswordStore.deleteAllPasswords()
+        hasSavedKeychainPassword = false
     }
 
     private func timerFired(generation gen: UInt64) {

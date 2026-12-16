@@ -116,7 +116,7 @@ struct VaultControlSection: View {
                     .font(.caption)
             }
 
-            if cache.isWarm {
+            if cache.isWarm || cache.hasSavedKeychainPassword {
                 TimelineView(.periodic(from: Date(), by: 30)) { context in
                     HStack(spacing: 6) {
                         if let line = model.cacheLine(now: context.date) {
@@ -129,7 +129,7 @@ struct VaultControlSection: View {
                         }
                         .buttonStyle(.borderless)
                         .font(.caption)
-                        .help("Wipe the cached vault password from this Mac")
+                        .help("Wipe the cached and saved vault password from this Mac")
                         Spacer()
                     }
                 }

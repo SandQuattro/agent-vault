@@ -50,7 +50,7 @@ struct PopoverView: View {
                 case .onboarding:
                     OnboardingView(model: model, settings: settings)
                 case .settings:
-                    SettingsView(model: model, settings: settings, engine: engine)
+                    SettingsView(model: model, settings: settings, engine: engine, cache: model.passwordCache)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)

@@ -146,7 +146,9 @@ struct AuditWindowView: View {
                 .foregroundStyle(.red)
             }
 
-            Text(verbatim: cache.isWarm ? "Password cached on this Mac" : "Password not cached")
+            Text(verbatim: cache.isWarm
+                ? "Password cached on this Mac"
+                : (cache.hasSavedKeychainPassword ? "Password saved in Login Keychain (Touch ID)" : "Password not cached"))
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -260,6 +262,7 @@ struct AuditWindowView: View {
                 warning: nil,
                 errorMessage: model.errorMessage,
                 touchIDRequired: model.settings.requireTouchID,
+                rememberInKeychain: model.settings.isTouchIDPasswordStorageEnabled,
                 onSubmit: { buffer in
                     model.submitPassword(buffer)
                 },
