@@ -23,6 +23,7 @@ final class AppSettings: ObservableObject {
     }
 
     private let defaults: UserDefaults
+    private let bundlePath: String
     private var isSyncingLaunchAtLogin = false
 
     let engineConfigChanged = PassthroughSubject<Void, Never>()
@@ -94,8 +95,19 @@ final class AppSettings: ObservableObject {
 
     @Published private(set) var launchAtLoginError: String?
 
-    init(defaults: UserDefaults = .standard) {
+    /// Non-nil when running as an `.app` bundle from an ephemeral location (DMG,
+    /// App Translocation, temp dir, or build dir) where Launch at Login would break.
+    var ephemeralBundleWarning: String? {
+        guard URL(fileURLWithPath: bundlePath).pathExtension == "app" else { return nil }
+        return BundlePathGuard.ephemeralReason(forPath: bundlePath)
+    }
+
+    init(
+        defaults: UserDefaults = .standard,
+        bundlePath: String = Bundle.main.bundlePath
+    ) {
         self.defaults = defaults
+        self.bundlePath = bundlePath
         self.sshTarget = defaults.string(forKey: Keys.sshTarget) ?? ""
         self.remoteBin = defaults.string(forKey: Keys.remoteBin) ?? "pvault"
         self.approverName = defaults.string(forKey: Keys.approverName) ?? "macbook"
@@ -106,7 +118,9 @@ final class AppSettings: ObservableObject {
         self.policyKdfPins = (defaults.dictionary(forKey: Keys.policyKdfPins) as? [String: String]) ?? [:]
         let storedLaunch = defaults.bool(forKey: Keys.launchAtLogin)
         self.launchAtLogin = storedLaunch
-        if Bundle.main.bundleURL.pathExtension == "app" {
+        if URL(fileURLWithPath: bundlePath).pathExtension == "app",
+           bundlePath == Bundle.main.bundlePath
+        {
             let actual = (SMAppService.mainApp.status == .enabled)
             if actual != storedLaunch {
                 isSyncingLaunchAtLogin = true
@@ -145,6 +159,14 @@ final class AppSettings: ObservableObject {
 
     private func applyLaunchAtLogin(_ enabled: Bool) {
         launchAtLoginError = nil
+        if enabled, let warning = ephemeralBundleWarning {
+            launchAtLoginError = warning
+            isSyncingLaunchAtLogin = true
+            launchAtLogin = false
+            defaults.set(false, forKey: Keys.launchAtLogin)
+            isSyncingLaunchAtLogin = false
+            return
+        }
         do {
             if enabled {
                 try SMAppService.mainApp.register()

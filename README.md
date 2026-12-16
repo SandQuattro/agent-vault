@@ -256,12 +256,19 @@ How it behaves:
 # codesign run, click "Always Allow".
 bash macos/scripts/create-dev-cert.sh
 
-# Build target/release/pentimento-agent-vault + macos/build/PvaultMenuBar.app
-# (signs with $SIGN_IDENTITY, else 'pvault-mac-dev' if present, else ad-hoc '-')
-bash macos/scripts/build-app.sh
+# Build and atomically install into /Applications/PvaultMenuBar.app
+# (verifies bundle, rolls back on failure, and removes the macos/build/ duplicate from LaunchServices)
+bash macos/scripts/install-app.sh
 
-# Launch the menu bar app (or copy macos/build/PvaultMenuBar.app to /Applications)
-open macos/build/PvaultMenuBar.app
+# Or build only into macos/build/PvaultMenuBar.app:
+# (signs with $SIGN_IDENTITY, else 'pvault-mac-dev' if present, else ad-hoc '-')
+# bash macos/scripts/build-app.sh
+#
+# Or package a compressed DMG with an /Applications drag-and-drop link:
+# bash macos/scripts/package-dmg.sh
+
+# Launch the installed menu bar app
+open /Applications/PvaultMenuBar.app
 ```
 
 #### 2. Configure & register key

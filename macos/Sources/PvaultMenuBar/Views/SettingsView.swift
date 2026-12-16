@@ -95,6 +95,12 @@ struct SettingsView: View {
                     Text(verbatim: err)
                         .font(.caption)
                         .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if let warning = settings.ephemeralBundleWarning {
+                    Text(verbatim: warning)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 Divider()

@@ -37,7 +37,7 @@ struct PopoverView: View {
             if let copied = model.copiedBanner {
                 Text(verbatim: copied)
                     .font(.caption)
-                    .foregroundStyle(.green)
+                    .foregroundStyle(model.copiedBannerIsError ? .red : .green)
                     .padding(.bottom, 4)
             }
 

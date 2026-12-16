@@ -66,6 +66,7 @@ final class AppModel: ObservableObject {
     @Published var focusedApprovalId: String?
     @Published var touchIDErrorByApprovalId: [String: String] = [:]
     @Published var copiedBanner: String?
+    @Published var copiedBannerIsError: Bool = false
     @Published var notificationStatus: String = "Checking\u{2026}"
     /// Open Rules / Audit windows, tracked explicitly (never derived from
     /// `window.isVisible`, which is `false` for a miniaturized window).
@@ -75,6 +76,7 @@ final class AppModel: ObservableObject {
     var onStatusAppearanceChanged: (() -> Void)?
 
     private var cancellables: Set<AnyCancellable> = []
+    private let pasteboardWriter: @MainActor (String) -> Bool
     private var keyLoadTask: Task<Void, Never>?
     private var copiedClearTask: Task<Void, Never>?
     private var policyEditorWindowController: PolicyEditorWindowController?
@@ -96,17 +98,25 @@ final class AppModel: ObservableObject {
         keychain: KeychainStore,
         engine: EngineController,
         notifications: NotificationManager,
-        passwordCache: PasswordCache
+        passwordCache: PasswordCache,
+        pasteboardWriter: @escaping @MainActor (String) -> Bool = AppModel.defaultPasteboardWriter
     ) {
         self.settings = settings
         self.keychain = keychain
         self.engine = engine
         self.notifications = notifications
         self.passwordCache = passwordCache
+        self.pasteboardWriter = pasteboardWriter
 
         passwordCache.bind(settings: settings)
         wireCallbacks()
         wireObservers()
+    }
+
+    private static func defaultPasteboardWriter(_ text: String) -> Bool {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        return pb.setString(text, forType: .string)
     }
 
     // MARK: - Secure windows
@@ -450,17 +460,19 @@ final class AppModel: ObservableObject {
         engine.send(.deny(id: id))
     }
 
-    func copyToPasteboard(_ text: String, label: String) {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(text, forType: .string)
-        copiedBanner = label
+    @discardableResult
+    func copyToPasteboard(_ text: String, label: String) -> Bool {
+        let ok = pasteboardWriter(text)
+        copiedBannerIsError = !ok
+        copiedBanner = ok ? label : "Could not copy to clipboard"
         copiedClearTask?.cancel()
         copiedClearTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard !Task.isCancelled else { return }
             self?.copiedBanner = nil
+            self?.copiedBannerIsError = false
         }
+        return ok
     }
 
     var currentPublicKeyPPK: String? {
@@ -585,11 +597,14 @@ final class AppModel: ObservableObject {
 @main
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private static let reopenNotificationName = NSNotification.Name("com.pentimento.pvault-mac.reopen")
+
     private var statusItem: NSStatusItem?
     private let popover = NSPopover()
     private var model: AppModel?
     private var screenUnlockObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
+    private var reopenObserver: NSObjectProtocol?
     private var modalDepth = 0
     private var modalRestoreGeneration: UInt64 = 0
     private var restorePopoverAfterModal = false
@@ -610,6 +625,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if let bundleId = Bundle.main.bundleIdentifier {
+            let currentPid = ProcessInfo.processInfo.processIdentifier
+            let existing = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
+                .filter { $0.processIdentifier != currentPid && !$0.isTerminated }
+            if !existing.isEmpty {
+                DistributedNotificationCenter.default().postNotificationName(
+                    Self.reopenNotificationName,
+                    object: nil,
+                    userInfo: nil,
+                    deliverImmediately: true
+                )
+                existing.first?.activate(options: [.activateIgnoringOtherApps])
+                NSApp.terminate(nil)
+                return
+            }
+        }
+
         NSApp.setActivationPolicy(.accessory)
         installMainMenu()
 
@@ -660,8 +692,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        reopenObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Self.reopenNotificationName,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.showPopover()
+            }
+        }
+
         updateStatusIcon()
         model.startup()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showPopover()
+        return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -679,6 +726,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
+        if let reopenObserver {
+            DistributedNotificationCenter.default().removeObserver(reopenObserver)
         }
     }
 

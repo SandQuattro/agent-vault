@@ -524,7 +524,7 @@ pub fn is_forbidden_executable(basename: &str) -> bool {
 }
 
 /// Forbidden child env names (`*` globs, matched ASCII case-insensitively).
-pub const FORBIDDEN_ENV_PATTERNS: [&str; 37] = [
+pub const FORBIDDEN_ENV_PATTERNS: [&str; 47] = [
     "LD_*",
     "DYLD_*",
     "PATH",
@@ -533,6 +533,7 @@ pub const FORBIDDEN_ENV_PATTERNS: [&str; 37] = [
     "TMPDIR",
     "USER",
     "LOGNAME",
+    "IFS",
     "NODE_OPTIONS",
     "NODE_TLS_REJECT_UNAUTHORIZED",
     "NODE_EXTRA_CA_CERTS",
@@ -540,8 +541,17 @@ pub const FORBIDDEN_ENV_PATTERNS: [&str; 37] = [
     "PERL*",
     "RUBY*",
     "BASH_ENV",
+    "BASH_FUNC_*",
+    "BASHOPTS",
+    "SHELLOPTS",
+    "PROMPT_COMMAND",
+    "PS4",
+    "CDPATH",
+    "FPATH",
     "ENV",
     "ZDOTDIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
     "GIT_*",
     "PAGER",
     "BROWSER",
@@ -739,13 +749,14 @@ pentimento-agent-vault, pvault, pvaultd";
     }
 
     #[test]
-    fn forbidden_env_patterns_exact_37() {
-        assert_eq!(FORBIDDEN_ENV_PATTERNS.len(), 37);
-        let spec = "LD_*, DYLD_*, PATH, HOME, SHELL, TMPDIR, USER, LOGNAME, NODE_OPTIONS, \
-NODE_TLS_REJECT_UNAUTHORIZED, NODE_EXTRA_CA_CERTS, PYTHON*, PERL*, RUBY*, BASH_ENV, ENV, ZDOTDIR, \
-GIT_*, PAGER, BROWSER, EDITOR, VISUAL, *_PROXY, *_CA_*, *TLS*, SSL_CERT_FILE, SSL_CERT_DIR, \
-REQUESTS_CA_BUNDLE, AWS_*, CLOUDFLARE_*, WRANGLER_*, PG*, PSQLRC, PSQL_PAGER, GH_*, GITHUB_*, \
-STRIPE_*";
+    fn forbidden_env_patterns_exact_47() {
+        assert_eq!(FORBIDDEN_ENV_PATTERNS.len(), 47);
+        let spec = "LD_*, DYLD_*, PATH, HOME, SHELL, TMPDIR, USER, LOGNAME, IFS, NODE_OPTIONS, \
+NODE_TLS_REJECT_UNAUTHORIZED, NODE_EXTRA_CA_CERTS, PYTHON*, PERL*, RUBY*, BASH_ENV, BASH_FUNC_*, \
+BASHOPTS, SHELLOPTS, PROMPT_COMMAND, PS4, CDPATH, FPATH, ENV, ZDOTDIR, XDG_CONFIG_HOME, \
+XDG_DATA_HOME, GIT_*, PAGER, BROWSER, EDITOR, VISUAL, *_PROXY, *_CA_*, *TLS*, SSL_CERT_FILE, \
+SSL_CERT_DIR, REQUESTS_CA_BUNDLE, AWS_*, CLOUDFLARE_*, WRANGLER_*, PG*, PSQLRC, PSQL_PAGER, \
+GH_*, GITHUB_*, STRIPE_*";
         let expected: Vec<&str> = spec.split(", ").collect();
         assert_eq!(FORBIDDEN_ENV_PATTERNS.to_vec(), expected);
 
@@ -766,6 +777,19 @@ STRIPE_*";
             "Home",
             "TMPDIR",
             "SHELL",
+            "IFS",
+            "ifs",
+            "BASH_FUNC_ls%%",
+            "bash_func_foo%%",
+            "BASHOPTS",
+            "SHELLOPTS",
+            "PROMPT_COMMAND",
+            "PS4",
+            "CDPATH",
+            "FPATH",
+            "XDG_CONFIG_HOME",
+            "xdg_config_home",
+            "XDG_DATA_HOME",
             "PYTHONPATH",
             "NO_PROXY",
             "CURL_CA_BUNDLE",
