@@ -590,6 +590,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var model: AppModel?
     private var screenUnlockObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
+    private var modalDepth = 0
+    private var modalRestoreGeneration: UInt64 = 0
+    private var restorePopoverAfterModal = false
+    private weak var restoreWindowAfterModal: NSWindow?
 
     nonisolated static func main() {
         // Ignore SIGPIPE so writes to an exited helper's stdin pipe surface as errors
@@ -629,6 +633,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.onStatusAppearanceChanged = { [weak self] in
             self?.updateStatusIcon()
         }
+        TouchIDGate.onModalBegin = { [weak self] in
+            self?.beginModalPresentation()
+        }
+        TouchIDGate.onModalEnd = { [weak self] in
+            self?.endModalPresentation()
+        }
 
         screenUnlockObserver = DistributedNotificationCenter.default().addObserver(
             forName: NSNotification.Name("com.apple.screenIsUnlocked"),
@@ -662,6 +672,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Stop any audit helper and close its sheets.
         model?.auditViewer.shutdown()
         model?.engine.stop()
+        TouchIDGate.onModalBegin = nil
+        TouchIDGate.onModalEnd = nil
         if let screenUnlockObserver {
             DistributedNotificationCenter.default().removeObserver(screenUnlockObserver)
         }
@@ -714,6 +726,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func togglePopover(_ sender: Any?) {
+        modalRestoreGeneration &+= 1
         if popover.isShown {
             popover.performClose(sender)
         } else {
@@ -721,14 +734,85 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func showPopover() {
+    private func showPopover(refresh: Bool = true) {
         guard let button = statusItem?.button else { return }
         model?.notifications.refreshStatus()
         if !popover.isShown {
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         }
         NSApp.activate(ignoringOtherApps: true)
-        model?.popoverDidOpen()
+        if refresh {
+            model?.popoverDidOpen()
+        }
+    }
+
+    private func activeStandaloneWindow(excluding popoverWindow: NSWindow?) -> NSWindow? {
+        if let keyWin = NSApp.keyWindow, keyWin !== popoverWindow, keyWin.isVisible {
+            return keyWin
+        }
+        if let mainWin = NSApp.mainWindow, mainWin !== popoverWindow, mainWin.isVisible {
+            return mainWin
+        }
+        return nil
+    }
+
+    private func beginModalPresentation() {
+        modalDepth += 1
+        modalRestoreGeneration &+= 1
+        guard modalDepth == 1 else { return }
+
+        let popoverWindow = popover.contentViewController?.view.window
+        if let standalone = activeStandaloneWindow(excluding: popoverWindow) {
+            restoreWindowAfterModal = standalone
+            restorePopoverAfterModal = false
+        } else {
+            restoreWindowAfterModal = nil
+            restorePopoverAfterModal = popover.isShown
+        }
+
+        if restorePopoverAfterModal {
+            popover.behavior = .applicationDefined
+        }
+    }
+
+    private func endModalPresentation() {
+        guard modalDepth > 0 else { return }
+        modalDepth -= 1
+        guard modalDepth == 0 else { return }
+
+        let shouldRestorePopover = restorePopoverAfterModal
+        let windowToRestore = restoreWindowAfterModal
+        restorePopoverAfterModal = false
+        restoreWindowAfterModal = nil
+
+        let gen = modalRestoreGeneration
+        restoreFocus(popover: shouldRestorePopover, window: windowToRestore)
+
+        // LocalAuthentication / CoreServicesUIAgent can hand focus back to the previous
+        // regular app ~50-100 ms after `evaluatePolicy` returns. Re-assert focus and only
+        // then restore `.transient` so the popover does not immediately dismiss.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self, self.modalDepth == 0 else { return }
+            if self.modalRestoreGeneration == gen {
+                self.restoreFocus(popover: shouldRestorePopover, window: windowToRestore)
+            }
+            self.popover.behavior = .transient
+        }
+    }
+
+    private func restoreFocus(popover shouldRestorePopover: Bool, window windowToRestore: NSWindow?) {
+        if shouldRestorePopover {
+            if !popover.isShown {
+                showPopover(refresh: false)
+            } else {
+                NSApp.activate(ignoringOtherApps: true)
+                popover.contentViewController?.view.window?.makeKeyAndOrderFront(nil)
+            }
+        } else if let win = windowToRestore, win.isVisible {
+            NSApp.activate(ignoringOtherApps: true)
+            win.sheetParent?.makeKeyAndOrderFront(nil)
+            win.makeKeyAndOrderFront(nil)
+        }
     }
 
     private func updateStatusIcon() {

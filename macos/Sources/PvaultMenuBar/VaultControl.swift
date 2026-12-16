@@ -92,6 +92,8 @@ struct AlertVaultConfirmer: VaultConfirming {
     init() {}
 
     func confirm(_ c: VaultConfirmation) -> Bool {
+        TouchIDGate.beginModalPresentation()
+        defer { TouchIDGate.endModalPresentation() }
         // Required in an LSUIElement=true menu bar app so the alert surfaces.
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()

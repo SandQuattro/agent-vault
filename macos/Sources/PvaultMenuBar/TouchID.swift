@@ -27,6 +27,21 @@ enum TouchIDGate {
     static let rulesUnavailableMessage = "Touch ID unavailable — disable the setting to edit rules"
     static let controlUnavailableMessage = "Touch ID unavailable — disable the setting to control the vault"
 
+    /// Installed by `AppDelegate` so system modals (Touch ID, Keychain ACL, alerts) keep the
+    /// menu bar popover from dismissing and restore app/window focus when the modal closes.
+    @MainActor static var onModalBegin: (() -> Void)?
+    @MainActor static var onModalEnd: (() -> Void)?
+
+    @MainActor
+    static func beginModalPresentation() {
+        onModalBegin?()
+    }
+
+    @MainActor
+    static func endModalPresentation() {
+        onModalEnd?()
+    }
+
     /// Whether biometric authentication can be evaluated right now.
     static func canEvaluateBiometrics() -> Bool {
         let context = LAContext()
@@ -41,9 +56,6 @@ enum TouchIDGate {
 
     @MainActor
     static func authorize(reason: String, unavailableMessage: String) async -> Result<Void, TouchIDError> {
-        // Required in an LSUIElement=true menu bar app so the biometric sheet surfaces.
-        NSApp.activate(ignoringOtherApps: true)
-
         let context = LAContext()
         context.localizedFallbackTitle = ""
 
@@ -51,6 +63,12 @@ enum TouchIDGate {
         guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &evalError) else {
             return .failure(.unavailable(unavailableMessage))
         }
+
+        beginModalPresentation()
+        defer { endModalPresentation() }
+
+        // Required in an LSUIElement=true menu bar app so the biometric sheet surfaces.
+        NSApp.activate(ignoringOtherApps: true)
 
         do {
             let ok = try await context.evaluatePolicy(

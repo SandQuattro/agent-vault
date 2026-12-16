@@ -208,6 +208,8 @@ final class PasswordCache: ObservableObject {
             hasSavedKeychainPassword = false
             return .notFound
         }
+        TouchIDGate.beginModalPresentation()
+        defer { TouchIDGate.endModalPresentation() }
         let result = await vaultPasswordStore.loadPassword(for: host, userInteractionAllowed: true)
         switch result {
         case .password(let loaded):
