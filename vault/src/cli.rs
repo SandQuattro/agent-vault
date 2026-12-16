@@ -129,6 +129,53 @@ pub enum Command {
     /// Evaluate one tool's effective rules and an optional argv offline
     /// (JSON on stdin; advisory).
     PolicyCheck,
+    /// Manage the idempotent `PATH` hook for `$PVAULT_HOME/bin` in shell
+    /// profiles (`install`, `remove`, `status`).
+    ShellHook {
+        #[command(subcommand)]
+        cmd: ShellHookCmd,
+    },
+    /// Stop `pvaultd`, remove shell hooks, managed shims/bin symlinks and
+    /// runtime sockets (preserves vault data unless `--purge-vault` is set).
+    Uninstall(UninstallArgs),
+    /// Print canonical validation limits and forbidden env patterns as JSON
+    /// (offline; no vault, daemon, or HOME needed).
+    ValidationRules,
+}
+
+/// `pvault shell-hook` subcommands.
+#[derive(Debug, clap::Subcommand)]
+pub enum ShellHookCmd {
+    /// Install or update the `# >>> pvault >>>` PATH block in shell profiles.
+    Install {
+        /// Modify only this specific profile file instead of auto-detected ones.
+        #[arg(long, value_name = "PATH")]
+        profile: Option<PathBuf>,
+    },
+    /// Remove the `# >>> pvault >>>` PATH block from shell profiles.
+    Remove {
+        /// Clean only this specific profile file instead of scanning all standard profiles.
+        #[arg(long, value_name = "PATH")]
+        profile: Option<PathBuf>,
+    },
+    /// Show which shell profiles have the `pvault` PATH hook installed.
+    Status {
+        /// Inspect only this specific profile file.
+        #[arg(long, value_name = "PATH")]
+        profile: Option<PathBuf>,
+    },
+}
+
+/// Arguments for `pvault uninstall`.
+#[derive(Debug, clap::Args)]
+pub struct UninstallArgs {
+    /// Also delete `vault.pv`, `vault.pub`, `signer.ppk`, `policy.toml`,
+    /// `policy.toml.sig`, `audit.log*` and sealed `inbox/*.pnai` files.
+    #[arg(long)]
+    pub purge_vault: bool,
+    /// Skip the interactive `/dev/tty` confirmation prompt for `--purge-vault`.
+    #[arg(long, requires = "purge_vault")]
+    pub yes: bool,
 }
 
 /// Arguments for `pvault policy-client`.
@@ -1420,5 +1467,45 @@ mod tests {
             );
         }
         assert!(parse(&["pvault", "ctl-client", "extra"]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_shell_hook_uninstall_and_validation_rules() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args).map(|c| c.command);
+        assert!(matches!(
+            parse(&["pvault", "shell-hook", "install"]).unwrap(),
+            Command::ShellHook {
+                cmd: ShellHookCmd::Install { profile: None }
+            }
+        ));
+        assert!(matches!(
+            parse(&["pvault", "shell-hook", "remove", "--profile", "/tmp/p"]).unwrap(),
+            Command::ShellHook {
+                cmd: ShellHookCmd::Remove { profile: Some(_) }
+            }
+        ));
+        assert!(matches!(
+            parse(&["pvault", "shell-hook", "status"]).unwrap(),
+            Command::ShellHook {
+                cmd: ShellHookCmd::Status { profile: None }
+            }
+        ));
+        let Command::Uninstall(u) = parse(&["pvault", "uninstall"]).unwrap() else {
+            panic!("expected uninstall")
+        };
+        assert!(!u.purge_vault && !u.yes);
+        let Command::Uninstall(u) =
+            parse(&["pvault", "uninstall", "--purge-vault", "--yes"]).unwrap()
+        else {
+            panic!("expected uninstall")
+        };
+        assert!(u.purge_vault && u.yes);
+        // `--yes` requires `--purge-vault`.
+        assert!(parse(&["pvault", "uninstall", "--yes"]).is_err());
+        assert!(matches!(
+            parse(&["pvault", "validation-rules"]).unwrap(),
+            Command::ValidationRules
+        ));
+        assert!(parse(&["pvault", "validation-rules", "extra"]).is_err());
     }
 }

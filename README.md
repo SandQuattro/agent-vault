@@ -39,11 +39,13 @@ cargo build --release -p pentimento-agent-vault
 # 2. Initialize ~/.pvault (prompts for master password on /dev/tty)
 ./target/release/pentimento-agent-vault init
 export PATH="$HOME/.pvault/bin:$PATH"
+# Optional: persist ~/.pvault/bin on PATH in your shell profiles (symlink-safe, removable via `pvault shell-hook remove`)
+pvault shell-hook install
 
 # 3. Unlock the vault (auto-starts pvaultd; default TTL 8h)
 pvault unlock --ttl 4h
 
-# 4. Run 19 security & hygiene checks
+# 4. Run 20 security & hygiene checks
 pvault doctor
 
 # 5. Store a secret (hidden TTY prompt, or pipe with --stdin)

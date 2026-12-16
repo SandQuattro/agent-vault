@@ -44,7 +44,7 @@ pub const SCOPE_PROJECT_PREFIX: &str = "project:";
 /// Maximum encoded scope length accepted by the decoder.
 const MAX_SCOPE_LEN: usize = 4096;
 /// Maximum secret name length (regex `^[a-z0-9][a-z0-9._-]{0,63}$`).
-const MAX_NAME_LEN: usize = 64;
+pub const MAX_NAME_LEN: usize = 64;
 /// Fixed header: version, flags, last_write_unix, signer_seed, audit_mac_key.
 const HEADER_LEN: usize = 1 + 1 + 8 + 32 + 32;
 /// Smallest possible encoded counter (empty scope).

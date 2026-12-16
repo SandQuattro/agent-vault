@@ -33,9 +33,12 @@ pub mod commands {
     pub mod policy_edit;
     pub mod restore;
     pub mod secret;
+    pub mod shell_hook;
     pub mod shims;
     pub mod tool;
+    pub mod uninstall;
     pub mod unlock;
+    pub mod validation;
     pub mod watch;
 }
 pub mod ctl {
@@ -168,6 +171,16 @@ pub fn run(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                     }
                 };
             }
+            if matches!(cli.command, cli::Command::ValidationRules) {
+                // Needs no `HOME`, vault, daemon or network.
+                return match commands::validation::run() {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(err) => {
+                        eprintln!("pvault: {}: {}", err.code.as_str(), err.message);
+                        ExitCode::from(1)
+                    }
+                };
+            }
             if let cli::Command::PolicyClient(a) = &cli.command {
                 // With `--ssh` it needs no local `HOME` or vault.
                 if a.ssh.is_some() {
@@ -249,6 +262,8 @@ pub fn run(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                         Err(e) => Err(e),
                     }
                 }
+                cli::Command::ShellHook { cmd } => commands::shell_hook::run(&paths, cmd),
+                cli::Command::Uninstall(a) => commands::uninstall::run(&paths, a),
                 // Dispatched before path resolution above.
                 cli::Command::Shim(_) => Err(PvError::new(ErrorCode::Usage, "shim not dispatched")),
                 cli::Command::Doctor => {
@@ -268,6 +283,10 @@ pub fn run(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                 cli::Command::PolicyCheck => Err(PvError::new(
                     ErrorCode::Usage,
                     "policy-check not dispatched",
+                )),
+                cli::Command::ValidationRules => Err(PvError::new(
+                    ErrorCode::Usage,
+                    "validation-rules not dispatched",
                 )),
             });
             match result {

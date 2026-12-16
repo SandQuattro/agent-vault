@@ -340,6 +340,7 @@ final class AppModel: ObservableObject {
     }
 
     func startup() {
+        ValidationRulesStore.shared.refreshFromBundledHelper()
         notifications.requestPermission()
         notifications.refreshStatus()
         loadKeyAndStartEngine(userInteractionAllowed: false, openOnboardingIfNew: true)

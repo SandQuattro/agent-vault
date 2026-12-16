@@ -18,6 +18,7 @@ use pentimento_core::{decode_signing_public_key_armored, format_fingerprint};
 use rustix::fs::Access;
 
 use crate::audit::{list_audit_files, AuditEvent};
+use crate::commands::shell_hook::{all_possible_profiles, inspect_profile_hook, HookState};
 use crate::commands::tool::check_libpq_version;
 use crate::daemon::exec::child_path_var;
 use crate::ipc::proto::{ClientMsg, DaemonMsg, StatusInfo};
@@ -132,6 +133,7 @@ pub fn collect_checks(ctx: &DoctorContext) -> Vec<Check> {
         check_project_manifests(ctx),
         check_audit_generation(&ctx.paths),
         check_approvers(ctx),
+        check_shell_hook(ctx),
     ]
 }
 
@@ -471,6 +473,53 @@ fn check_shims_on_path(ctx: &DoctorContext) -> Check {
             ),
         )
     }
+}
+
+fn check_shell_hook(ctx: &DoctorContext) -> Check {
+    const NAME: &str = "shell_hook";
+    let bin = ctx.paths.bin_dir();
+    let on_path = ctx
+        .env_path
+        .as_deref()
+        .is_some_and(|p| p.split(':').any(|d| Path::new(d) == bin));
+
+    let mut installed = Vec::new();
+    let mut malformed = Vec::new();
+    for profile in all_possible_profiles(&ctx.paths.user_home()) {
+        match inspect_profile_hook(&profile) {
+            HookState::Installed => installed.push(show(&profile)),
+            HookState::Absent => {}
+            HookState::Malformed(why) => {
+                malformed.push(format!("{} ({})", show(&profile), esc(&why)))
+            }
+        }
+    }
+
+    if !malformed.is_empty() {
+        return check(
+            CheckLevel::Warn,
+            NAME,
+            format!("malformed shell hook: {}", join(malformed)),
+        );
+    }
+    if !installed.is_empty() {
+        return check(
+            CheckLevel::Ok,
+            NAME,
+            format!("installed in {}", installed.join(", ")),
+        );
+    }
+    if on_path {
+        return check(CheckLevel::Ok, NAME, format!("{} is on PATH", show(&bin)));
+    }
+    check(
+        CheckLevel::Warn,
+        NAME,
+        format!(
+            "{} is not on PATH and no shell hook is installed (run `pvault shell-hook install`)",
+            show(&bin)
+        ),
+    )
 }
 
 fn with_policy(
@@ -1575,6 +1624,7 @@ mod tests {
                 "project_manifests",
                 "audit_generation",
                 "approvers",
+                "shell_hook",
             ]
         );
         let c = find(&collect_checks(&ctx), "project_manifests").clone();

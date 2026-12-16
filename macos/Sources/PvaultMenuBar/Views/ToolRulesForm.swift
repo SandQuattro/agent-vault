@@ -1,9 +1,11 @@
+import AppKit
 import SwiftUI
 
 // MARK: - Form checks (early feedback only; `pvaultd` is authoritative)
 
 enum PolicyFormChecks {
     static let envNameRule = "Env names must match ^[A-Za-z_][A-Za-z0-9_]{0,127}$"
+    static let forbiddenEnvRule = "This environment variable is blocked by pvault's security policy"
     static let secretNameRule = "Secret names must match ^[a-z0-9][a-z0-9._-]{0,63}$"
 
     /// Tokens are non-empty and NUL-free.
@@ -52,27 +54,129 @@ enum PolicyFormChecks {
     }
 
     /// `^[A-Za-z_][A-Za-z0-9_]{0,127}$`.
-    static func isValidEnvName(_ name: String) -> Bool {
+    static func isValidEnvName(
+        _ name: String,
+        rules: CanonicalValidationRules = .fallback
+    ) -> Bool {
         let bytes = Array(name.utf8)
-        guard let first = bytes.first, bytes.count <= 128 else { return false }
+        guard let first = bytes.first, bytes.count <= rules.envNameMaxLen else { return false }
         guard isASCIIAlpha(first) || first == UInt8(ascii: "_") else { return false }
         return bytes.dropFirst().allSatisfy { b in
             isASCIIAlpha(b) || isASCIIDigit(b) || b == UInt8(ascii: "_")
         }
     }
 
-    static func envNameError(_ name: String) -> String? {
-        isValidEnvName(name) ? nil : envNameRule
+    static func envNameError(
+        _ name: String,
+        rules: CanonicalValidationRules = .fallback,
+        allowlist: [String] = []
+    ) -> String? {
+        if !isValidEnvName(name, rules: rules) {
+            return envNameRule
+        }
+        if rules.isForbiddenEnvName(name, allowlist: allowlist) {
+            return forbiddenEnvRule
+        }
+        return nil
     }
 
     /// `validate_secret_name`: `^[a-z0-9][a-z0-9._-]{0,63}$`.
-    static func isValidSecretName(_ name: String) -> Bool {
+    static func isValidSecretName(
+        _ name: String,
+        rules: CanonicalValidationRules = .fallback
+    ) -> Bool {
         let bytes = Array(name.utf8)
-        guard let first = bytes.first, bytes.count <= 64 else { return false }
+        guard let first = bytes.first, bytes.count <= rules.secretNameMaxLen else { return false }
         guard isLowerAlnum(first) else { return false }
         return bytes.dropFirst().allSatisfy { b in
             isLowerAlnum(b) || b == UInt8(ascii: ".") || b == UInt8(ascii: "_") || b == UInt8(ascii: "-")
         }
+    }
+
+    /// Suggests a valid secret name for 1-click normalization (e.g. `"GitHub Token"` -> `"github-token"`).
+    static func suggestSecretName(
+        _ raw: String,
+        rules: CanonicalValidationRules = .fallback
+    ) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var out: [UInt8] = []
+        var pendingDash = false
+        for byte in trimmed.utf8 {
+            if isASCIIWhitespace(byte) || byte == UInt8(ascii: "/") {
+                if !out.isEmpty {
+                    pendingDash = true
+                }
+                continue
+            }
+            let lower = (byte >= UInt8(ascii: "A") && byte <= UInt8(ascii: "Z")) ? (byte + 32) : byte
+            let allowed = isLowerAlnum(lower)
+                || lower == UInt8(ascii: ".")
+                || lower == UInt8(ascii: "_")
+                || lower == UInt8(ascii: "-")
+            guard allowed else { continue }
+            if out.isEmpty && !isLowerAlnum(lower) {
+                continue
+            }
+            if pendingDash {
+                if out.last != UInt8(ascii: "-") {
+                    out.append(UInt8(ascii: "-"))
+                }
+                pendingDash = false
+            }
+            out.append(lower)
+        }
+        if out.count > rules.secretNameMaxLen {
+            out = Array(out.prefix(rules.secretNameMaxLen))
+        }
+        let candidate = String(decoding: out, as: UTF8.self)
+        guard !candidate.isEmpty, candidate != raw, isValidSecretName(candidate, rules: rules) else {
+            return nil
+        }
+        return candidate
+    }
+
+    /// Suggests a valid env var name for 1-click normalization (e.g. `"api-key"` -> `"API_KEY"`).
+    static func suggestEnvName(
+        _ raw: String,
+        rules: CanonicalValidationRules = .fallback
+    ) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var out: [UInt8] = []
+        var pendingUnderscore = false
+        for byte in trimmed.utf8 {
+            if isASCIIWhitespace(byte) || byte == UInt8(ascii: "-") {
+                if !out.isEmpty {
+                    pendingUnderscore = true
+                }
+                continue
+            }
+            let upper = (byte >= UInt8(ascii: "a") && byte <= UInt8(ascii: "z")) ? (byte - 32) : byte
+            let allowed = isASCIIAlpha(upper) || isASCIIDigit(upper) || upper == UInt8(ascii: "_")
+            guard allowed else { continue }
+            if pendingUnderscore {
+                if out.last != UInt8(ascii: "_") {
+                    out.append(UInt8(ascii: "_"))
+                }
+                pendingUnderscore = false
+            }
+            if out.isEmpty && upper == UInt8(ascii: "_") {
+                out.append(upper)
+            } else if out == [UInt8(ascii: "_")] && upper == UInt8(ascii: "_") {
+                continue
+            } else {
+                out.append(upper)
+            }
+        }
+        if out.count > rules.envNameMaxLen {
+            out = Array(out.prefix(rules.envNameMaxLen))
+        }
+        let candidate = String(decoding: out, as: UTF8.self)
+        guard !candidate.isEmpty, candidate != raw, isValidEnvName(candidate, rules: rules) else {
+            return nil
+        }
+        return candidate
     }
 
     /// Absolute, NUL-free, without `.` / `..` components.
@@ -662,12 +766,27 @@ struct EnvValueWarnings: View {
     let payload: String
     let secrets: [String]
     let secretsTruncated: Bool
+    var validationRules: CanonicalValidationRules = .fallback
+    var onFixSecret: ((String) -> Void)? = nil
 
     var body: some View {
         switch kind {
         case .some(.secret):
-            if !PolicyFormChecks.isValidSecretName(payload) {
-                FormWarning(message: PolicyFormChecks.secretNameRule)
+            if !PolicyFormChecks.isValidSecretName(payload, rules: validationRules) {
+                HStack(spacing: 6) {
+                    FormWarning(message: PolicyFormChecks.secretNameRule)
+                    if let onFixSecret,
+                       let suggestion = PolicyFormChecks.suggestSecretName(payload, rules: validationRules)
+                    {
+                        Button {
+                            onFixSecret(suggestion)
+                        } label: {
+                            Text(verbatim: "Use \(suggestion)")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
             } else if !secrets.contains(payload) {
                 FormWarning(
                     message: "exec will fail with `secret_missing` until the secret exists"
@@ -690,6 +809,9 @@ struct EnvRowEditor: View {
     @Binding var value: String
     let secrets: [String]
     let secretsTruncated: Bool
+    var validationRules: CanonicalValidationRules = .fallback
+    var envAllowlist: [String] = []
+    var onCopySecretRef: ((String) -> Void)? = nil
     let onRemove: () -> Void
 
     var body: some View {
@@ -723,20 +845,39 @@ struct EnvRowEditor: View {
 
                 Spacer(minLength: 4)
 
+                if let parsed,
+                   parsed.kind == .secret,
+                   PolicyFormChecks.isValidSecretName(parsed.payload, rules: validationRules),
+                   let onCopySecretRef
+                {
+                    let ref = EnvValueSpelling.make(.secret, parsed.payload)
+                    Button {
+                        onCopySecretRef(ref)
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Copy \(ref) (reference only, never the secret value)")
+                }
+
                 Button(action: onRemove) {
                     Image(systemName: "minus.circle")
                 }
                 .buttonStyle(.borderless)
                 .help("Remove")
             }
-            if !PolicyFormChecks.isValidEnvName(name) {
-                FormWarning(message: PolicyFormChecks.envNameRule)
+            if let envErr = PolicyFormChecks.envNameError(name, rules: validationRules, allowlist: envAllowlist) {
+                FormWarning(message: envErr)
             }
             EnvValueWarnings(
                 kind: parsed?.kind,
                 payload: parsed?.payload ?? "",
                 secrets: secrets,
-                secretsTruncated: secretsTruncated
+                secretsTruncated: secretsTruncated,
+                validationRules: validationRules,
+                onFixSecret: parsed?.kind == .secret ? { fixed in
+                    value = EnvValueSpelling.make(.secret, fixed)
+                } : nil
             )
         }
     }
@@ -765,6 +906,9 @@ struct EnvTableEditor: View {
     @Binding var env: [String: String]
     let secrets: [String]
     let secretsTruncated: Bool
+    var validationRules: CanonicalValidationRules = .fallback
+    var envAllowlist: [String] = []
+    var onCopySecretRef: ((String) -> Void)? = nil
 
     @State private var newName = ""
     @State private var newKind: EnvValueKind = .secret
@@ -793,6 +937,9 @@ struct EnvTableEditor: View {
                     value: valueBinding(for: name),
                     secrets: secrets,
                     secretsTruncated: secretsTruncated,
+                    validationRules: validationRules,
+                    envAllowlist: envAllowlist,
+                    onCopySecretRef: onCopySecretRef,
                     onRemove: { _ = env.removeValue(forKey: name) }
                 )
             }
@@ -822,28 +969,56 @@ struct EnvTableEditor: View {
                     .disabled(addProblem != nil)
             }
             if !newName.isEmpty, let problem = addProblem {
-                FormWarning(message: problem)
+                HStack(spacing: 6) {
+                    FormWarning(message: problem)
+                    if !PolicyFormChecks.isValidEnvName(newName, rules: validationRules),
+                       let suggestedEnv = PolicyFormChecks.suggestEnvName(newName, rules: validationRules)
+                    {
+                        Button {
+                            newName = suggestedEnv
+                        } label: {
+                            Text(verbatim: "Use \(suggestedEnv)")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    } else if newKind == .secret,
+                              !PolicyFormChecks.isValidSecretName(newSecret, rules: validationRules),
+                              let suggestedSecret = PolicyFormChecks.suggestSecretName(newSecret, rules: validationRules)
+                    {
+                        Button {
+                            newSecret = suggestedSecret
+                        } label: {
+                            Text(verbatim: "Use \(suggestedSecret)")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
             } else if !newName.isEmpty {
                 EnvValueWarnings(
                     kind: newKind,
                     payload: newKind == .secret ? newSecret : newLiteral,
                     secrets: secrets,
-                    secretsTruncated: secretsTruncated
+                    secretsTruncated: secretsTruncated,
+                    validationRules: validationRules,
+                    onFixSecret: newKind == .secret ? { fixed in
+                        newSecret = fixed
+                    } : nil
                 )
             }
         }
     }
 
     private var addProblem: String? {
-        if !PolicyFormChecks.isValidEnvName(newName) {
-            return PolicyFormChecks.envNameRule
+        if let envErr = PolicyFormChecks.envNameError(newName, rules: validationRules, allowlist: envAllowlist) {
+            return envErr
         }
         if env[newName] != nil {
             return "This variable already has an entry"
         }
         switch newKind {
         case .secret:
-            return PolicyFormChecks.isValidSecretName(newSecret) ? nil : PolicyFormChecks.secretNameRule
+            return PolicyFormChecks.isValidSecretName(newSecret, rules: validationRules) ? nil : PolicyFormChecks.secretNameRule
         case .literal:
             return newLiteral.utf8.contains(0) ? "Values must not contain NUL" : nil
         }
@@ -1056,6 +1231,10 @@ struct ToolRulesForm: View {
     let isEditable: Bool
     /// Receives escaped notices.
     let onNotice: (String) -> Void
+
+    private var validationRules: CanonicalValidationRules {
+        ValidationRulesStore.shared.rules
+    }
 
     private var presetName: String? {
         tool.fixed.preset
@@ -1303,11 +1482,29 @@ struct ToolRulesForm: View {
                 help: "Variables passed through from the agent's environment.",
                 tokens: $rules.passEnv,
                 placeholder: "NAME",
-                validate: PolicyFormChecks.envNameError
+                validate: { PolicyFormChecks.envNameError($0, rules: validationRules) }
             )
-            EnvTableEditor(env: $rules.env, secrets: secrets, secretsTruncated: secretsTruncated)
+            EnvTableEditor(
+                env: $rules.env,
+                secrets: secrets,
+                secretsTruncated: secretsTruncated,
+                validationRules: validationRules,
+                envAllowlist: preset?.envAllowlist ?? [],
+                onCopySecretRef: copySecretReference
+            )
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func copySecretReference(_ ref: String) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        let ok = pb.setString(ref, forType: .string)
+        if ok {
+            onNotice("Copied " + DisplayEscaping.visible(ref))
+        } else {
+            onNotice("Could not copy to clipboard")
+        }
     }
 
     private var forceStdinFalse: Bool {

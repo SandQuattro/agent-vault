@@ -139,10 +139,51 @@ struct OnboardingView: View {
                                 .font(.caption)
                                 .foregroundStyle(.red)
                         }
+
+                        Divider()
+
+                        Text("Quick Host Commands")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+
+                        quickCopyRow(
+                            title: "Add ~/.pvault/bin to PATH",
+                            command: "pvault shell-hook install",
+                            copiedLabel: "Copied shell-hook command"
+                        )
+                        quickCopyRow(
+                            title: "Launch agent with shims",
+                            command: "pvault agent-launch -- claude",
+                            copiedLabel: "Copied agent-launch command"
+                        )
                     }
                 }
             }
             .padding(12)
         }
+    }
+
+    @ViewBuilder
+    private func quickCopyRow(title: String, command: String, copiedLabel: String) -> some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: title)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text(verbatim: command)
+                    .font(.system(size: 11, design: .monospaced))
+                    .textSelection(.enabled)
+                    .lineLimit(1)
+            }
+            Spacer()
+            Button("Copy") {
+                model.copyToPasteboard(command, label: copiedLabel)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+        }
+        .padding(6)
+        .background(Color(nsColor: .textBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
     }
 }

@@ -5,14 +5,14 @@
 
 ---
 
-## Быстрые победы (реализуются в первую очередь)
+## Быстрые победы (реализовано ✅)
 
-### Этап 1. Усиление блоклиста опасных `env`-переменных
+### Этап 1. Усиление блоклиста опасных `env`-переменных — ✅ done (`e44ac48`)
 - Расширить `FORBIDDEN_ENV_PATTERNS` в `vault/src/policy/presets.rs` shell-опасными и config-redirect переменными:
   - `IFS`, `BASH_FUNC_*`, `BASHOPTS`, `SHELLOPTS`, `PROMPT_COMMAND`, `PS4`, `CDPATH`, `FPATH`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`.
 - Покрыть unit-тестами (включая регистронезависимые совпадения).
 
-### Этап 2. Чистая установка и упаковка `PvaultMenuBar.app` (macOS)
+### Этап 2. Чистая установка и упаковка `PvaultMenuBar.app` (macOS) — ✅ done (`e44ac48`)
 - `macos/scripts/install-app.sh`:
   - Сборка через `build-app.sh` (с флагом `--skip-build` при необходимости).
   - Стейджинг в `/Applications/.PvaultMenuBar-staging.app` + smoke-тест `Contents/MacOS/pvault --version`.
@@ -22,7 +22,7 @@
 - `macos/scripts/package-dmg.sh`:
   - Сборка сжатого `.dmg` (`hdiutil create -format UDZO`) с симлинком на `/Applications`.
 
-### Этап 3. Защита жизненного цикла `PvaultMenuBar.app` и буфера обмена
+### Этап 3. Защита жизненного цикла `PvaultMenuBar.app` и буфера обмена — ✅ done (`e44ac48`)
 - **Детект эфемерного пути (`BundlePathGuard`)**:
   - Проверка `Bundle.main.bundlePath` на `/AppTranslocation/`, `/Volumes/`, `/tmp/`, `/private/tmp/`, `/var/tmp/`, `NSTemporaryDirectory()`, `/.build/`, `/macos/build/`.
   - Предупреждение в Settings и отказ включать `Launch at Login`, пока `.app` не перенесён в `/Applications`.
@@ -34,9 +34,9 @@
 
 ---
 
-## Среднесрочные улучшения (бэклог)
+## Среднесрочные улучшения (реализовано ✅)
 
-### Этап 4. Безопасная автонастройка `PATH` в shell-профилях (`pvault shell-hook`)
+### Этап 4. Безопасная автонастройка `PATH` в shell-профилях (`pvault shell-hook`) — ✅ done
 Опциональная CLI-команда `pvault shell-hook install | remove | status` (и диагностика в `pvault doctor`), чтобы не править `~/.zshenv` / `~/.profile` вручную:
 - Идемпотентный маркерный блок `# >>> pvault >>>` / `# <<< pvault <<<`, добавляющий `~/.pvault/bin` в `PATH`.
 - Защита от `set -x` / `set -v` (`case "$-" in *x*|*v*) ...`).
@@ -45,13 +45,11 @@
 - Отказ при повреждённых/несбалансированных маркерах; принудительные LF-переносы в управляемом блоке даже для CRLF-профилей.
 - Полное чистое удаление блока через `pvault shell-hook remove`.
 
-### Этап 5. Персистентный lock-файл и чистый `pvault uninstall`
-- Аудит файловых блокировок при мутациях/переинициализации `~/.pvault/`: держать lock-файл рядом с каталогом (sibling lock), если возможны гонки `flock` + `unlink`.
-- Команда `pvault uninstall`: остановка `pvaultd`, удаление shims и shell-хуков из Этапа 4, очистка runtime-сокетов.
-  - Файл `vault.pv` и резервные копии **не удалять** без явного `--purge-vault` + подтверждения на `/dev/tty`.
-  - Устойчивость к частичному сбою (фиксация незавершённого удаления для безопасного повтора).
+### Этап 5. Персистентный lock-файл и чистый `pvault uninstall` — ✅ done
+- Аудит блокировок: `pvaultd` использует `fcntl(F_SETLK)` на `run/pvaultd.pid` (связан с peer-PID проверкой `F_GETLK`, поэтому путь оставлен на месте); `pvault uninstall` сначала останавливает демон и проверяет `shim::daemon_lock_holder(paths) == None`, отказывая в удалении `run/`, если лок ещё держится.
+- Команда `pvault uninstall [--purge-vault] [--yes]`: остановка `pvaultd`, снятие shell-хуков, удаление только управляемых симлинков в `shims/` и `bin/`, очистка `run/`. Файлы хранилища (`vault.pv`, `policy.toml*`, `audit.log*`, `inbox/`) по умолчанию сохраняются и удаляются только с `--purge-vault` (с подтверждением на `/dev/tty`, либо `--yes`).
 
-### Этап 6. Единые правила валидации и 1-click копирование ссылок в `PvaultMenuBar.app`
+### Этап 6. Единые правила валидации и 1-click копирование ссылок в `PvaultMenuBar.app` — ✅ done
 - Экспортировать лимиты и regex-правила имён секретов из Rust-хелпера (`pvault`) в Swift, чтобы клиент и сервер не расходились.
 - 1-click кнопки копирования безопасных ссылок (`secret:<name>` в `ToolRulesForm`, готовая команда `pvault agent-launch -- ...` в Onboarding/Tools) — никогда не копируя сырые значения.
 - Валидатор имени секрета (`^[a-z0-9][a-z0-9._-]{0,63}$`) + **1-click нормализация** (например, `OPENAI_API_KEY` / `GitHub Token` → `openai-api-key` / `github-token`).
