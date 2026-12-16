@@ -59,7 +59,7 @@
 ## Крупная фича (реализовано ✅)
 
 ### Этап 7. Write-only окно «Secrets…» в `PvaultMenuBar.app` — ✅ done
-Реализовано по ревью-спеку [`plans/2026-12-16-mac-secrets-manager/spec.md`](../plans/2026-12-16-mac-secrets-manager/spec.md) (rev 4):
+Реализовано по ревью-спеку [`plans/done/2026-12-16-mac-secrets-manager/spec.md`](../plans/done/2026-12-16-mac-secrets-manager/spec.md) (rev 4):
 - **Постквантовое E2E-запечатывание (`PNAI` v2 + v1):** прямые записи (`secret_put` в режимах `create`/`rotate`) используют доменно-разделённый `PNAI` v2 (`CTX_CTL_SEAL`, AAD включает `mode_byte`), а дропы при заблокированном vault (`ctl_inbox_drop`) используют `PNAI` v1 с обязательным `--ek-pin`, дедупликацией и проверкой лимита (64).
 - **Сверка ревизий и защита от отката:** `inbox_accept` привязан к `expected_vault_generation` и `expected_dest` (`absent` или `present{updated_unix, rotations, tag}`), отлавливает дубли имён в батче (`ctl`-only, без поломки CLI) и помечает в UI `From this Mac` vs `External / unverified` и `Older than current`.
 - **Zeroing-пайплайн:** `ZeroizingBufReader<File>` поверх клонированного fd 0 + `sync_channel(8)` в `pvault ctl-client`; `NDJSONHelperProcess.writeSecretLine` через `swap` + `defer { zeroBytes }` в Swift; `PasteInterceptingSecureField` и защищённый `SecureMultilineField` (`allowsUndo = false`, блокировка copy/cut/drag/Services/Accessibility при маскировании).
