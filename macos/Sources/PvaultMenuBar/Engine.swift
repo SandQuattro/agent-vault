@@ -74,8 +74,8 @@ final class EngineController: ObservableObject {
             }
         }
 
-        let monitor = NetworkChangeMonitor { [weak self] in
-            self?.networkDidChange()
+        let monitor = NetworkChangeMonitor { [weak self] changes in
+            self?.networkDidChange(changes)
         }
         monitor.start()
         networkMonitor = monitor
@@ -275,12 +275,22 @@ final class EngineController: ObservableObject {
 
     /// This Mac's addresses changed (Wi-Fi switch, VPN up or down), so the route to
     /// the host may be different now. Ask the helper for a fresh ssh connection
-    /// instead of waiting for ssh keepalives to notice a dead link.
-    func networkDidChange() {
+    /// instead of waiting for ssh keepalives to notice a dead link. `changes` says
+    /// which addresses came or went; it goes to the diagnostic log with the time,
+    /// so a reconnect can be traced to its cause.
+    func networkDidChange(_ changes: String) {
         guard process?.isRunning == true else { return }
-        appendStderr("network changed; reconnecting")
+        let time = Self.clockFormatter.string(from: Date())
+        appendStderr("\(time) network changed (\(changes)); reconnecting")
         reconnect()
     }
+
+    private static let clockFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
 
     func clearPending() {
         pending.removeAll()

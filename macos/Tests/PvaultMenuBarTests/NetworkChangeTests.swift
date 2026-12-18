@@ -70,7 +70,7 @@ final class NetworkChangeTests: XCTestCase {
 
     private func makeDebouncer(
         _ scheduler: ManualScheduler,
-        onChange: @escaping @MainActor () -> Void
+        onChange: @escaping @MainActor (String) -> Void
     ) -> NetworkChangeDebouncer {
         NetworkChangeDebouncer(
             quietPeriod: 1.0,
@@ -146,12 +146,28 @@ final class NetworkChangeTests: XCTestCase {
         XCTAssertFalse(sig.ipv6Interfaces.contains("lo0"))
     }
 
+    func testDescribeChangesListsRemovedThenAdded() {
+        let after = NetworkSignature(addresses: [
+            addr("en0", "10.0.0.7"),
+            addr("en0", "2001:db8::1111", family: .ipv6),
+        ])
+
+        XCTAssertEqual(
+            after.describeChanges(from: wifiAndVPN),
+            "-en0 192.168.1.34, -utun4 100.106.228.126, +en0 10.0.0.7, +en0 ipv6"
+        )
+    }
+
+    func testDescribeChangesIsEmptyForEqualSignatures() {
+        XCTAssertEqual(wifi.describeChanges(from: wifi), "")
+    }
+
     // MARK: - Debouncer
 
     func testFirstSignatureIsBaselineAndFiresNothing() {
         let scheduler = ManualScheduler()
         var fired = 0
-        let debouncer = makeDebouncer(scheduler) { fired += 1 }
+        let debouncer = makeDebouncer(scheduler) { _ in fired += 1 }
 
         debouncer.observe(wifi)
         scheduler.fire()
@@ -163,7 +179,7 @@ final class NetworkChangeTests: XCTestCase {
     func testEqualSignatureFiresNothing() {
         let scheduler = ManualScheduler()
         var fired = 0
-        let debouncer = makeDebouncer(scheduler) { fired += 1 }
+        let debouncer = makeDebouncer(scheduler) { _ in fired += 1 }
 
         debouncer.observe(wifi)
         debouncer.observe(wifi)
@@ -176,7 +192,7 @@ final class NetworkChangeTests: XCTestCase {
     func testChangeFiresOnceAfterQuietPeriod() {
         let scheduler = ManualScheduler()
         var fired = 0
-        let debouncer = makeDebouncer(scheduler) { fired += 1 }
+        let debouncer = makeDebouncer(scheduler) { _ in fired += 1 }
 
         debouncer.observe(wifiAndVPN)
         debouncer.observe(wifi)
@@ -194,7 +210,7 @@ final class NetworkChangeTests: XCTestCase {
     func testBurstOfChangesFiresOnce() {
         let scheduler = ManualScheduler()
         var fired = 0
-        let debouncer = makeDebouncer(scheduler) { fired += 1 }
+        let debouncer = makeDebouncer(scheduler) { _ in fired += 1 }
 
         debouncer.observe(wifiAndVPN)
         debouncer.observe(wifi)
@@ -210,7 +226,7 @@ final class NetworkChangeTests: XCTestCase {
     func testFlapBackToBaselineStillFires() {
         let scheduler = ManualScheduler()
         var fired = 0
-        let debouncer = makeDebouncer(scheduler) { fired += 1 }
+        let debouncer = makeDebouncer(scheduler) { _ in fired += 1 }
 
         debouncer.observe(wifi)
         debouncer.observe(otherWifi)
@@ -223,7 +239,7 @@ final class NetworkChangeTests: XCTestCase {
     func testNoNetworkFiresNothing() {
         let scheduler = ManualScheduler()
         var fired = 0
-        let debouncer = makeDebouncer(scheduler) { fired += 1 }
+        let debouncer = makeDebouncer(scheduler) { _ in fired += 1 }
 
         debouncer.observe(wifi)
         debouncer.observe(noNetwork)
@@ -235,7 +251,7 @@ final class NetworkChangeTests: XCTestCase {
     func testReturnFromNoNetworkFires() {
         let scheduler = ManualScheduler()
         var fired = 0
-        let debouncer = makeDebouncer(scheduler) { fired += 1 }
+        let debouncer = makeDebouncer(scheduler) { _ in fired += 1 }
 
         debouncer.observe(wifi)
         debouncer.observe(noNetwork)
@@ -246,11 +262,54 @@ final class NetworkChangeTests: XCTestCase {
         XCTAssertEqual(fired, 1)
     }
 
+    func testChangeReportsWhatChanged() {
+        let scheduler = ManualScheduler()
+        var reports: [String] = []
+        let debouncer = makeDebouncer(scheduler) { reports.append($0) }
+
+        debouncer.observe(wifiAndVPN)
+        debouncer.observe(wifi)
+        scheduler.fire()
+
+        XCTAssertEqual(reports, ["-utun4 100.106.228.126"])
+    }
+
+    func testBurstReportsNetChangeSinceLastReport() {
+        let scheduler = ManualScheduler()
+        var reports: [String] = []
+        let debouncer = makeDebouncer(scheduler) { reports.append($0) }
+
+        debouncer.observe(wifiAndVPN)
+        debouncer.observe(wifi)
+        debouncer.observe(otherWifi)
+        scheduler.fire()
+        debouncer.observe(wifi)
+        scheduler.fire()
+
+        XCTAssertEqual(reports, [
+            "-en0 192.168.1.34, -utun4 100.106.228.126, +en0 10.0.0.7",
+            "-en0 10.0.0.7, +en0 192.168.1.34",
+        ])
+    }
+
+    func testFlapBackReportsThatNothingChangedOverall() {
+        let scheduler = ManualScheduler()
+        var reports: [String] = []
+        let debouncer = makeDebouncer(scheduler) { reports.append($0) }
+
+        debouncer.observe(wifi)
+        debouncer.observe(otherWifi)
+        debouncer.observe(wifi)
+        scheduler.fire()
+
+        XCTAssertEqual(reports, ["addresses changed and changed back"])
+    }
+
     func testDefaultSchedulerFiresOnMainQueueAfterQuietPeriod() {
         let done = expectation(description: "change reported")
         let debouncer = NetworkChangeDebouncer(
             quietPeriod: 0.05,
-            onChange: {
+            onChange: { _ in
                 XCTAssertTrue(Thread.isMainThread)
                 done.fulfill()
             }
@@ -270,7 +329,7 @@ final class NetworkChangeTests: XCTestCase {
     func testNetworkChangeWithoutRunningHelperDoesNothing() {
         let engine = EngineController()
 
-        engine.networkDidChange()
+        engine.networkDidChange("-utun4 100.106.228.126")
 
         XCTAssertTrue(engine.stderrTail.isEmpty)
     }

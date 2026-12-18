@@ -48,6 +48,17 @@ struct NetworkSignature: Equatable {
         ipv6Interfaces = v6
     }
 
+    /// What differs from `old`, removed entries first, for the diagnostic log:
+    /// `-utun4 100.106.228.126, +en0 10.0.0.7, +en0 ipv6`. Empty when equal.
+    func describeChanges(from old: NetworkSignature) -> String {
+        var parts: [String] = []
+        parts += old.ipv4.subtracting(ipv4).sorted().map { "-\($0)" }
+        parts += old.ipv6Interfaces.subtracting(ipv6Interfaces).sorted().map { "-\($0) ipv6" }
+        parts += ipv4.subtracting(old.ipv4).sorted().map { "+\($0)" }
+        parts += ipv6Interfaces.subtracting(old.ipv6Interfaces).sorted().map { "+\($0) ipv6" }
+        return parts.joined(separator: ", ")
+    }
+
     /// `fe80::/10`.
     private static func isLinkLocalIPv6(_ address: String) -> Bool {
         let lower = address.lowercased()
@@ -115,9 +126,12 @@ struct NetworkSignature: Equatable {
 ///
 /// The first signature is the baseline. A different one starts (or restarts) a
 /// quiet period; when it ends, `onChange` runs once, unless there is no network
-/// left to connect over.
+/// left to connect over. `onChange` gets what changed since the last report.
 @MainActor
 final class NetworkChangeDebouncer {
+    /// Reported when the addresses moved and came back within one quiet period.
+    static let flapDescription = "addresses changed and changed back"
+
     typealias Cancel = @MainActor () -> Void
     /// Runs `work` on the main actor after `delay` seconds; the result cancels it.
     typealias Scheduler = @MainActor (
@@ -127,14 +141,17 @@ final class NetworkChangeDebouncer {
 
     private let quietPeriod: TimeInterval
     private let schedule: Scheduler
-    private let onChange: @MainActor () -> Void
+    private let onChange: @MainActor (String) -> Void
+    /// The latest signature seen.
     private var last: NetworkSignature?
+    /// The signature as of the baseline or the last report.
+    private var reported: NetworkSignature?
     private var cancelPending: Cancel?
 
     init(
         quietPeriod: TimeInterval = 1.0,
         schedule: Scheduler? = nil,
-        onChange: @escaping @MainActor () -> Void
+        onChange: @escaping @MainActor (String) -> Void
     ) {
         self.quietPeriod = quietPeriod
         self.schedule = schedule ?? Self.mainQueueScheduler
@@ -144,6 +161,7 @@ final class NetworkChangeDebouncer {
     func observe(_ signature: NetworkSignature) {
         guard let previous = last else {
             last = signature
+            reported = signature
             return
         }
         guard signature != previous else { return }
@@ -154,7 +172,9 @@ final class NetworkChangeDebouncer {
             guard let self else { return }
             self.cancelPending = nil
             guard let latest = self.last, !latest.isEmpty else { return }
-            self.onChange()
+            let changes = latest.describeChanges(from: self.reported ?? latest)
+            self.reported = latest
+            self.onChange(changes.isEmpty ? NetworkChangeDebouncer.flapDescription : changes)
         }
     }
 
@@ -213,7 +233,8 @@ final class NetworkChangeMonitor {
     private let debouncer: NetworkChangeDebouncer
     private var watcher: RouteChangeWatcher?
 
-    init(onChange: @escaping @MainActor () -> Void) {
+    /// `onChange` gets what changed, as `NetworkSignature.describeChanges` writes it.
+    init(onChange: @escaping @MainActor (String) -> Void) {
         debouncer = NetworkChangeDebouncer(onChange: onChange)
     }
 
