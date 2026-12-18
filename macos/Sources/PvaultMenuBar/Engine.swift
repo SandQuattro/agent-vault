@@ -53,6 +53,7 @@ final class EngineController: ObservableObject {
     private var restartTask: Task<Void, Never>?
     private var notifiedIds: Set<String> = []
     private var wakeObserverBox: NotificationObserverBox?
+    private var networkMonitor: NetworkChangeMonitor?
 
     private let ioQueue = DispatchQueue(
         label: "com.pentimento.pvault-mac.engine-io",
@@ -72,6 +73,12 @@ final class EngineController: ObservableObject {
                 }
             }
         }
+
+        let monitor = NetworkChangeMonitor { [weak self] in
+            self?.networkDidChange()
+        }
+        monitor.start()
+        networkMonitor = monitor
     }
 
     var isProcessRunning: Bool {
@@ -264,6 +271,15 @@ final class EngineController: ObservableObject {
     func reconnect() {
         guard process?.isRunning == true else { return }
         send(.reconnect)
+    }
+
+    /// This Mac's addresses changed (Wi-Fi switch, VPN up or down), so the route to
+    /// the host may be different now. Ask the helper for a fresh ssh connection
+    /// instead of waiting for ssh keepalives to notice a dead link.
+    func networkDidChange() {
+        guard process?.isRunning == true else { return }
+        appendStderr("network changed; reconnecting")
+        reconnect()
     }
 
     func clearPending() {
