@@ -273,6 +273,20 @@ bash macos/scripts/install-app.sh
 open /Applications/PvaultMenuBar.app
 ```
 
+**Signed release for other Macs.** `release-mac.sh` builds the app with a "Developer ID Application" certificate (hardened runtime, secure timestamp), notarizes and staples the app, then packages, signs, notarizes and staples the DMG. It fails unless Gatekeeper accepts both as "Notarized Developer ID". Before the first run, store notarization credentials in the Keychain once (the command prompts for an app-specific password from account.apple.com):
+
+```bash
+xcrun notarytool store-credentials pvault-notary --apple-id <Apple ID> --team-id <Team ID>
+
+# SIGN_IDENTITY defaults to the only Developer ID Application identity in the
+# keychain; NOTARY_PROFILE defaults to pvault-notary.
+bash macos/scripts/release-mac.sh
+# → macos/build/PvaultMenuBar-<version>-macos.dmg and .dmg.sha256
+# --skip-notarize: sign only (Gatekeeper on other Macs then blocks the app)
+```
+
+The build is arm64 only. With a Developer ID signature the Keychain ties access to the team, not to each build: after you install the first Developer ID build, macOS asks for Keychain access once more ("Always Allow"), and later releases don't ask again.
+
 #### 2. Configure & register key
 
 1. On first launch the app generates a 32-byte seed in `login.keychain-db` (`com.pentimento.pvault-mac` / `approver-seed`) and opens **Onboarding** with its fingerprint, armored `.ppk`, and a ready-to-copy command.
@@ -300,7 +314,7 @@ EOF
 
 #### 4. Limitations
 
-- Built for self-signed / local use: no Apple Developer account, no notarization, and no App Sandbox (the app spawns `ssh` and reads `~/.ssh`).
+- No App Sandbox (the app spawns `ssh` and reads `~/.ssh`). Local builds are self-signed or ad hoc and not notarized; only `release-mac.sh` builds are Developer ID signed and notarized.
 - The approver seed lives only in the file-based login Keychain (not iCloud / Data Protection Keychain).
 - While explicit seed and init-line byte buffers are overwritten with zeros (`memset_s`), transient Swift `Data` / `[UInt8]` copies from Security APIs cannot be guaranteed wiped in memory.
 - Keeping the approver key on your Mac raises the bar against prompt-injected agents on the Linux host, but **Mode H is still not a hard boundary** against full same-UID compromise on the daemon host (see `pvault doctor`; Mode C is stronger but not an OS-level sandbox, see above).

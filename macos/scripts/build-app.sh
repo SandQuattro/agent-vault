@@ -33,9 +33,18 @@ else
     ID="-"
 fi
 
-echo "Signing ${APP_DIR} with identity: ${ID}"
-codesign --force --options runtime --timestamp=none --sign "$ID" "$APP_DIR/Contents/MacOS/pvault"
-codesign --force --options runtime --timestamp=none --sign "$ID" "$APP_DIR"
+# Developer ID signatures need Apple's secure timestamp, which notarization
+# requires. Self-signed and ad-hoc builds skip it (they work offline and the
+# timestamp server would not help them).
+TIMESTAMP="--timestamp=none"
+if [[ "$ID" != "-" ]] \
+    && security find-identity -v -p codesigning 2>/dev/null | grep -F -- "$ID" | grep -F '"Developer ID Application: ' >/dev/null; then
+    TIMESTAMP="--timestamp"
+fi
+
+echo "Signing ${APP_DIR} with identity: ${ID} (${TIMESTAMP})"
+codesign --force --options runtime "$TIMESTAMP" --sign "$ID" "$APP_DIR/Contents/MacOS/pvault"
+codesign --force --options runtime "$TIMESTAMP" --sign "$ID" "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
 
 echo "Built and verified ${APP_DIR}"
