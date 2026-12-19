@@ -18,6 +18,7 @@ for arg in "$@"; do
             echo "                       default: the only one in the keychain"
             echo "       NOTARY_PROFILE  notarytool keychain profile (default: pvault-notary),"
             echo "                       created once with: xcrun notarytool store-credentials"
+            echo "       NOTARY_TIMEOUT  how long to wait for each notarization (default: 2h)"
             exit 0
             ;;
         *)
@@ -31,6 +32,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO_ROOT"
 
 NOTARY_PROFILE="${NOTARY_PROFILE:-pvault-notary}"
+NOTARY_TIMEOUT="${NOTARY_TIMEOUT:-2h}"
 BUILD_APP="$REPO_ROOT/macos/build/PvaultMenuBar.app"
 
 die() {
@@ -92,16 +94,20 @@ json_field() {
 
 notarize() {
     local file="$1" out id status rc=0
-    echo "Submitting $(basename "$file") for notarization (profile: ${NOTARY_PROFILE}); this usually takes a few minutes..."
+    echo "Submitting $(basename "$file") for notarization (profile: ${NOTARY_PROFILE}, timeout: ${NOTARY_TIMEOUT}); this usually takes a few minutes..."
+    # notarytool prints some results (e.g. a timeout) as JSON on stderr.
     out="$(xcrun notarytool submit "$file" --keychain-profile "$NOTARY_PROFILE" \
-        --wait --timeout 45m --output-format json)" || rc=$?
+        --wait --timeout "$NOTARY_TIMEOUT" --output-format json 2>&1)" || rc=$?
     id="$(printf '%s' "$out" | json_field id)"
     status="$(printf '%s' "$out" | json_field status)"
     echo "Notarization ${id:-<no id>}: ${status:-<no status>}"
     if [[ "$status" != "Accepted" ]]; then
         printf '%s\n' "$out" >&2
-        if [[ -n "$id" ]]; then
+        if [[ -n "$id" && -n "$status" ]]; then
             xcrun notarytool log "$id" --keychain-profile "$NOTARY_PROFILE" >&2 || true
+        elif [[ -n "$id" ]]; then
+            echo "Apple is still processing ${id}. Wait for it, then re-run this script:" >&2
+            echo "  xcrun notarytool wait ${id} --keychain-profile ${NOTARY_PROFILE}" >&2
         fi
         die "notarization of $(basename "$file") failed (notarytool exit ${rc})"
     fi

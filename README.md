@@ -279,7 +279,8 @@ open /Applications/PvaultMenuBar.app
 xcrun notarytool store-credentials pvault-notary --apple-id <Apple ID> --team-id <Team ID>
 
 # SIGN_IDENTITY defaults to the only Developer ID Application identity in the
-# keychain; NOTARY_PROFILE defaults to pvault-notary.
+# keychain; NOTARY_PROFILE defaults to pvault-notary; NOTARY_TIMEOUT (default
+# 2h) limits each wait. The first notarizations for a new team can take hours.
 bash macos/scripts/release-mac.sh
 # → macos/build/PvaultMenuBar-<version>-macos.dmg and .dmg.sha256
 # --skip-notarize: sign only (Gatekeeper on other Macs then blocks the app)
