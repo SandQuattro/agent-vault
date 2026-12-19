@@ -136,9 +136,16 @@ codesign -dvv "$BUILD_APP" 2>&1 | grep -E '^(Identifier|Authority|TeamIdentifier
 # --- Notarize and staple the app ---------------------------------------------
 
 if [[ "$SKIP_NOTARIZE" -eq 0 ]]; then
-    ditto -c -k --keepParent "$BUILD_APP" "$WORK/PvaultMenuBar.zip"
-    notarize "$WORK/PvaultMenuBar.zip"
-    xcrun stapler staple "$BUILD_APP"
+    # Rebuilding unchanged sources gives the same code hash, so a ticket from an
+    # earlier (possibly slow) submission still applies. Staple it if Apple has
+    # one instead of queueing a duplicate submission.
+    if xcrun stapler staple "$BUILD_APP" >/dev/null 2>&1; then
+        echo "Apple already notarized this build; stapled the existing ticket."
+    else
+        ditto -c -k --keepParent "$BUILD_APP" "$WORK/PvaultMenuBar.zip"
+        notarize "$WORK/PvaultMenuBar.zip"
+        xcrun stapler staple "$BUILD_APP"
+    fi
     xcrun stapler validate "$BUILD_APP"
 fi
 
